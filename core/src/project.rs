@@ -436,9 +436,9 @@ impl Project {
         Ok(())
     }
 
-    /// Sends every step that comes after `id`, directly or through other
-    /// steps, and is past todo back to redo, with a decision saying why.
-    fn cascade(&mut self, id: &str, why: &str, via: Via, now: Timestamp) {
+    /// `id`, then every step that comes after it, directly or through other
+    /// steps.
+    pub fn later(&self, id: &str) -> Vec<String> {
         let mut later = vec![id.to_string()];
         let mut grew = true;
         while grew {
@@ -450,6 +450,13 @@ impl Project {
                 }
             }
         }
+        later
+    }
+
+    /// Sends every step that comes after `id`, directly or through other
+    /// steps, and is past todo back to redo, with a decision saying why.
+    fn cascade(&mut self, id: &str, why: &str, via: Via, now: Timestamp) {
+        let later = self.later(id);
         let note = format!("{id} {why}, and this step comes after it");
         for s in self.steps.iter_mut() {
             if later[1..].contains(&s.id) && !matches!(s.state, State::Todo | State::Redo) {
