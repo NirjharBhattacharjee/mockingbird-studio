@@ -1,0 +1,372 @@
+//! The `prep` job (docs/LIVE.md, "After the stream"): for each marker of an
+//! ended stream, copy its stretch out of the recording with `ffmpeg`, no
+//! re-encode (D11), have mockingbird transcribe it, then submit `cuts` with a
+//! `marked` segment per video. `stream_end` queues it; `job_start` with kind
+//! `prep` runs it again after a failure, and it skips what's already there.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::jobs::{self, Job, JobState};
+use crate::live::{Live, LiveState, Marker};
+use crate::project::{Project, Result, State, Via};
+use crate::store::{self, PROJECT_FILE};
+use crate::{mockingbird, ops, proxy};
+
+const CUTS: &str = "cuts";
+const PAD: f64 = 20.0;
+
+/// One marker's stretch, in seconds into the recording: the cut with its
+/// pad, and the part that was marked.
+#[derive(Debug, PartialEq)]
+pub struct Stretch {
+    pub from: f64,
+    pub to: f64,
+    pub mark_from: f64,
+    pub mark_to: f64,
+}
+
+/// `at`: where the marker sits in the recording. From `at − minutes × 60 −
+/// pad` to `at + pad`, kept inside `0..duration` when the length is known.
+/// None when nothing of it is inside the recording.
+pub fn stretch(at: f64, minutes: u64, pad: f64, duration: Option<f64>) -> Option<Stretch> {
+    let end = duration.unwrap_or(f64::INFINITY);
+    let mark_to = at.min(end);
+    let mark_from = (at - minutes as f64 * 60.0).max(0.0);
+    let s = Stretch {
+        from: (mark_from - pad).max(0.0),
+        to: (at + pad).min(end),
+        mark_from,
+        mark_to,
+    };
+    (s.mark_from < s.mark_to).then_some(s)
+}
+
+/// Where a marker sits in the recording: OBS's timecode, else its clock time
+/// minus the recording's zero, else minus the stream's start.
+pub fn position(m: &Marker, live: &Live) -> f64 {
+    m.timecode.unwrap_or_else(|| {
+        let zero = live.record_zero.unwrap_or(live.started);
+        (m.at - zero).as_secs_f64()
+    })
+}
+
+fn table<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
+    p.rest
+        .get(key)
+        .map(|v| v.clone().try_into().map_err(|e| format!("[{key}]: {e}")))
+        .transpose()
+}
+
+/// `[live]` in config.toml: (pad, language, model).
+fn settings() -> (f64, Option<String>, Option<String>) {
+    let live = store::read_config()
+        .ok()
+        .and_then(|c| c.rest.get("live").cloned());
+    let s = |k: &str| {
+        live.as_ref()
+            .and_then(|l| l.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let pad = live
+        .as_ref()
+        .and_then(|l| l.get("pad_seconds"))
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .filter(|p| *p >= 0.0)
+        .unwrap_or(PAD);
+    (pad, s("language"), s("model"))
+}
+
+/// The stream's prep job, if one is queued or running.
+pub(crate) fn busy(dir: &Path) -> Option<Job> {
+    jobs::list(Some(dir))
+        .into_iter()
+        .find(|j| j.kind == "prep" && matches!(j.state, JobState::Queued | JobState::Running))
+}
+
+/// Queues the prep job for a stream, unless one is already queued or running.
+pub fn start(dir: PathBuf) -> Result<Job> {
+    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    p.step(CUTS)
+        .map_err(|_| format!("prep needs a {CUTS} step: use the live workflow"))?;
+    if let Some(j) = busy(&dir) {
+        return Err(format!("the prep job {} is already {:?}", j.id, j.state).to_lowercase());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
+    let command = vec![
+        exe.to_string_lossy().into_owned(),
+        "prep".into(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    jobs::queue(
+        "prep",
+        "prep",
+        command,
+        Some(dir),
+        Some(CUTS.into()),
+        Default::default(),
+        None,
+    )
+}
+
+/// `mockingbird-studio prep <project>`, run by the runner.
+pub fn run(args: &[String]) -> ExitCode {
+    let [dir] = args else {
+        eprintln!("usage: mockingbird-studio prep <project>");
+        return ExitCode::from(2);
+    };
+    match prep(Path::new(dir)) {
+        Ok(v) => {
+            println!("{v}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("prep: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn tool(name: &str) -> Result<PathBuf> {
+    proxy::find(name, &mut vec![]).ok_or(format!("prep needs {name}; none found"))
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run {:?}: {e}", cmd.get_program()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "{:?} failed: {}",
+            cmd.get_program(),
+            err.lines().last().unwrap_or_default()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn file_arg(p: &Path) -> std::ffi::OsString {
+    let mut a = std::ffi::OsString::from("file:");
+    a.push(p);
+    a
+}
+
+/// One `format=<key>` number of the recording, such as its duration.
+fn format_number(ffprobe: &Path, rec: &Path, key: &str) -> Option<f64> {
+    output(
+        Command::new(ffprobe)
+            .args(["-v", "error", "-show_entries"])
+            .arg(format!("format={key}"))
+            .args(["-of", "csv=p=0"])
+            .arg(file_arg(rec)),
+    )
+    .ok()?
+    .trim()
+    .parse()
+    .ok()
+}
+
+/// The last video keyframe at or before `at`, where a copy really starts.
+/// `at` and the answer count from the recording's start, as `ffmpeg -ss`
+/// does; ffprobe's times count from `zero`, the file's `start_time`.
+// ponytail: with no keyframe in the 30 s before `at` (no video, a GOP
+// longer than 30 s, or ffprobe failing) this answers `at`, so the marked
+// stretch's offsets may be off by up to one GOP. Widen the window if it bites.
+fn keyframe(ffprobe: &Path, rec: &Path, at: f64, zero: f64) -> f64 {
+    let abs = at + zero;
+    let probe = output(
+        Command::new(ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-skip_frame"])
+            .args(["nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0"])
+            .arg("-read_intervals")
+            .arg(format!("{}%{}", (abs - 30.0).max(0.0), abs + 0.5))
+            .arg(file_arg(rec)),
+    );
+    probe
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .filter(|t| *t <= abs + 0.001)
+        .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))))
+        .map_or(at, |t| (t - zero).max(0.0))
+}
+
+/// A marker's cut and transcript: `cuts/NN.mp4` and `cuts/NN.txt`.
+pub(crate) fn cut_files(dir: &Path, id: u64) -> (PathBuf, PathBuf) {
+    let cuts = dir.join(CUTS);
+    (
+        cuts.join(format!("{id:02}.mp4")),
+        cuts.join(format!("{id:02}.txt")),
+    )
+}
+
+/// Writes through `<to>.tmp`, so a stopped job leaves no half file.
+fn whole(to: &Path, f: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let r = f(&tmp).and_then(|()| {
+        fs::rename(&tmp, to).map_err(|e| format!("can't write {}: {e}", to.display()))
+    });
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn prep(dir: &Path) -> Result<Value> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    let live: Live = table(&p, "live")?.ok_or("this stream hasn't started")?;
+    if live.state != LiveState::Ended {
+        return Err("the stream is still live; prep runs after stream_end".into());
+    }
+    if p.step(CUTS)?.state != State::Todo {
+        return Ok(json!({"skipped": "cuts is already submitted"}));
+    }
+    let rec = PathBuf::from(
+        live.recording
+            .clone()
+            .ok_or("the stream has no recording")?,
+    );
+    let markers: Vec<Marker> = table(&p, "marker")?.unwrap_or_default();
+    if markers.is_empty() {
+        return Ok(json!({"skipped": "no markers, so nothing to cut"}));
+    }
+    let (ffmpeg, ffprobe) = (tool("ffmpeg")?, tool("ffprobe")?);
+    let (pad, language, model) = settings();
+    let length = format_number(&ffprobe, &rec, "duration");
+    let zero = format_number(&ffprobe, &rec, "start_time").unwrap_or(0.0);
+    let cuts = dir.join(CUTS);
+    fs::create_dir_all(&cuts).map_err(|e| format!("can't make {}: {e}", cuts.display()))?;
+    let mut files = vec![];
+    let mut segments = serde_json::Map::new();
+    for m in &markers {
+        let name = format!("{:02}", m.id);
+        let Some(s) = stretch(position(m, &live), m.minutes, pad, length) else {
+            println!("marker {}: outside the recording, skipped", m.id);
+            continue;
+        };
+        let start = keyframe(&ffprobe, &rec, s.from, zero);
+        let (video, text) = cut_files(&dir, m.id);
+        if !video.is_file() {
+            whole(&video, |tmp| {
+                output(
+                    Command::new(&ffmpeg)
+                        .args(["-v", "error", "-y", "-ss", &start.to_string(), "-i"])
+                        .arg(file_arg(&rec))
+                        .args(["-t", &(s.to - start).to_string()])
+                        .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"])
+                        .args(["-avoid_negative_ts", "make_zero", "-f", "mp4"])
+                        .arg(file_arg(tmp)),
+                )
+                .map(drop)
+            })?;
+        }
+        if !text.is_file() {
+            let mut args = json!({"path": video});
+            if let Some(l) = &language {
+                args["language"] = l.clone().into();
+            }
+            if let Some(m) = &model {
+                args["model"] = m.clone().into();
+            }
+            let said = mockingbird::call(&mockingbird::program()?, "transcribe", args)
+                .map_err(|e| format!("transcribe {name}.mp4: {e}"))?;
+            whole(&text, |tmp| {
+                fs::write(tmp, said + "\n").map_err(|e| format!("{}: {e}", tmp.display()))
+            })?;
+        }
+        println!("marker {}: {name}.mp4 and {name}.txt", m.id);
+        let rel = format!("{CUTS}/{name}.mp4");
+        segments.insert(
+            rel.clone(),
+            json!([{"label": "marked", "from": s.mark_from - start, "to": s.mark_to - start}]),
+        );
+        files.push(rel);
+        files.push(format!("{CUTS}/{name}.txt"));
+    }
+    if files.is_empty() {
+        return Err("no marker falls inside the recording".into());
+    }
+    ops::dispatch(
+        "submit",
+        &json!({
+            "project": dir,
+            "step": CUTS,
+            "files": files,
+            "segments": Value::Object(segments).to_string(),
+            "summary": format!("{} marked stretches, cut and transcribed by the prep job", files.len() / 2),
+        }),
+        Via::Cli,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(from: f64, to: f64, mark_from: f64, mark_to: f64) -> Option<Stretch> {
+        Some(Stretch {
+            from,
+            to,
+            mark_from,
+            mark_to,
+        })
+    }
+
+    #[test]
+    fn the_stretch_has_its_pad_and_stays_inside_the_recording() {
+        // The pad on both sides.
+        assert_eq!(
+            stretch(600.0, 3, 20.0, Some(3600.0)),
+            s(400.0, 620.0, 420.0, 600.0)
+        );
+        // A marker in the first minute: nothing before 0:00.
+        assert_eq!(
+            stretch(40.0, 1, 20.0, Some(3600.0)),
+            s(0.0, 60.0, 0.0, 40.0)
+        );
+        // One at the very end: nothing after the last second.
+        assert_eq!(
+            stretch(3600.0, 5, 20.0, Some(3600.0)),
+            s(3280.0, 3600.0, 3300.0, 3600.0)
+        );
+        // A clock a little past the end still cuts what's there.
+        assert_eq!(
+            stretch(3610.0, 1, 20.0, Some(3600.0)),
+            s(3530.0, 3600.0, 3550.0, 3600.0)
+        );
+        // Wholly past the end, or a length unknown.
+        assert_eq!(stretch(4000.0, 1, 20.0, Some(3600.0)), None);
+        assert_eq!(stretch(120.0, 1, 20.0, None), s(40.0, 140.0, 60.0, 120.0));
+    }
+
+    #[test]
+    fn a_marker_without_a_timecode_counts_from_the_clock() {
+        let live: Live = toml::from_str(
+            "state = \"ended\"\nstarted = \"2026-12-01T14:00:05Z\"\nnext_marker = 2\n",
+        )
+        .unwrap();
+        let marker = |extra: &str| -> Marker {
+            toml::from_str(&format!(
+                "id = 1\nat = \"2026-12-01T14:10:05Z\"\nminutes = 1\nvia = \"cli\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert_eq!(position(&marker(""), &live), 600.0);
+        assert_eq!(position(&marker("timecode = 598.5"), &live), 598.5);
+        let mut zeroed = live.clone();
+        zeroed.record_zero = Some("2026-12-01T13:59:58Z".parse().unwrap());
+        assert_eq!(position(&marker(""), &zeroed), 607.0);
+    }
+}

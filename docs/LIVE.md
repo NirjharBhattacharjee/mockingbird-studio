@@ -280,7 +280,9 @@ text = "25 minutes on item 2, planned 10."
 ```
 
 A marker row is edited only by `marker_set` and removed only by
-`marker_remove`, and only until the stream's cuts are made.
+`marker_remove`, and only until the stream's cuts are made, never while
+the `prep` job is queued or running. An edit removes that marker's
+`cuts/NN.mp4` and `cuts/NN.txt`, so the next `prep` job makes them again.
 
 ### The `live` workflow
 
@@ -304,7 +306,7 @@ All in the one table, so each is a CLI command and an MCP tool.
 | `plan_set` | project, items | Replaces the plan. `items` is JSON: `[{id?, title, minutes?}]`. An item sent with its `id` keeps its tick. |
 | `plan_tick` | project, id, undo? | Ticks an item with the time, or unticks it. |
 | `stream_start` | project | Starts the stream: refuses if another is live or a job that uploads is running, asks OBS to record if it isn't, writes `[live]`. |
-| `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream. |
+| `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream and queues the `prep` job, as `stream_end` does. |
 | `mark` | minutes, label?, project? | Writes a marker for the last 1, 3 or 5 minutes. |
 | `marker_set` | id, minutes?, label?, project? | Changes a marker's length or label. |
 | `marker_remove` | id, project? | Removes a marker pressed by mistake. |

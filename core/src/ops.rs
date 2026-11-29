@@ -231,17 +231,17 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "job_start",
-        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render or look with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's.",
+        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render, look or transcribe with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's. The kind prep cuts and transcribes an ended stream's markers and submits cuts; stream_end queues it, so start it only to carry on after a failure.",
         args: &[
             req(
                 "kind",
                 Text,
-                "The job's kind: tool, mockingbird or youtube.",
+                "The job's kind: tool, mockingbird, youtube or prep.",
             ),
             opt(
                 "tool",
                 Text,
-                "For kind tool, the tool's name from [tool.<name>] in config.toml. For kind mockingbird: motion, render or look.",
+                "For kind tool, the tool's name from [tool.<name>] in config.toml. For kind mockingbird: motion, render, look or transcribe.",
             ),
             opt(
                 "args",
@@ -501,7 +501,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_status",
-        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends. Never ends it when OBS doesn't answer.",
+        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer.",
         args: &[opt(
             "project",
             Text,
@@ -525,7 +525,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "marker_set",
-        help: "Change a marker's length or label, until the stream's cuts are made. An empty label clears it.",
+        help: "Change a marker's length or label, until the stream's cuts are made and not while the prep job is queued or running. Removes that marker's cut, so the next prep job makes it again. An empty label clears it.",
         args: &[
             req("id", Integer, "The marker's id."),
             opt("minutes", Integer, "1, 3 or 5."),
@@ -540,7 +540,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "marker_remove",
-        help: "Remove a marker pressed by mistake, until the stream's cuts are made.",
+        help: "Remove a marker pressed by mistake, until the stream's cuts are made and not while the prep job is queued or running. Removes that marker's cut too.",
         args: &[
             req("id", Integer, "The marker's id."),
             opt(
@@ -566,7 +566,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_end",
-        help: "End a stream: records where the recording is and removes ~/.mockingbird-studio/live, so held jobs start. Refused while OBS is broadcasting. If OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On a live file whose project has gone, only clears the file.",
+        help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. Refused while OBS is broadcasting. If OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On a live file whose project has gone, only clears the file.",
         args: &[
             PROJECT,
             opt(
@@ -1112,9 +1112,13 @@ fn job_start(a: &Args, via: Via) -> Result<Value> {
             private
         )?));
     }
+    if kind == "prep" {
+        let dir = a.opt("project").ok_or("a prep job needs its project")?;
+        return Ok(json!(crate::prep::start(project_dir(&dir)?)?));
+    }
     if kind != "tool" && kind != "mockingbird" {
         return Err(format!(
-            "no job kind {kind:?}; the kinds are: tool, mockingbird, youtube"
+            "no job kind {kind:?}; the kinds are: tool, mockingbird, youtube, prep"
         ));
     }
     let tool = a.opt("tool").ok_or(format!("a {kind} job needs tool"))?;

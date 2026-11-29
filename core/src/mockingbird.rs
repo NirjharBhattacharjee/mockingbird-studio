@@ -14,7 +14,7 @@ use crate::project::Result;
 use crate::store;
 
 /// The tools a job may call. The rest are quick enough to call directly.
-pub const TOOLS: [&str; 3] = ["motion", "render", "look"];
+pub const TOOLS: [&str; 4] = ["motion", "render", "look", "transcribe"];
 
 /// The longest line read from `mockingbird mcp`.
 const LINE_LIMIT: u64 = 64 << 20;
@@ -113,7 +113,7 @@ fn read_lines(stdout: impl Read + Send + 'static) -> mpsc::Receiver<Result<Vec<u
     rx
 }
 
-fn call(program: &str, tool: &str, args: Value) -> Result<String> {
+pub(crate) fn call(program: &str, tool: &str, args: Value) -> Result<String> {
     let mut child = Command::new(program)
         .arg("mcp")
         .stdin(Stdio::piped())

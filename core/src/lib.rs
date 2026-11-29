@@ -8,6 +8,7 @@ pub mod mockingbird;
 pub mod niche;
 pub mod obs;
 pub mod ops;
+pub mod prep;
 pub mod project;
 pub mod proxy;
 pub mod rounds;

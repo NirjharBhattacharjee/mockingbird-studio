@@ -480,8 +480,8 @@ fn watch(dir: &Path, since: Option<Timestamp>) -> Result<Value> {
     Ok(match asked {
         Err(e) => json!({"error": format!("{e}; the stream stays live")}),
         Ok((false, false, Some(file))) => {
-            finish(dir, Some(file))?;
-            json!({"recording": false, "streaming": false, "ended": true})
+            let prep = finish(dir, Some(file))?;
+            json!({"recording": false, "streaming": false, "ended": true, "prep": prep})
         }
         Ok((false, false, None)) => json!({
             "recording": false,
@@ -570,14 +570,24 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
     Ok(v)
 }
 
-/// Runs `f` on the stream's markers while its cuts aren't made yet.
+/// Runs `f` on the stream's markers while its cuts aren't made yet, and
+/// not while a prep job is cutting them. Then removes the marker's cut and
+/// transcript, so the next prep job makes them again.
 fn edit_markers(a: &Args, f: impl FnOnce(&mut Vec<Marker>, u64) -> Result<()>) -> Result<Value> {
     let dir = project(a)?;
     let id = a.number("id").unwrap_or_default() as u64;
     store::update_project(&dir, |p| {
-        started(p)?;
+        let live = started(p)?;
         if p.step(CUTS)?.state != State::Todo {
             return Err("the cuts are made; markers can't change now".into());
+        }
+        if live.state == LiveState::Ended
+            && let Some(j) = crate::prep::busy(&dir)
+        {
+            return Err(format!(
+                "the prep job {} is cutting the markers; wait for it or job_cancel it",
+                j.id
+            ));
         }
         let mut markers: Vec<Marker> = list(p, "marker")?;
         if !markers.iter().any(|m| m.id == id) {
@@ -586,6 +596,15 @@ fn edit_markers(a: &Args, f: impl FnOnce(&mut Vec<Marker>, u64) -> Result<()>) -
         f(&mut markers, id)?;
         put_list(p, "marker", &markers)
     })?;
+    let (video, text) = crate::prep::cut_files(&dir, id);
+    for file in [video, text] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("can't remove {}: {e}", file.display()));
+            }
+            _ => {}
+        }
+    }
     view_of(&dir)
 }
 
@@ -659,8 +678,10 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
         LiveState::Live => Some(recording_of(a.opt("recording"), since(&live))?),
         LiveState::Ended => None,
     };
-    finish(&dir, recording)?;
-    view_of(&dir)
+    let prep = finish(&dir, recording)?;
+    let mut v = view_of(&dir)?;
+    v["prep"] = prep;
+    Ok(v)
 }
 
 fn a_file(r: &str) -> Result<()> {
@@ -704,8 +725,9 @@ fn recording_of(named: Option<String>, since: Option<Timestamp>) -> Result<Strin
     Ok(r)
 }
 
-/// Writes the end of the stream and removes the live file, under its lock.
-fn finish(dir: &Path, recording: Option<String>) -> Result<()> {
+/// Writes the end of the stream and removes the live file, under its lock,
+/// then queues the prep job. Answers the job, or why it wasn't queued.
+fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
     let file = live_file();
     store::locked(&file, || {
         let ours = live_path().is_some_and(|d| d == dir);
@@ -726,7 +748,10 @@ fn finish(dir: &Path, recording: Option<String>) -> Result<()> {
             remove_live_file()?;
         }
         Ok(())
-    })
+    })?;
+    // The stream has ended either way: a prep job that can't be queued is
+    // said in the reply, and job_start with kind prep tries again.
+    Ok(crate::prep::start(dir.to_path_buf()).map_or_else(|e| json!({"error": e}), |j| json!(j)))
 }
 
 #[cfg(test)]

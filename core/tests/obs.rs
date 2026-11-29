@@ -302,6 +302,10 @@ fn stream_status_ends_the_stream_once_obs_stops_both() {
     }
     let v = run("stream_status", json!({"project": d}), &mut r).unwrap();
     assert_eq!(v["obs"]["ended"], true, "{v}");
+    assert_eq!(
+        v["obs"]["prep"]["kind"], "prep",
+        "an end through OBS queues prep: {v}"
+    );
     assert_eq!(v["live"]["state"], "ended");
     let rec = s.lock().unwrap().dir.join("rec.mkv");
     assert_eq!(v["live"]["recording"], rec.to_str().unwrap());

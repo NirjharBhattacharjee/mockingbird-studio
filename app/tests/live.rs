@@ -181,7 +181,15 @@ fn a_stream_from_plan_to_end() {
     assert!(err(&home, &["mark", "--minutes", "1"]).contains("no stream is live"));
     assert!(err(&home, &["mark", "--minutes", "1", "--project", &d]).contains("ended"));
     assert!(err(&home, &["stream-start", "--project", &d]).contains("ended"));
-    // Markers still change until the cuts are made.
+    // Markers still change until the cuts are made, once no prep job is
+    // cutting them. The runner may have failed it already: it's no video.
+    let prep = v["prep"]["id"].as_str().unwrap().to_string();
+    let _ = cli(&home, &["job-cancel", "--id", &prep]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while ["queued", "running"].contains(&job_state(&home, &prep).as_str()) {
+        assert!(Instant::now() < end, "the prep job never stopped");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     ok(
         &home,
         &["marker-set", "--project", &d, "--id", "3", "--label", ""],

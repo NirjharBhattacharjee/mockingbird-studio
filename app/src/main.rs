@@ -13,6 +13,7 @@ fn main() -> ExitCode {
         Some("runner") => return studio_core::jobs::run_runner(),
         Some("setup") => return studio_core::setup::run(&args[1..]),
         Some("mockingbird-call") => return studio_core::mockingbird::run_call(&args[1..]),
+        Some("prep") => return studio_core::prep::run(&args[1..]),
         Some("youtube-upload") => return studio_core::upload::run(&args[1..]),
         Some(_) => return studio_core::cli::run(&args),
         None => {}
