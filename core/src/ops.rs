@@ -495,13 +495,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_start",
-        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them.",
+        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. Asks OBS to record if it isn't; obs says when OBS didn't answer.",
         args: &[PROJECT],
         run: live::stream_start,
     },
     Op {
         name: "stream_status",
-        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone.",
+        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer.",
         args: &[opt(
             "project",
             Text,
@@ -511,7 +511,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "mark",
-        help: "Mark the last 1, 3 or 5 minutes of the live stream, with the clock time.",
+        help: "Mark the last 1, 3 or 5 minutes of the live stream, with the clock time and OBS's timecode. The marker is written even when OBS doesn't answer or isn't recording; warning says so.",
         args: &[
             req("minutes", Integer, "1, 3 or 5."),
             opt("label", Text, "A few words about the moment."),
@@ -566,13 +566,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_end",
-        help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. On a live file whose project has gone, only clears the file.",
+        help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. Refused while OBS is broadcasting. If OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On a live file whose project has gone, only clears the file.",
         args: &[
             PROJECT,
             opt(
                 "recording",
                 Text,
-                "The full path of the file OBS wrote. Needed until the app asks OBS.",
+                "The full path of the file OBS wrote, for when OBS doesn't answer. Wins over what OBS says.",
             ),
         ],
         run: live::stream_end,

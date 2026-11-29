@@ -4,17 +4,19 @@
 //!
 //! The `[live]`, `[[plan]]`, `[[marker]]` and `[[suggestion]]` tables live in
 //! the project's `rest`, so the schema stays 1 and `project.rs` doesn't
-//! change. No OBS yet: a marker carries the clock time only.
+//! change. OBS (`obs.rs`) gives a marker its timecode and the stream its
+//! recording; a marker is written whether OBS answers or not.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::jobs::{self, JobState};
+use crate::obs::{self, Obs};
 use crate::ops::{self, Args};
 use crate::project::{Project, Result, State, Via, time};
 use crate::store::{self, PROJECT_FILE};
@@ -26,6 +28,7 @@ const LENGTHS: [u64; 3] = [1, 3, 5];
 const SUGGESTION_MAX: usize = 200;
 /// How many suggestions `stream_status` and `status` show, newest last.
 const SUGGESTIONS_SHOWN: usize = 5;
+const ENDED: &str = "this stream has ended; markers are made while it's live";
 
 fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
     time(d).map(Some)
@@ -406,9 +409,87 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
         }
         Ok(running())
     })?;
+    let obs = match start_recording() {
+        Ok(zero) => {
+            store::update_project(&dir, |p| {
+                let mut live = started(p)?;
+                live.record_zero = Some(zero);
+                put(p, "live", &live)
+            })?;
+            json!({"recording": true})
+        }
+        Err(e) => {
+            json!({"error": format!("{e}; markers have the clock time only until OBS answers")})
+        }
+    };
     let mut v = view_of(&dir)?;
     v["running"] = running.into();
+    v["obs"] = obs;
     Ok(v)
+}
+
+/// The clock time `secs` ago.
+fn ago(at: Timestamp, secs: f64) -> Timestamp {
+    at - SignedDuration::from_secs_f64(secs)
+}
+
+/// Asks OBS to record if it isn't; the clock time of 0:00 in the recording.
+fn start_recording() -> Result<Timestamp> {
+    let mut obs = Obs::connect()?;
+    let (on, secs) = obs.record()?;
+    if on {
+        return Ok(ago(Timestamp::now(), secs));
+    }
+    obs.start_record()?;
+    // ponytail: 0:00 is taken as StartRecord's reply; S8 measures how far
+    // OBS's first frame lands from it.
+    Ok(Timestamp::now())
+}
+
+/// Slack before `record_zero` when looking for the recording's file.
+const SLACK: SignedDuration = SignedDuration::from_secs(5);
+
+/// Where to look for this stream's file in OBS's folder: changed since its
+/// recording began. None when OBS never told us it recorded this stream,
+/// so an unrelated file is never taken.
+fn since(live: &Live) -> Option<Timestamp> {
+    live.record_zero.map(|z| z - SLACK)
+}
+
+/// The newest file in OBS's recording folder changed since `since`.
+fn newest_file(obs: &mut Obs, since: Option<Timestamp>) -> Result<Option<String>> {
+    match since {
+        Some(t) => Ok(obs::newest(&obs.record_dir()?, t)),
+        None => Ok(None),
+    }
+}
+
+/// What OBS says of a live stream. Ends the stream once OBS has stopped
+/// recording and broadcasting and this stream's file is found; never when
+/// OBS doesn't answer, because ending a stream lets heavy jobs start.
+fn watch(dir: &Path, since: Option<Timestamp>) -> Result<Value> {
+    let asked = Obs::connect().and_then(|mut obs| {
+        let recording = obs.record()?.0;
+        let streaming = obs.streaming()?;
+        let file = match recording || streaming {
+            true => None,
+            false => newest_file(&mut obs, since)?,
+        };
+        Ok((recording, streaming, file))
+    });
+    Ok(match asked {
+        Err(e) => json!({"error": format!("{e}; the stream stays live")}),
+        Ok((false, false, Some(file))) => {
+            let prep = finish(dir, Some(file))?;
+            json!({"recording": false, "streaming": false, "ended": true, "prep": prep})
+        }
+        Ok((false, false, None)) => json!({
+            "recording": false,
+            "streaming": false,
+            "warning": "OBS has stopped, but its recording folder has no file from this stream; stream_end with recording",
+        }),
+        Ok((recording, streaming, _)) => json!({"recording": recording, "streaming": streaming}),
+    })
 }
 
 /// `stream_status`: the live stream, or the one named. Says when the live
@@ -423,7 +504,17 @@ pub(crate) fn stream_status(a: &Args, _: Via) -> Result<Value> {
             Some(_) => {}
         }
     }
-    view_of(&project(a)?)
+    let dir = project(a)?;
+    let live = get::<Live>(&read(&dir)?, "live")?;
+    let obs = match live.filter(|l| l.state == LiveState::Live) {
+        Some(l) => watch(&dir, since(&l))?,
+        None => Value::Null,
+    };
+    let mut v = view_of(&dir)?;
+    if !obs.is_null() {
+        v["obs"] = obs;
+    }
+    Ok(v)
 }
 
 /// `mark`: a marker for the last 1, 3 or 5 minutes, with the clock time.
@@ -437,16 +528,29 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
         .map(|l| one_line("a label", &l))
         .transpose()?;
     let dir = project(a)?;
+    if started(&read(&dir)?)?.state != LiveState::Live {
+        return Err(ENDED.into());
+    }
     let at = Timestamp::now();
+    let (timecode, warning) = match Obs::connect().and_then(|mut o| o.record()) {
+        Ok((true, secs)) => (Some(secs), None),
+        Ok((false, _)) => (None, Some("OBS isn't recording".to_string())),
+        Err(e) => (None, Some(e)),
+    };
     let marker = store::update_project(&dir, |p| {
         let mut live = started(p)?;
         if live.state != LiveState::Live {
-            return Err("this stream has ended; markers are made while it's live".into());
+            return Err(ENDED.into());
+        }
+        // ponytail: `at` is taken before connecting, so record_zero lands
+        // the connect time early (about 30 ms), nothing next to the 20 s pad.
+        if let (None, Some(secs)) = (live.record_zero, timecode) {
+            live.record_zero = Some(ago(at, secs));
         }
         let m = Marker {
             id: live.next_marker,
             at,
-            timecode: None,
+            timecode,
             minutes,
             label,
             via,
@@ -459,7 +563,11 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
         put_list(p, "marker", &markers)?;
         Ok(m)
     })?;
-    Ok(json!({"project": dir, "marker": marker}))
+    let mut v = json!({"project": dir, "marker": marker});
+    if let Some(w) = warning {
+        v["warning"] = json!(format!("{w}: this marker has the clock time only"));
+    }
+    Ok(v)
 }
 
 /// Runs `f` on the stream's markers while its cuts aren't made yet, and
@@ -565,17 +673,65 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
         return Ok(json!({"cleared": file, "project": stale, "live": null}));
     }
     let dir = ops::project_dir(&arg)?;
-    // ponytail: no OBS yet (M6-2), so the recording is named by hand.
-    let recording = a.opt("recording");
-    if let Some(r) = &recording {
-        let rec = Path::new(r);
-        if !rec.is_absolute() || !rec.is_file() {
-            return Err(format!("recording: {r} is not a file's full path"));
-        }
+    let live = started(&read(&dir)?)?;
+    let recording = match live.state {
+        LiveState::Live => Some(recording_of(a.opt("recording"), since(&live))?),
+        LiveState::Ended => None,
+    };
+    let prep = finish(&dir, recording)?;
+    let mut v = view_of(&dir)?;
+    v["prep"] = prep;
+    Ok(v)
+}
+
+fn a_file(r: &str) -> Result<()> {
+    let rec = Path::new(r);
+    if !rec.is_absolute() || !rec.is_file() {
+        return Err(format!("recording: {r} is not a file's full path"));
     }
+    Ok(())
+}
+
+/// The stream's recording, for `stream_end`. Refused while OBS broadcasts.
+/// If OBS is recording, stops it and takes the file from its reply; if it
+/// has stopped, takes the newest file in its recording folder changed since
+/// `since`. `named` wins, and is needed when OBS doesn't answer.
+fn recording_of(named: Option<String>, since: Option<Timestamp>) -> Result<String> {
+    if let Some(r) = &named {
+        a_file(r)?;
+    }
+    let mut broadcasting = false;
+    let asked = Obs::connect().and_then(|mut obs| {
+        if obs.streaming()? {
+            broadcasting = true;
+            return Ok(None);
+        }
+        if obs.record()?.0 {
+            return obs.stop_record().map(Some);
+        }
+        newest_file(&mut obs, since)
+    });
+    if broadcasting {
+        return Err("OBS is still broadcasting: stop the stream in OBS first".into());
+    }
+    let r = match (named, asked) {
+        (Some(r), _) | (None, Ok(Some(r))) => r,
+        (None, Ok(None)) => {
+            return Err("OBS's recording folder has no file from this stream; give recording: the file OBS wrote".into());
+        }
+        (None, Err(e)) => return Err(format!("{e}; give recording: the file OBS wrote")),
+    };
+    a_file(&r)?;
+    Ok(r)
+}
+
+/// Writes the end of the stream and removes the live file, under its lock,
+/// then queues the prep job. Answers the job, or why it wasn't queued.
+fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
+    let file = live_file();
     store::locked(&file, || {
         let ours = live_path().is_some_and(|d| d == dir);
-        store::update_project(&dir, |p| {
+        store::update_project(dir, |p| {
             let mut live = started(p)?;
             match live.state {
                 // A crash between the two writes left the file behind.
@@ -583,10 +739,7 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
                 LiveState::Ended => return Err("this stream has already ended".into()),
                 LiveState::Live => {}
             }
-            live.recording =
-                Some(recording.clone().ok_or(
-                    "stream_end needs recording: the file OBS wrote, until the app asks OBS",
-                )?);
+            live.recording.clone_from(&recording);
             live.state = LiveState::Ended;
             live.ended = Some(Timestamp::now());
             put(p, "live", &live)
@@ -598,9 +751,7 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
     })?;
     // The stream has ended either way: a prep job that can't be queued is
     // said in the reply, and job_start with kind prep tries again.
-    let mut v = view_of(&dir)?;
-    v["prep"] = crate::prep::start(dir).map_or_else(|e| json!({"error": e}), |j| json!(j));
-    Ok(v)
+    Ok(crate::prep::start(dir.to_path_buf()).map_or_else(|e| json!({"error": e}), |j| json!(j)))
 }
 
 #[cfg(test)]

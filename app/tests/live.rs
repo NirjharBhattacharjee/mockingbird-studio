@@ -24,11 +24,17 @@ fn home(name: &str) -> PathBuf {
     root
 }
 
+/// An OBS settings file that isn't there, so no test reaches a real OBS.
+fn no_obs(home: &Path) -> PathBuf {
+    home.join("no-obs.json")
+}
+
 fn cli(home: &Path, args: &[&str]) -> Result<Value, String> {
     let out = Command::new(BIN)
         .args(args)
         .arg("--json")
         .env("MOCKINGBIRD_STUDIO_HOME", home)
+        .env("MOCKINGBIRD_STUDIO_OBS", no_obs(home))
         .output()
         .unwrap();
     if out.status.success() {
@@ -110,7 +116,8 @@ fn a_stream_from_plan_to_end() {
     assert_eq!(m["marker"]["id"], 1);
     assert_eq!(m["marker"]["via"], "cli");
     assert_eq!(m["project"], d);
-    let mut c = Client::start(&home);
+    let obs = no_obs(&home);
+    let mut c = Client::start_env(&home, &[("MOCKINGBIRD_STUDIO_OBS", obs.to_str().unwrap())]);
     let (m, _) = c.call("mark", json!({"minutes": 1}));
     assert_eq!(m["marker"]["via"], "mcp");
     assert!(m["marker"]["at"].is_string());

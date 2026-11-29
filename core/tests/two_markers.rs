@@ -26,6 +26,8 @@ fn two_processes_marking_at_once_lose_no_marker() {
     let dir = t.path().join("stream");
     // SAFETY: set before any thread this test starts reads the environment.
     unsafe { std::env::set_var("MOCKINGBIRD_STUDIO_HOME", &home) };
+    // No OBS settings file, so no test reaches a real OBS.
+    unsafe { std::env::set_var("MOCKINGBIRD_STUDIO_OBS", t.path().join("no-obs.json")) };
     dispatch(
         "project_new",
         &json!({"dir": dir, "title": "S", "workflow": "live"}),
