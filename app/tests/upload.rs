@@ -1302,8 +1302,10 @@ fn a_stream_from_plan_to_a_posted_clip() {
         "{s}"
     );
 
-    // 3. The stream ends. The prep job needs ffmpeg and mockingbird, so it's
-    // stopped, and the test writes the three cuts and their transcripts.
+    // 3. The stream ends. The prep job needs ffmpeg and mockingbird, so the
+    // test cancels it and writes the three cuts and their transcripts itself.
+    // Prep may start before the cancel lands. That's harmless: the recording
+    // isn't video, so prep fails and never submits cuts.
     let rec = w.project.parent().unwrap().join("rec.mkv");
     std::fs::write(&rec, "not video").unwrap();
     let v = you(&[

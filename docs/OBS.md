@@ -80,9 +80,19 @@ stream by itself:
 /Applications/mockingbird-studio.app/Contents/MacOS/mockingbird-studio mark --minutes 3
 ```
 
-Bind it to a Stream Deck button (the **System → Open** action) or any
-launcher, one button per length. Add `--label "the demo worked"` if you
-like.
+A Stream Deck's **System → Open** action doesn't reliably pass
+arguments, so make one small script per length and point the button at it.
+For 3 minutes, save this as `~/bin/mark-3.command`:
+
+```sh
+#!/bin/sh
+exec /Applications/mockingbird-studio.app/Contents/MacOS/mockingbird-studio mark --minutes 3
+```
+
+Make it runnable with `chmod +x ~/bin/mark-3.command`, then set the
+button's **Open** to that file. Do the same for 1 and 5 minutes. Add
+`--label "the demo worked"` to a script if you like. Any other launcher can
+run the same scripts.
 
 When you're done, stop the stream in OBS, then end it in the app:
 
@@ -106,7 +116,8 @@ Before you go live, start Claude Code and type:
 
 Every 3 minutes it calls `stream_status`, writes a suggestion when there's
 one worth making, and after the stream it edits and renders the clips. Each
-check costs a little of your usage whether or not there's anything to say.
+check costs a little of your usage whether or not there's anything to say,
+so stop the loop once the clips are submitted.
 
 ## 6. Bangla and other languages
 
@@ -119,4 +130,7 @@ language = "bn"
 model = "ggml-bn-tugstugi-medium.bin"
 ```
 
-Leave both out to use mockingbird's own settings.
+`model` is a Whisper model file in mockingbird's models folder,
+`~/.mockingbird/models/`. `mockingbird models` lists the ones you have, and
+`mockingbird models pull <name or URL>` fetches another. Leave both out to
+use mockingbird's own settings.
