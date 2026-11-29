@@ -176,6 +176,11 @@ pub const OPS: &[Op] = &[
                 "The file it's about, relative to the project folder.",
             ),
             opt("at", Number, "Seconds into the file."),
+            opt(
+                "to",
+                Number,
+                "Where a stretch from at ends, in seconds into the file.",
+            ),
         ],
         run: note_add,
     },
@@ -1033,6 +1038,7 @@ fn note_add(a: &Args, _: Via) -> Result<Value> {
             &a.text("text"),
             path,
             a.number("at"),
+            a.number("to"),
             Timestamp::now(),
         )?;
         Ok(json!(note))
@@ -1810,7 +1816,7 @@ mod tests {
         .unwrap();
         run(
             "note_add",
-            p(json!({"step": "research", "text": "one", "path": "research/topic.md"})),
+            p(json!({"step": "research", "text": "one", "path": "research/topic.md", "at": 1, "to": 3})),
         )
         .unwrap();
         run("note_add", p(json!({"step": "research", "text": "two"}))).unwrap();
@@ -1827,6 +1833,10 @@ mod tests {
 
         let n = run("notes", p(json!({"step": "research"}))).unwrap();
         assert_eq!(n["notes"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            (n["notes"][0]["at"].as_f64(), n["notes"][0]["to"].as_f64()),
+            (Some(1.0), Some(3.0))
+        );
         assert_eq!(n["redo"][0]["note"], "tighten it");
         assert!(run("notes", p(json!({"step": "nope"}))).is_err());
 

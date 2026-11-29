@@ -205,7 +205,7 @@ mod tests {
         fs::write(&path, text).unwrap();
 
         update_project(dir.path(), |p| {
-            p.note_add("research", "n", None, None, jiff::Timestamp::now())?;
+            p.note_add("research", "n", None, None, None, jiff::Timestamp::now())?;
             Ok(())
         })
         .unwrap();
