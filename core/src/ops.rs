@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::jobs;
+use crate::live;
 use crate::niche;
 use crate::project::{Kind, NoteState, Output, Project, Result, State, Via};
 use crate::rounds;
@@ -465,9 +466,116 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "workflows",
-        help: "Every workflow template with its steps: the built-in explainer and short, and your own from the workflows folder in the studio's home.",
+        help: "Every workflow template with its steps: the built-in explainer, short and live, and your own from the workflows folder in the studio's home.",
         args: &[],
         run: |a, _| workflow::workflows(a),
+    },
+    Op {
+        name: "plan_set",
+        help: "Replace a stream's plan: the things you mean to cover. An item sent with its id keeps its tick; one without gets a new id.",
+        args: &[
+            PROJECT,
+            req(
+                "items",
+                Objects,
+                "The items in order: objects with title, and optionally id and minutes.",
+            ),
+        ],
+        run: live::plan_set,
+    },
+    Op {
+        name: "plan_tick",
+        help: "Tick a plan item with the time, or untick it.",
+        args: &[
+            PROJECT,
+            req("id", Integer, "The item's id."),
+            opt("undo", Flag, "Untick it."),
+        ],
+        run: live::plan_tick,
+    },
+    Op {
+        name: "stream_start",
+        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them.",
+        args: &[PROJECT],
+        run: live::stream_start,
+    },
+    Op {
+        name: "stream_status",
+        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone.",
+        args: &[opt(
+            "project",
+            Text,
+            "The stream's project. The live stream if left out.",
+        )],
+        run: live::stream_status,
+    },
+    Op {
+        name: "mark",
+        help: "Mark the last 1, 3 or 5 minutes of the live stream, with the clock time.",
+        args: &[
+            req("minutes", Integer, "1, 3 or 5."),
+            opt("label", Text, "A few words about the moment."),
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+        ],
+        run: live::mark,
+    },
+    Op {
+        name: "marker_set",
+        help: "Change a marker's length or label, until the stream's cuts are made. An empty label clears it.",
+        args: &[
+            req("id", Integer, "The marker's id."),
+            opt("minutes", Integer, "1, 3 or 5."),
+            opt("label", Text, "The new label."),
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+        ],
+        run: live::marker_set,
+    },
+    Op {
+        name: "marker_remove",
+        help: "Remove a marker pressed by mistake, until the stream's cuts are made.",
+        args: &[
+            req("id", Integer, "The marker's id."),
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+        ],
+        run: live::marker_remove,
+    },
+    Op {
+        name: "suggest",
+        help: "Leave one line for the stream page, 200 characters at most.",
+        args: &[
+            req("text", Text, "The suggestion: one line."),
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+        ],
+        run: live::suggest,
+    },
+    Op {
+        name: "stream_end",
+        help: "End a stream: records where the recording is and removes ~/.mockingbird-studio/live, so held jobs start. On a live file whose project has gone, only clears the file.",
+        args: &[
+            PROJECT,
+            opt(
+                "recording",
+                Text,
+                "The full path of the file OBS wrote. Needed until the app asks OBS.",
+            ),
+        ],
+        run: live::stream_end,
     },
 ];
 
@@ -534,10 +642,10 @@ impl Args<'_> {
             .and_then(Value::as_array)
             .map_or(&[], Vec::as_slice)
     }
-    fn flag(&self, key: &str) -> bool {
+    pub(crate) fn flag(&self, key: &str) -> bool {
         self.0.get(key).and_then(Value::as_bool).unwrap_or_default()
     }
-    fn number(&self, key: &str) -> Option<f64> {
+    pub(crate) fn number(&self, key: &str) -> Option<f64> {
         self.0.get(key).and_then(Value::as_f64)
     }
     pub(crate) fn list(&self, key: &str) -> Vec<String> {
@@ -556,7 +664,7 @@ impl Args<'_> {
 
 /// A folder path, or a folder name when exactly one listed project has it.
 /// A name without a `/` is looked up in the list first.
-fn project_dir(arg: &str) -> Result<PathBuf> {
+pub(crate) fn project_dir(arg: &str) -> Result<PathBuf> {
     if !arg.contains('/') {
         let config = store::read_config()?;
         let hits: Vec<&PathBuf> = config
@@ -745,6 +853,7 @@ pub(crate) fn status_of(dir: &Path) -> Result<Value> {
         "open_notes": open,
         "jobs": jobs,
         "upload": upload,
+        "stream": live::view(&p)?,
     }))
 }
 
@@ -1042,7 +1151,7 @@ fn jobs(a: &Args, _: Via) -> Result<Value> {
     let project = a.opt("project").map(|p| project_dir(&p)).transpose()?;
     let list = jobs::list(project.as_deref());
     jobs::wake(&list);
-    Ok(json!({"jobs": list}))
+    Ok(json!({"jobs": list, "held": live::held()}))
 }
 
 fn job(a: &Args, _: Via) -> Result<Value> {
@@ -1181,7 +1290,16 @@ mod tests {
                 "topics_set",
                 "topic_pick",
                 "scan_time",
-                "workflows"
+                "workflows",
+                "plan_set",
+                "plan_tick",
+                "stream_start",
+                "stream_status",
+                "mark",
+                "marker_set",
+                "marker_remove",
+                "suggest",
+                "stream_end",
             ]
         );
         assert!(OPS.iter().all(|o| o.args.iter().all(|a| a.name != "via")));

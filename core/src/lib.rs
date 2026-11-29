@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod jobs;
+pub mod live;
 pub mod mcp;
 pub mod mockingbird;
 pub mod niche;

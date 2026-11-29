@@ -666,45 +666,58 @@ fn serve() {
 
         let limit = at_once();
         let mut waiting = false;
-        for mut job in list(None)
+        let queued: Vec<Job> = list(None)
             .into_iter()
             .filter(|j| j.state == JobState::Queued)
-        {
-            if cancel_file(&job.id).exists() {
-                job.state = JobState::Cancelled;
-                job.ended = Some(Timestamp::now());
-                keep(&job);
-                continue;
-            }
-            if running.len() >= limit {
-                waiting = true;
-                continue;
-            }
-            job.started = Some(Timestamp::now());
-            match spawn(&job) {
-                Ok(mut child) => {
-                    job.state = JobState::Running;
-                    job.pid = Some(child.id());
-                    if !keep(&job) {
-                        // Unrecorded, it would run twice: stop it and let
-                        // the next tick try again from queued.
-                        signal(child.id(), libc::SIGKILL);
-                        let _ = child.wait();
+            .collect();
+        // Under the live file's lock: stream_start writes the file under it,
+        // so no job starts once a stream is live (docs/LIVE.md, D8).
+        let started = (!queued.is_empty()).then(|| {
+            store::locked(&crate::live::live_file(), || {
+                let held = crate::live::held().is_some();
+                for mut job in queued {
+                    if cancel_file(&job.id).exists() {
+                        job.state = JobState::Cancelled;
+                        job.ended = Some(Timestamp::now());
+                        keep(&job);
                         continue;
                     }
-                    running.push(Running {
-                        job,
-                        child,
-                        term_at: None,
-                    });
+                    if held || running.len() >= limit {
+                        waiting = true;
+                        continue;
+                    }
+                    job.started = Some(Timestamp::now());
+                    match spawn(&job) {
+                        Ok(mut child) => {
+                            job.state = JobState::Running;
+                            job.pid = Some(child.id());
+                            if !keep(&job) {
+                                // Unrecorded, it would run twice: stop it and let
+                                // the next tick try again from queued.
+                                signal(child.id(), libc::SIGKILL);
+                                let _ = child.wait();
+                                continue;
+                            }
+                            running.push(Running {
+                                job,
+                                child,
+                                term_at: None,
+                            });
+                        }
+                        Err(e) => {
+                            job.state = JobState::Failed;
+                            job.ended = job.started;
+                            job.error = Some(format!("can't start {}: {e}", job.command[0]));
+                            keep(&job);
+                        }
+                    }
                 }
-                Err(e) => {
-                    job.state = JobState::Failed;
-                    job.ended = job.started;
-                    job.error = Some(format!("can't start {}: {e}", job.command[0]));
-                    keep(&job);
-                }
-            }
+                Ok(())
+            })
+        });
+        if let Some(Err(e)) = started {
+            eprintln!("mockingbird-studio runner: {e}");
+            waiting = true;
         }
 
         if !running.is_empty() || waiting {
