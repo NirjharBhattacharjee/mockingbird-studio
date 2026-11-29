@@ -5,13 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>mockingbird-studio</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="stream.css">
   <script src="app.js" defer></script>
+  <script src="stream.js" defer></script>
 </head>
 <body>
   <nav aria-label="Projects">
     <button id="today-button" type="button" aria-pressed="false">Today</button>
     <button id="jobs-button" type="button" aria-pressed="false">Jobs</button>
     <button id="settings-button" type="button" aria-pressed="false">Settings</button>
+    <button id="stream-button" type="button" aria-pressed="false">Stream</button>
     <h2>Projects</h2>
     <ul id="projects"></ul>
   </nav>
@@ -77,6 +80,53 @@
       <button type="submit">Sign in</button>
     </form>
     <p id="youtube-error" role="alert"></p>
+  </section>
+
+  <section id="stream-page" aria-label="Stream" hidden>
+    <h1 id="stream-heading">Stream</h1>
+    <p id="stream-state" class="hint"></p>
+    <p id="stream-obs"></p>
+    <div class="row">
+      <button id="stream-start" type="button">Start the stream</button>
+      <button class="clip-button" data-minutes="1" type="button">Clip 1 min</button>
+      <button class="clip-button" data-minutes="3" type="button">Clip 3 min</button>
+      <button class="clip-button" data-minutes="5" type="button">Clip 5 min</button>
+      <button id="stream-end" type="button">End the stream</button>
+      <input id="stream-recording" aria-label="The recording, if OBS can't say" placeholder="The recording, if OBS can't say">
+    </div>
+    <p id="stream-keys" class="hint"></p>
+    <p id="stream-error" role="alert"></p>
+    <div class="stream-cols">
+      <section aria-label="Plan">
+        <h2>Plan</h2>
+        <ul id="plan"></ul>
+        <button id="plan-edit" type="button">Edit the plan</button>
+        <form id="plan-form" hidden>
+          <label for="plan-text">One item a line. End a line with "(15 min)" for how long it should take.</label>
+          <textarea id="plan-text" rows="8"></textarea>
+          <div class="row">
+            <button type="submit">Save the plan</button>
+            <button id="plan-cancel" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
+      <section aria-label="Markers">
+        <h2>Markers</h2>
+        <ul id="markers"></ul>
+      </section>
+      <section aria-label="Suggestions">
+        <h2>Suggestions</h2>
+        <ul id="suggestions"></ul>
+      </section>
+    </div>
+    <form id="stream-new">
+      <h2>New stream</h2>
+      <label for="stream-title">Title</label>
+      <input id="stream-title" required>
+      <label for="stream-dir">Folder</label>
+      <input id="stream-dir" required placeholder="/Users/you/Movies/VOD/2026-12-01 14-00">
+      <button type="submit">Make the project</button>
+    </form>
   </section>
 
   <aside aria-label="Notes">

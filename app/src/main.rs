@@ -4,6 +4,8 @@ use serde_json::Value;
 use studio_core::{ops, project::Via, store};
 use tauri::{AppHandle, Manager};
 
+mod keys;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The early returns happen before any Tauri code runs, so no window
@@ -18,11 +20,13 @@ fn main() -> ExitCode {
         None => {}
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             allow_listed(app.handle());
+            keys::watch(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![op])
+        .invoke_handler(tauri::generate_handler![op, keys::live_settings])
         .run(tauri::generate_context!())
         .expect("error while running the window");
     ExitCode::SUCCESS
