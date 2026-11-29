@@ -28,6 +28,7 @@ const LENGTHS: [u64; 3] = [1, 3, 5];
 const SUGGESTION_MAX: usize = 200;
 /// How many suggestions `stream_status` and `status` show, newest last.
 const SUGGESTIONS_SHOWN: usize = 5;
+const ENDED: &str = "this stream has ended; markers are made while it's live";
 
 fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
     time(d).map(Some)
@@ -445,16 +446,34 @@ fn start_recording() -> Result<Timestamp> {
     Ok(Timestamp::now())
 }
 
+/// Slack before `record_zero` when looking for the recording's file.
+const SLACK: SignedDuration = SignedDuration::from_secs(5);
+
+/// Where to look for this stream's file in OBS's folder: changed since its
+/// recording began. None when OBS never told us it recorded this stream,
+/// so an unrelated file is never taken.
+fn since(live: &Live) -> Option<Timestamp> {
+    live.record_zero.map(|z| z - SLACK)
+}
+
+/// The newest file in OBS's recording folder changed since `since`.
+fn newest_file(obs: &mut Obs, since: Option<Timestamp>) -> Result<Option<String>> {
+    match since {
+        Some(t) => Ok(obs::newest(&obs.record_dir()?, t)),
+        None => Ok(None),
+    }
+}
+
 /// What OBS says of a live stream. Ends the stream once OBS has stopped
-/// recording and broadcasting and its file is found; never when OBS doesn't
-/// answer, because ending a stream lets heavy jobs start.
-fn watch(dir: &Path, since: Timestamp) -> Result<Value> {
+/// recording and broadcasting and this stream's file is found; never when
+/// OBS doesn't answer, because ending a stream lets heavy jobs start.
+fn watch(dir: &Path, since: Option<Timestamp>) -> Result<Value> {
     let asked = Obs::connect().and_then(|mut obs| {
         let recording = obs.record()?.0;
         let streaming = obs.streaming()?;
         let file = match recording || streaming {
             true => None,
-            false => obs::newest(&obs.record_dir()?, since),
+            false => newest_file(&mut obs, since)?,
         };
         Ok((recording, streaming, file))
     });
@@ -488,7 +507,7 @@ pub(crate) fn stream_status(a: &Args, _: Via) -> Result<Value> {
     let dir = project(a)?;
     let live = get::<Live>(&read(&dir)?, "live")?;
     let obs = match live.filter(|l| l.state == LiveState::Live) {
-        Some(l) => watch(&dir, l.started)?,
+        Some(l) => watch(&dir, since(&l))?,
         None => Value::Null,
     };
     let mut v = view_of(&dir)?;
@@ -509,6 +528,9 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
         .map(|l| one_line("a label", &l))
         .transpose()?;
     let dir = project(a)?;
+    if started(&read(&dir)?)?.state != LiveState::Live {
+        return Err(ENDED.into());
+    }
     let at = Timestamp::now();
     let (timecode, warning) = match Obs::connect().and_then(|mut o| o.record()) {
         Ok((true, secs)) => (Some(secs), None),
@@ -518,8 +540,10 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
     let marker = store::update_project(&dir, |p| {
         let mut live = started(p)?;
         if live.state != LiveState::Live {
-            return Err("this stream has ended; markers are made while it's live".into());
+            return Err(ENDED.into());
         }
+        // ponytail: `at` is taken before connecting, so record_zero lands
+        // the connect time early (about 30 ms), nothing next to the 20 s pad.
         if let (None, Some(secs)) = (live.record_zero, timecode) {
             live.record_zero = Some(ago(at, secs));
         }
@@ -632,7 +656,7 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
     let dir = ops::project_dir(&arg)?;
     let live = started(&read(&dir)?)?;
     let recording = match live.state {
-        LiveState::Live => Some(recording_of(a.opt("recording"), live.started)?),
+        LiveState::Live => Some(recording_of(a.opt("recording"), since(&live))?),
         LiveState::Ended => None,
     };
     finish(&dir, recording)?;
@@ -649,9 +673,9 @@ fn a_file(r: &str) -> Result<()> {
 
 /// The stream's recording, for `stream_end`. Refused while OBS broadcasts.
 /// If OBS is recording, stops it and takes the file from its reply; if it
-/// has stopped, takes the newest file in its recording folder. `named`
-/// wins, and is needed when OBS doesn't answer.
-fn recording_of(named: Option<String>, since: Timestamp) -> Result<String> {
+/// has stopped, takes the newest file in its recording folder changed since
+/// `since`. `named` wins, and is needed when OBS doesn't answer.
+fn recording_of(named: Option<String>, since: Option<Timestamp>) -> Result<String> {
     if let Some(r) = &named {
         a_file(r)?;
     }
@@ -664,7 +688,7 @@ fn recording_of(named: Option<String>, since: Timestamp) -> Result<String> {
         if obs.record()?.0 {
             return obs.stop_record().map(Some);
         }
-        Ok(obs::newest(&obs.record_dir()?, since))
+        newest_file(&mut obs, since)
     });
     if broadcasting {
         return Err("OBS is still broadcasting: stop the stream in OBS first".into());

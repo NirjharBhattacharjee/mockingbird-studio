@@ -308,3 +308,32 @@ fn stream_status_ends_the_stream_once_obs_stops_both() {
     let v = run("stream_status", json!({}), &mut r).unwrap();
     assert!(v["live"].is_null(), "{v}");
 }
+
+#[test]
+fn a_file_is_never_taken_when_obs_never_recorded_this_stream() {
+    let _one = setup();
+    let mut r = vec![];
+    let (d, s) = stream("unrelated");
+    let port = fake(&s);
+    // OBS refuses the password at the start, so no record_zero.
+    settings(port, "wrong");
+    run("stream_start", json!({"project": d}), &mut r).unwrap();
+    // Now OBS answers, has stopped both, and a fresh file sits in its folder.
+    settings(port, PASSWORD);
+    fs::write(s.lock().unwrap().dir.join("screenshot.png"), "x").unwrap();
+
+    let v = run("stream_status", json!({}), &mut r).unwrap();
+    assert_eq!(v["live"]["state"], "live", "{v}");
+    assert!(v["obs"]["warning"].is_string(), "{v}");
+    let e = run("stream_end", json!({"project": d}), &mut r).unwrap_err();
+    assert!(e.contains("give recording"), "{e}");
+
+    let rec = root().join("unrelated-by-hand.mkv");
+    fs::write(&rec, "frames").unwrap();
+    run(
+        "stream_end",
+        json!({"project": d, "recording": rec}),
+        &mut r,
+    )
+    .unwrap();
+}
