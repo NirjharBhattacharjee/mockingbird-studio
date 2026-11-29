@@ -195,6 +195,7 @@ there's a film to post.
 | M3 | Publish | Review the description and the thumbnail as YouTube will show them, approve the upload step, and find the film on your channel. |
 | M4 | The scan | List feeds per niche, get a shortlist every morning, pick a topic and start its project. |
 | M5 | Workflows | Give each niche its own steps. Run steps side by side. Review and post each short on its own. |
+| M6 | Live streams | Mark moments from OBS while you're live, and review the cut and edited clips after the stream. Added 29 November 2026, with its own requirements and decisions in [LIVE.md](./LIVE.md). |
 
 ## M1 requirements
 
@@ -271,7 +272,7 @@ Made by the owner on 25 November 2026 and passed on by the gateway session.
 | D1 | Should the app post to YouTube? | Yes. One sign-in to your own Google account, the token kept on this Mac. The upload is a job that starts when the upload step's approval is recorded. Visibility is a niche setting, private by default. README.md and AGENTS.md change in the same pull request. |
 | D2 | Is a project one video or a channel? | One video. A niche holds what's shared across a channel. |
 | D3 | May an agent record your approval through MCP? | Yes, marked `via = "mcp"` and shown as such in the window. |
-| D4 | May the app call `ffmpeg` itself to make preview copies? | Yes, for preview copies only. |
+| D4 | May the app call `ffmpeg` itself to make preview copies? | Yes, for preview copies only. M6 adds one more use: D11 in [LIVE.md](./LIVE.md#decisions). |
 | D5 | Does the app read the feeds itself? | Yes: the feed files only, never the pages they link to. |
 | D6 | mockingbird has no render command in its CLI. How does the job runner start a render? | It starts `mockingbird mcp` and calls the tool over stdio. A one-shot command in mockingbird can replace that later. |
 
