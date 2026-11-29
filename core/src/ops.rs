@@ -525,7 +525,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "marker_set",
-        help: "Change a marker's length or label, until the stream's cuts are made. An empty label clears it.",
+        help: "Change a marker's length or label, until the stream's cuts are made and not while the prep job is queued or running. Removes that marker's cut, so the next prep job makes it again. An empty label clears it.",
         args: &[
             req("id", Integer, "The marker's id."),
             opt("minutes", Integer, "1, 3 or 5."),
@@ -540,7 +540,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "marker_remove",
-        help: "Remove a marker pressed by mistake, until the stream's cuts are made.",
+        help: "Remove a marker pressed by mistake, until the stream's cuts are made and not while the prep job is queued or running. Removes that marker's cut too.",
         args: &[
             req("id", Integer, "The marker's id."),
             opt(

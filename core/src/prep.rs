@@ -82,15 +82,19 @@ fn settings() -> (f64, Option<String>, Option<String>) {
     (pad, s("language"), s("model"))
 }
 
+/// The stream's prep job, if one is queued or running.
+pub(crate) fn busy(dir: &Path) -> Option<Job> {
+    jobs::list(Some(dir))
+        .into_iter()
+        .find(|j| j.kind == "prep" && matches!(j.state, JobState::Queued | JobState::Running))
+}
+
 /// Queues the prep job for a stream, unless one is already queued or running.
 pub fn start(dir: PathBuf) -> Result<Job> {
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
     p.step(CUTS)
         .map_err(|_| format!("prep needs a {CUTS} step: use the live workflow"))?;
-    if let Some(j) = jobs::list(Some(&dir))
-        .into_iter()
-        .find(|j| j.kind == "prep" && matches!(j.state, JobState::Queued | JobState::Running))
-    {
+    if let Some(j) = busy(&dir) {
         return Err(format!("the prep job {} is already {:?}", j.id, j.state).to_lowercase());
     }
     let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
@@ -154,11 +158,13 @@ fn file_arg(p: &Path) -> std::ffi::OsString {
     a
 }
 
-fn duration(ffprobe: &Path, rec: &Path) -> Option<f64> {
+/// One `format=<key>` number of the recording, such as its duration.
+fn format_number(ffprobe: &Path, rec: &Path, key: &str) -> Option<f64> {
     output(
         Command::new(ffprobe)
-            .args(["-v", "error", "-show_entries", "format=duration", "-of"])
-            .arg("csv=p=0")
+            .args(["-v", "error", "-show_entries"])
+            .arg(format!("format={key}"))
+            .args(["-of", "csv=p=0"])
             .arg(file_arg(rec)),
     )
     .ok()?
@@ -168,28 +174,44 @@ fn duration(ffprobe: &Path, rec: &Path) -> Option<f64> {
 }
 
 /// The last video keyframe at or before `at`, where a copy really starts.
-/// `at` itself when there's no video or ffprobe finds none.
-fn keyframe(ffprobe: &Path, rec: &Path, at: f64) -> f64 {
+/// `at` and the answer count from the recording's start, as `ffmpeg -ss`
+/// does; ffprobe's times count from `zero`, the file's `start_time`.
+// ponytail: with no keyframe in the 30 s before `at` (no video, a GOP
+// longer than 30 s, or ffprobe failing) this answers `at`, so the marked
+// stretch's offsets may be off by up to one GOP. Widen the window if it bites.
+fn keyframe(ffprobe: &Path, rec: &Path, at: f64, zero: f64) -> f64 {
+    let abs = at + zero;
     let probe = output(
         Command::new(ffprobe)
             .args(["-v", "error", "-select_streams", "v:0", "-skip_frame"])
             .args(["nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0"])
             .arg("-read_intervals")
-            .arg(format!("{}%{}", (at - 30.0).max(0.0), at + 0.5))
+            .arg(format!("{}%{}", (abs - 30.0).max(0.0), abs + 0.5))
             .arg(file_arg(rec)),
     );
     probe
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
-        .filter(|t| *t <= at + 0.001)
+        .filter(|t| *t <= abs + 0.001)
         .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| a.max(t))))
-        .unwrap_or(at)
+        .map_or(at, |t| (t - zero).max(0.0))
 }
 
-/// Writes through a `.tmp` beside `to`, so a stopped job leaves no half file.
+/// A marker's cut and transcript: `cuts/NN.mp4` and `cuts/NN.txt`.
+pub(crate) fn cut_files(dir: &Path, id: u64) -> (PathBuf, PathBuf) {
+    let cuts = dir.join(CUTS);
+    (
+        cuts.join(format!("{id:02}.mp4")),
+        cuts.join(format!("{id:02}.txt")),
+    )
+}
+
+/// Writes through `<to>.tmp`, so a stopped job leaves no half file.
 fn whole(to: &Path, f: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let tmp = to.with_extension("tmp");
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     let r = f(&tmp).and_then(|()| {
         fs::rename(&tmp, to).map_err(|e| format!("can't write {}: {e}", to.display()))
     });
@@ -222,7 +244,8 @@ fn prep(dir: &Path) -> Result<Value> {
     }
     let (ffmpeg, ffprobe) = (tool("ffmpeg")?, tool("ffprobe")?);
     let (pad, language, model) = settings();
-    let length = duration(&ffprobe, &rec);
+    let length = format_number(&ffprobe, &rec, "duration");
+    let zero = format_number(&ffprobe, &rec, "start_time").unwrap_or(0.0);
     let cuts = dir.join(CUTS);
     fs::create_dir_all(&cuts).map_err(|e| format!("can't make {}: {e}", cuts.display()))?;
     let mut files = vec![];
@@ -233,11 +256,8 @@ fn prep(dir: &Path) -> Result<Value> {
             println!("marker {}: outside the recording, skipped", m.id);
             continue;
         };
-        let start = keyframe(&ffprobe, &rec, s.from);
-        let (video, text) = (
-            cuts.join(format!("{name}.mp4")),
-            cuts.join(format!("{name}.txt")),
-        );
+        let start = keyframe(&ffprobe, &rec, s.from, zero);
+        let (video, text) = cut_files(&dir, m.id);
         if !video.is_file() {
             whole(&video, |tmp| {
                 output(

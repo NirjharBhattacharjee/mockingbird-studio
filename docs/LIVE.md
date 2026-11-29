@@ -280,7 +280,9 @@ text = "25 minutes on item 2, planned 10."
 ```
 
 A marker row is edited only by `marker_set` and removed only by
-`marker_remove`, and only until the stream's cuts are made.
+`marker_remove`, and only until the stream's cuts are made, never while
+the `prep` job is queued or running. An edit removes that marker's
+`cuts/NN.mp4` and `cuts/NN.txt`, so the next `prep` job makes them again.
 
 ### The `live` workflow
 

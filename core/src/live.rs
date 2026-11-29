@@ -462,14 +462,24 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
     Ok(json!({"project": dir, "marker": marker}))
 }
 
-/// Runs `f` on the stream's markers while its cuts aren't made yet.
+/// Runs `f` on the stream's markers while its cuts aren't made yet, and
+/// not while a prep job is cutting them. Then removes the marker's cut and
+/// transcript, so the next prep job makes them again.
 fn edit_markers(a: &Args, f: impl FnOnce(&mut Vec<Marker>, u64) -> Result<()>) -> Result<Value> {
     let dir = project(a)?;
     let id = a.number("id").unwrap_or_default() as u64;
     store::update_project(&dir, |p| {
-        started(p)?;
+        let live = started(p)?;
         if p.step(CUTS)?.state != State::Todo {
             return Err("the cuts are made; markers can't change now".into());
+        }
+        if live.state == LiveState::Ended
+            && let Some(j) = crate::prep::busy(&dir)
+        {
+            return Err(format!(
+                "the prep job {} is cutting the markers; wait for it or job_cancel it",
+                j.id
+            ));
         }
         let mut markers: Vec<Marker> = list(p, "marker")?;
         if !markers.iter().any(|m| m.id == id) {
@@ -478,6 +488,15 @@ fn edit_markers(a: &Args, f: impl FnOnce(&mut Vec<Marker>, u64) -> Result<()>) -
         f(&mut markers, id)?;
         put_list(p, "marker", &markers)
     })?;
+    let (video, text) = crate::prep::cut_files(&dir, id);
+    for file in [video, text] {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("can't remove {}: {e}", file.display()));
+            }
+            _ => {}
+        }
+    }
     view_of(&dir)
 }
 
