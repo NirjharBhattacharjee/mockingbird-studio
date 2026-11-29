@@ -501,7 +501,7 @@ Kinds:
 |---|---|
 | `mockingbird` | Starts `mockingbird mcp`, calls one tool (`motion`, `render`, `look`) over stdio and waits. One process per job. See D6. |
 | `tool` | A tool declared in `config.toml`, such as the voice or score script, with explicit arguments. |
-| `proxy` | `ffmpeg`, to make a preview copy. See D4. |
+| `proxy` | `ffmpeg`, to make a preview copy. See D4. M6 gives `ffmpeg` a second use, cutting a stream's marked stretches: D11 in [LIVE.md](./LIVE.md#decisions). |
 | `youtube` | The upload, from M3. See [Publishing](#publishing-m3). |
 
 A `tool` job runs only what you declared:
@@ -794,6 +794,8 @@ feeds = ["https://example.com/feed.xml"]
 - The window can read files only inside the listed project folders.
 - Operations refuse paths outside the project folder.
 - Jobs run only mockingbird, ffmpeg, the tools you declared and the upload.
+  M6 adds a second use of ffmpeg and the render command you set: D11 and
+  D12 in [LIVE.md](./LIVE.md#decisions).
 - The app never opens `~/.mockingbird/data.db`.
 
 ## Testing

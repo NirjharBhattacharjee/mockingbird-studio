@@ -207,8 +207,8 @@ has the decisions (D7 to D12), the file formats and the operations.
 Order: 1, 2, 3, 4, 5, 6, 7, 8.
 
 M6-5 touches only `ui/` and `app/`, so it can overlap M6-3 or M6-4. M6-6
-depends only on M2 and can go in any gap, but not beside M6-5: both change
-`ui/app.js`. M6-7 waits for M5-4 (#56).
+depends only on M2 and can go in any gap before M6-8, whose test uses it,
+but not beside M6-5: both change `ui/app.js`. M6-7 waits for M5-4 (#56).
 
 Two more rules for these tasks:
 
@@ -220,14 +220,14 @@ Two more rules for these tasks:
 
 | # | Task | Rating | After | Files |
 |---|---|---|---|---|
-| M6-1 | Streams in core: the `live` workflow, the plan, markers, suggestions | medium | M5 | about 8 |
+| M6-1 | Streams in core: the `live` workflow, the plan, markers, suggestions, the hold on jobs | medium | M5-1 | about 9 |
 | M6-2 | OBS: the client, timecodes, the recording's file, the end of the stream | hard | M6-1 | about 6 |
-| M6-3 | The `prep` job: cut, transcribe, submit. The runner holds jobs while live | medium | M6-1 | about 6 |
+| M6-3 | The `prep` job: cut, transcribe, submit. The scan waits while live | medium | M6-1 | about 6 |
 | M6-4 | The `render` job and its two backends | medium | M6-3 | about 6 |
 | M6-5 | Window: the stream page and the keys | medium | M6-2 | about 8 |
 | M6-6 | Notes on a stretch of the timeline | medium | M2-5 | about 5 |
 | M6-7 | Keep, drop and post a stream's clips | medium | M6-1, M5-4 | about 6 |
-| M6-8 | The agent's part: instructions, the how-to, the loop end to end | easy | M6-4, M6-7 | about 5 |
+| M6-8 | The agent's part: instructions, the how-to, the loop end to end | easy | M6-4, M6-6, M6-7 | about 5 |
 
 **M6-1 Streams in core.** The built-in `live` workflow (`cuts`, `edits`,
 `clips`). The `[live]`, `[[plan]]`, `[[marker]]` and `[[suggestion]]`
@@ -235,14 +235,24 @@ tables in `project.toml`, with the schema still 1. The operations
 `plan_set`, `plan_tick`, `stream_start`, `stream_status`, `mark`,
 `marker_set`, `marker_remove`, `suggest` and `stream_end`, and the
 `~/.mockingbird-studio/live` file that makes one stream live at a time.
-`status` shows a stream's plan, markers and state. No OBS yet: a marker
-carries the clock time, and `stream_end` takes `recording`. No job is
-queued yet either.
+`status` shows a stream's plan, markers and state. The hold comes with the
+file, so `main` never has a live stream that jobs ignore: the runner
+starts no job while the live file exists, and `jobs` says why they wait.
+`stream_start` refuses while a `youtube` job is running and names it; any
+other running job carries on and is named in the reply. A live file whose
+project is gone is reported by `stream_status` and `jobs`, and removed by
+`stream_end`. No OBS yet: a marker carries the clock time, and
+`stream_end` takes `recording`. `stream_end` queues no job yet either.
 Done when: tests cover a plan set twice that keeps its ticks, a second
 `stream_start` refused while one is live, `mark` with no project finding
 the live stream, a mark refused for a length other than 1, 3 or 5, a
 marker changed and removed, a suggestion over one line refused, `via` set
 by the layer, and two processes marking at once without losing a marker.
+They also cover a `tool` job held while a stream is live and started once
+it ends, `stream_start` refused beside a running `youtube` job with no
+live file left behind, `stream_start` allowed beside a running `tool` job,
+and a live file naming a missing folder reported by `stream_status` and
+`jobs` and cleared by `stream_end`.
 The test that every operation is a CLI command and an MCP tool still
 passes.
 
@@ -269,30 +279,36 @@ stretch, copies it out with `ffmpeg` with no re-encode, has mockingbird
 transcribe it with `[live]`'s language and model, and then submits `cuts`
 with a `marked` segment per video. It skips what's already done.
 `transcribe` joins the tools a `mockingbird` job may call. `stream_end`
-queues the job. The runner starts no job while
-`~/.mockingbird-studio/live` exists, and `jobs` says why they wait.
+queues the job. The morning scan runs from launchd, not the runner, so
+`scan` checks `~/.mockingbird-studio/live` itself: while a stream is live
+it fetches no feed and runs no command, says why, and exits cleanly.
 Measure S10 on a real recording's cuts: their total size, and the owner's
 upload speed.
 Done when: tests cover the stretch arithmetic (the pad, a marker in the
-first minute, one at the very end, one with no timecode), a `tool` job
-held while a stream is live and started once it ends, and `stream_end`
-queuing the job. An `#[ignore]` test makes a recording with `ffmpeg`,
-marks it three times and finds three cuts, three transcripts and `cuts`
-done. The PR has the S10 numbers.
+first minute, one at the very end, one with no timecode), `stream_end`
+queuing the job, and a `scan` run while a stream is live that fetches
+nothing, runs no command and says why. An `#[ignore]` test makes a
+recording with `ffmpeg`, marks it three times and finds three cuts, three
+transcripts and `cuts` done. The PR has the S10 numbers.
 
 **M6-4 The `render` job.** A job kind that takes a stream's project and a
 list of edits, and a `RenderBackend` with one method and two
 implementations: `local`, one mockingbird `render` per edit through the
 existing call, and `command`, the manifest and the command from
-`[render]` in `config.toml`. Refused while a stream is live. Each clip is
-written to the job's folder and moved into `clips/` when whole. One failed
-clip doesn't stop the rest. The job doesn't submit. Measure S11: this
-Mac's render time for a minute of clip.
+`[render]` in `config.toml`. Refused while a stream is live, and
+`stream_start` refuses while a `render` job on the `command` backend is
+running. Before the command runs, the job reads each edit and fails if one
+names a file outside the stream's `cuts/` (a clip's source, an insert, a
+sound or the look file, with links followed), so the full recording can't
+be sent. Each clip is written to the job's folder and moved into `clips/`
+when whole. One failed clip doesn't stop the rest. The job doesn't submit.
+Measure S11: this Mac's render time for a minute of clip.
 Done when: tests run the `command` backend with a stand-in script and
 cover a clean batch, one clip the script didn't write, a path that leaves
-the project, a cancel, and a refusal while a stream is live. An
-`#[ignore]` test renders one edit with the `local` backend. The PR has
-S11.
+the project, an edit that names the recording (the job fails and the
+script never runs), a cancel, a refusal while a stream is live, and
+`stream_start` refused while a `command` render is running. An `#[ignore]`
+test renders one edit with the `local` backend. The PR has S11.
 
 **M6-5 Window: the stream page.** For a project with a `cuts` step that
 hasn't ended: the plan with ticks and an editor, Start and End, a line for

@@ -272,7 +272,7 @@ Made by the owner on 25 November 2026 and passed on by the gateway session.
 | D1 | Should the app post to YouTube? | Yes. One sign-in to your own Google account, the token kept on this Mac. The upload is a job that starts when the upload step's approval is recorded. Visibility is a niche setting, private by default. README.md and AGENTS.md change in the same pull request. |
 | D2 | Is a project one video or a channel? | One video. A niche holds what's shared across a channel. |
 | D3 | May an agent record your approval through MCP? | Yes, marked `via = "mcp"` and shown as such in the window. |
-| D4 | May the app call `ffmpeg` itself to make preview copies? | Yes, for preview copies only. |
+| D4 | May the app call `ffmpeg` itself to make preview copies? | Yes, for preview copies only. M6 adds one more use: D11 in [LIVE.md](./LIVE.md#decisions). |
 | D5 | Does the app read the feeds itself? | Yes: the feed files only, never the pages they link to. |
 | D6 | mockingbird has no render command in its CLI. How does the job runner start a render? | It starts `mockingbird mcp` and calls the tool over stdio. A one-shot command in mockingbird can replace that later. |
 

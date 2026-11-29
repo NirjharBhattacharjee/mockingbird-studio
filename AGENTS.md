@@ -42,10 +42,13 @@ and say so. Don't implement it quietly.
 - mockingbird stays offline on this Mac. The one exception is the render
   backend the user chose, which may run mockingbird on a rented machine. It
   is given one render job's cuts and edit files and nothing else: not the
-  recording, not a token, not another project.
-- While a stream is live, nothing heavy runs and nothing is uploaded. The
-  job runner starts no job, and the render backend is called only after the
-  stream has ended.
+  recording, not a token, not another project. Before it calls a backend
+  that isn't this Mac, the render job refuses an edit that names a file
+  outside the stream's `cuts/` folder.
+- While a stream is live, nothing heavy starts and nothing is uploaded. A
+  stream doesn't start while an upload, or a render on the user's command,
+  is running. The job runner starts no job, the morning scan waits, and
+  the render backend is called only after the stream has ended.
 - The OBS password stays in OBS's own settings or the macOS Keychain. It
   never goes into a project folder, a config file, a log or a tool's reply.
 - Nothing is posted without an approval of the upload step in

@@ -88,7 +88,8 @@ change to AGENTS.md is in the same pull request as this document.
    rather have a provider built in.
 3. *Only a render job's own files leave.* The cuts and edit files of the
    clips being rendered. Never the full recording, a token or another
-   project.
+   project. The job reads each edit before it runs the command and refuses
+   one that names a file outside the stream's `cuts/`.
 4. *There's no cloud account yet*, and autopilot spends no money. The
    command itself and the measured test run are in PLAN.md's "Needs money"
    list. The free tasks test the command backend against a stand-in script.
@@ -147,7 +148,8 @@ already says so when the quota is spent, and you run it again the next day.
 ## Decisions
 
 The first four are the owner's, made on 29 November 2026. The last two are
-this plan's choices and wait for a yes.
+this plan's choices. The gateway approved them on autopilot on 29 November
+2026, and the owner has yet to confirm them.
 
 | | Question | Decided |
 |---|---|---|
@@ -155,8 +157,8 @@ this plan's choices and wait for a yes.
 | D8 | What runs while the stream is live? | Nothing heavy, and no upload. Markers, the plan and suggestions only. |
 | D9 | Where do clips render? | In the cloud on machines thrown away after each stream, at most $20 a month for about 30 streams of 15 clips. The Mac transcribes. Until there's an account, on this Mac. |
 | D10 | Are there approvals between the end of the stream and the clips? | No. Posting keeps its approval. |
-| D11 | May the app cut marked stretches out of the recording with `ffmpeg`? | Proposed: yes, as a copy with no re-encode. |
-| D12 | Is the cloud backend built into the app? | Proposed: no. It's a command you set in `config.toml`. |
+| D11 | May the app cut marked stretches out of the recording with `ffmpeg`? | Yes, as a copy with no re-encode. Approved by the gateway on autopilot, 29 November 2026. Owner to confirm. |
+| D12 | Is the cloud backend built into the app? | No. It's a command you set in `config.toml`. Approved by the gateway on autopilot, 29 November 2026. Owner to confirm. |
 
 ## Requirements
 
@@ -169,8 +171,9 @@ this plan's choices and wait for a yes.
 4. A marker is never lost. If OBS doesn't answer, the marker is still
    written, with the clock time.
 5. Your agent can write a suggestion, and the stream page shows the latest.
-6. While a stream is live the job runner starts no job, and nothing is
-   uploaded.
+6. While a stream is live the job runner starts no job, the morning scan
+   waits, and nothing is uploaded. A stream doesn't start while an upload
+   is running.
 7. When the stream ends, each marker's stretch is cut from the recording
    and transcribed, with no approval and no agent.
 8. A render job renders a list of edits through the backend in
@@ -300,7 +303,7 @@ All in the one table, so each is a CLI command and an MCP tool.
 |---|---|---|
 | `plan_set` | project, items | Replaces the plan. `items` is JSON: `[{id?, title, minutes?}]`. An item sent with its `id` keeps its tick. |
 | `plan_tick` | project, id, undo? | Ticks an item with the time, or unticks it. |
-| `stream_start` | project | Starts the stream: refuses if another is live, asks OBS to record if it isn't, writes `[live]`. |
+| `stream_start` | project | Starts the stream: refuses if another is live or a job that uploads is running, asks OBS to record if it isn't, writes `[live]`. |
 | `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream. |
 | `mark` | minutes, label?, project? | Writes a marker for the last 1, 3 or 5 minutes. |
 | `marker_set` | id, minutes?, label?, project? | Changes a marker's length or label. |
@@ -312,7 +315,8 @@ All in the one table, so each is a CLI command and an MCP tool.
 
 - One stream is live at a time. `stream_start` writes the stream's path to
   `~/.mockingbird-studio/live`, and `stream_end` removes it. That file is
-  how `mark` finds the project and how the runner knows to hold jobs.
+  how `mark` finds the project and how the runner knows to hold jobs. See
+  [What waits while you're live](#what-waits-while-youre-live).
 - `mark` never fails because of OBS. It writes `at` from the clock first.
   If OBS answers, it adds `timecode`. Its reply says when OBS isn't
   recording, and the stream page shows that as a warning.
@@ -367,6 +371,32 @@ Tools, WebSocket Server Settings.
   same. Bind it to a Stream Deck button or any launcher.
 - Pressing a key twice makes two markers. Remove one on the stream page.
 
+## What waits while you're live
+
+Each of these checks one thing: whether `~/.mockingbird-studio/live` is
+there.
+
+- **The runner starts no job of any kind.** Queued jobs wait, and `jobs`
+  says why.
+- **A stream doesn't start over a job that uploads.** `stream_start`
+  refuses while a `youtube` job, or a `render` job on the `command`
+  backend, is running. It names the job: wait for it or cancel it.
+  `stream_start` writes the live file before it looks at the jobs, so the
+  runner can't start one in between, and removes the file when it refuses.
+- **Any other job that was already running carries on**: mockingbird and
+  `ffmpeg` on this Mac, and the tools you declared. `stream_start`'s reply
+  names it.
+- **The morning scan waits.** launchd starts it, not the runner, so `scan`
+  checks for itself. While a stream is live it fetches no feed and runs no
+  command, however it was started, and says why. From launchd that's a
+  line in the scan's log and a clean exit. That day's scan isn't made up
+  later: run it from the Today page or the command line after the stream.
+- **A live file left behind.** If the project it names is gone,
+  `stream_status` and `jobs` say so and give the path. The runner goes on
+  holding, because the folder may be on a disk that isn't plugged in, and
+  a stream is never ended on a guess. `stream_end` with that path removes
+  the file and does nothing else.
+
 ## After the stream: the `prep` job
 
 `stream_end` queues one `prep` job for the stream. For each marker, in
@@ -392,9 +422,6 @@ because nothing in it was a choice: the stretches are your markers.
   running it again after a failure carries on.
 - `transcribe` joins `motion`, `render` and `look` in the tools a
   `mockingbird` job may call.
-- **While a stream is live the runner starts no job of any kind.** Queued
-  jobs wait, and `jobs` says why. A job that was already running when the
-  stream started carries on, and `stream_start`'s reply names it.
 
 ### The transcription model
 
@@ -442,9 +469,17 @@ writes each `out`. It reads the edit to find the cuts it uses. When it
 exits, each `out` that exists is an output and each one missing is an
 error with the clip's name.
 
+Before the command runs, the job reads every edit in the batch and checks
+each file it names: every clip's source, every insert, every sound and the
+look file. Each has to be inside `<stream>/cuts/`, with links followed. If
+one isn't, the job fails before the command starts and names the edit and
+the file. So an edit that points at the full recording can't send it
+anywhere. The `local` backend makes no such check, because nothing leaves.
+
 For both:
 
-- The job is refused while a stream is live.
+- The job is refused while a stream is live. A stream doesn't start while
+  a `command` render is running.
 - A clip is written to the job's own folder and moved into `clips/` when
   it's whole. A failed render leaves no half clip, and a re-render replaces
   the old file.
@@ -533,8 +568,9 @@ backend = "local"
 
 ## Security and privacy
 
-- While a stream is live the app's only network use is OBS on
-  `127.0.0.1`. The runner starts no job, so nothing is uploaded.
+- While a stream is live nothing is uploaded: a stream doesn't start over
+  an upload or a `command` render, the runner starts no job, and the scan
+  waits. The stream's own network use is OBS on `127.0.0.1`.
 - The app never connects to OBS on another host.
 - The OBS password is read when needed and never stored by the app outside
   the Keychain, logged or returned.
@@ -543,6 +579,8 @@ backend = "local"
   after the stream has ended.
 - A manifest lists only edit files and clip paths inside the stream's
   project folder. A path that leaves the folder is refused, as everywhere.
+  An edit that names a file outside `cuts/` is refused before the command
+  runs, so the recording can't be sent.
 - A suggestion, a marker's label and a plan item are text from you or your
   agent. The window sets them with `textContent`.
 - `[live] instructions` is your own text, passed to your own agent.
@@ -559,9 +597,18 @@ backend = "local"
 - The `prep` job needs `ffmpeg` and mockingbird, so its test is `#[ignore]`
   and makes its own recording with `ffmpeg`'s test source.
 - The `render` job is tested through the `command` backend with a stand-in
-  script. The `local` backend's test is `#[ignore]`.
+  script. One test gives it an edit that names the recording and finds the
+  job failed and the script never run. The `local` backend's test is
+  `#[ignore]`.
 - The runner's hold is tested with a `tool` job: queued while a stream is
   live, started once it ends.
+- `stream_start` is tested beside a running `youtube` job (refused, and no
+  live file left), a running `command` render (refused) and a running
+  `tool` job (started, and the reply names the job).
+- The scan's wait is tested by running `scan` while a stream is live: no
+  feed fetched, no command run, and a reply that says why.
+- A live file that names a missing folder is tested through
+  `stream_status`, `jobs` and `stream_end`.
 - The end-to-end test submits the cuts itself, so it runs without `ffmpeg`.
 - The stream page's evidence is screenshots, and a run by hand against OBS.
 
@@ -591,4 +638,6 @@ backend = "local"
 | Clearing old cuts | the disk fills. A stream's cuts are a few gigabytes |
 | Vertical shorts from a stream | the live-clips skill covers them |
 | A provider built into the app | never, unless D12 is reversed |
+| B-roll, music or a look file in a clip the `command` backend renders | a clip needs one. The check then has to allow a second folder |
+| Running the scan that waited, once the stream ends | you miss a morning's shortlist more than once |
 | Reading YouTube's live chat or viewer count | someone asks, and accepts a wider Google scope and network use while live |
