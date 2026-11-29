@@ -324,8 +324,10 @@ All in the one table, so each is a CLI command and an MCP tool.
   stream in OBS first. If OBS is still recording, it stops the recording
   and takes the file's path from OBS's reply. If OBS already stopped, it
   takes the newest file in OBS's recording folder that changed since the
-  stream started. `recording` names the file yourself, for when neither
-  works or OBS has quit.
+  recording began (`record_zero`, less 5 seconds). With no `record_zero`
+  OBS never said it recorded this stream, so no file is guessed.
+  `recording` names the file yourself, for when neither works or OBS has
+  quit.
 - `stream_status` leaves the stream live when OBS doesn't answer, and says
   so. A stream is never ended on a guess, because ending it lets heavy jobs
   start.
@@ -344,11 +346,12 @@ Tools, WebSocket Server Settings.
 - The requests used: `GetRecordStatus` (is it recording, and the
   recording's timecode), `GetStreamStatus`, `StartRecord`, `StopRecord`
   (its reply names the file), `GetRecordDirectory`.
-- The host is `127.0.0.1`, a constant. The port and the password come from
-  OBS's own settings file for the WebSocket server. If that file can't be
-  read on a given OBS version (S7), the fallback is the Keychain, through
-  the code that already holds the Google token, and an `obs_connect`
-  operation that takes the password from a file.
+- The host is `127.0.0.1`, a constant. The port and the password are read
+  from OBS's own settings file for the WebSocket server each time they're
+  needed, and never stored:
+  `~/Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json`.
+  S7 found it plain JSON on OBS 33, so there's no Keychain fallback and no
+  `obs_connect` operation.
 - The password is never written to `config.toml`, `project.toml`, a job
   file or a log, and no operation returns it.
 - Where a stretch sits in the recording comes from the timecode OBS gives
@@ -572,8 +575,8 @@ backend = "local"
   an upload or a `command` render, the runner starts no job, and the scan
   waits. The stream's own network use is OBS on `127.0.0.1`.
 - The app never connects to OBS on another host.
-- The OBS password is read when needed and never stored by the app outside
-  the Keychain, logged or returned.
+- The OBS password is read from OBS's own `config.json` each time it's
+  needed, and never stored, logged or returned by the app.
 - The app itself contacts no cloud machine. The `command` backend runs a
   program you named in `config.toml`, with one render job's manifest, only
   after the stream has ended.

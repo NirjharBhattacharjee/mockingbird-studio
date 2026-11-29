@@ -6,6 +6,7 @@ pub mod live;
 pub mod mcp;
 pub mod mockingbird;
 pub mod niche;
+pub mod obs;
 pub mod ops;
 pub mod project;
 pub mod proxy;
