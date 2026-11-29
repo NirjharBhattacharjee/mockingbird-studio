@@ -15,9 +15,11 @@ workflow templates. What was built, and in what order, is in
 [docs/](./docs/): the [PRD](./docs/PRD.md), the [design](./docs/DESIGN.md)
 and the [tasks](./docs/PLAN.md).
 
-Next is live streams: mark moments from OBS with a key while you're live,
-and find them cut, edited and waiting for your yes after the stream. That
-plan is in [docs/LIVE.md](./docs/LIVE.md). None of it is built yet.
+Live streams: mark moments from OBS with a key while you're live, and find
+them cut, edited and waiting for your yes after the stream. Your agent edits
+them and renders them on this Mac, or through a command you set. The design
+is in [docs/LIVE.md](./docs/LIVE.md), and setting up OBS is in
+[docs/OBS.md](./docs/OBS.md). A cloud render command isn't built yet.
 
 The rest of this README is the first plan, written after doing the whole
 pipeline by hand once, on 24 November 2026.
@@ -188,8 +190,8 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
   the upload step.
 - Go online except for what you asked for: the feeds you listed, assets you
   approved for download, and the upload to your own channel that you
-  approved. Live streams will add two: OBS on this Mac, and the render
-  backend you set, which is called only after a stream has ended.
+  approved. Live streams add two: OBS on this Mac, and the render backend
+  you set, which is called only after a stream has ended.
 - Ask for an account. The only sign-in is to your own Google account, for
   posting, and everything else works without it.
 

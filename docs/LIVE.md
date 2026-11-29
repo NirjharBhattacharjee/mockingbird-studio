@@ -470,8 +470,10 @@ command = ["/absolute/path/to/render-remote", "{manifest}"]
 ```
 
 The command renders each edit with mockingbird, wherever it likes, and
-writes each `out`. It reads the edit to find the cuts it uses. When it
-exits, each `out` that exists is an output and each one missing is an
+writes each `out`. It writes each one to a temporary name beside it and
+renames it into place when it's whole, so a crash mid-write never leaves
+half a clip that gets moved into `clips/`. It reads the edit to find the
+cuts it uses. When it exits, each `out` that exists is an output and each one missing is an
 error with the clip's name.
 
 Before the command runs, the job reads every edit in the batch and checks
