@@ -1020,4 +1020,21 @@ via = "window"
     ]);
     assert!(!ok && out.contains("already posted"), "{out}");
     assert_eq!(w.fake.lock().unwrap().inserts, 2);
+
+    // A stopped upload of the short names its step, so job_start doesn't
+    // fall back to the film.
+    let claim = "\n[[post]]\nstep = \"upload-hook\"\nround = 1\nat = \"2026-11-26T09:00:00Z\"\njob = \"20261126-090000-dead\"\nstate = \"uploading\"\nchannel = \"main\"\nvisibility_asked = \"private\"\n";
+    std::fs::write(w.project.join("project.toml"), w.project_toml() + claim).unwrap();
+    let v = w.status();
+    let step = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "upload-hook")
+        .unwrap_or_else(|| panic!("{v}"));
+    let waiting = step["upload"]["waiting"].as_str().unwrap_or_default();
+    assert!(
+        waiting.contains("youtube job, step upload-hook with again"),
+        "{step}"
+    );
 }

@@ -111,9 +111,7 @@ pub fn posts(step: &Step) -> bool {
 /// YouTube would take.
 pub fn check_short(dir: &Path, step: &Step) -> Result<()> {
     let short = step.short.as_deref().unwrap_or_default();
-    let sheet = the_only(step, Kind::Text, "sheet")
-        .ok()
-        .filter(|s| s.path.ends_with(".toml"));
+    let sheet = short_sheet(step).ok().filter(|s| s.path.ends_with(".toml"));
     let (2, true, Some(sheet)) = (
         step.outputs.len(),
         step.outputs.iter().any(|o| o.path == short),
@@ -273,19 +271,22 @@ pub fn status(p: &Project, step: &str, jobs: &[Job]) -> Value {
     let busy = jobs.iter().any(|j| sending(j, step)) || mine.iter().any(|x| live(x));
     let posted = mine.iter().any(|x| x.state.is_none());
     let stopped = mine.iter().any(|x| x.state.is_some());
+    let on = if step == STEP {
+        String::new()
+    } else {
+        format!(", step {step}")
+    };
     let waiting = if busy {
         None
     } else if stopped {
         let again = if posted { " with again" } else { "" };
         Some(format!(
-            "An upload stopped before it finished. Start the youtube job{again}: it asks YouTube how far that upload got before sending anything."
+            "An upload stopped before it finished. Start the youtube job{on}{again}: it asks YouTube how far that upload got before sending anything."
         ))
     } else if !posted && approved(p, step).is_ok() {
-        Some(
-            error.unwrap_or_else(|| {
-                "Nothing is posting. Start it with job_start, kind youtube.".into()
-            }),
-        )
+        Some(error.unwrap_or_else(|| {
+            format!("Nothing is posting. Start it with job_start, kind youtube{on}.")
+        }))
     } else {
         None
     };

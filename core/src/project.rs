@@ -490,6 +490,14 @@ impl Project {
         });
     }
 
+    /// Refuses a project with no film step: a lone short has nothing to keep.
+    fn has_film(&self) -> Result<()> {
+        self.step("film").map(|_| ()).map_err(|_| {
+            "this project has no film step: it is one short, posted through its own upload step"
+                .into()
+        })
+    }
+
     /// Keeps or drops one short of the `shorts` step's round in review.
     /// Deciding again adds a row; the latest one counts.
     pub fn short_decide(
@@ -500,12 +508,7 @@ impl Project {
         via: Via,
         now: Timestamp,
     ) -> Result<&Decision> {
-        if self.step("film").is_err() {
-            return Err(
-                "this project has no film step: it is one short, posted through its own upload step"
-                    .into(),
-            );
-        }
+        self.has_film()?;
         let step = self.step(SHORTS)?;
         if step.state != State::Review {
             return Err(format!(
@@ -532,12 +535,7 @@ impl Project {
     /// Refuses `path` unless it's a short of the approved shorts round that
     /// was kept. Undecided counts as not kept.
     pub fn short_kept(&self, path: &str) -> Result<()> {
-        if self.step("film").is_err() {
-            return Err(
-                "this project has no film step: it is one short, posted through its own upload step"
-                    .into(),
-            );
-        }
+        self.has_film()?;
         let step = self.step(SHORTS)?;
         if !matches!(step.state, State::Approved | State::Done) {
             return Err(format!(
