@@ -775,8 +775,9 @@ fn submit(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     let paths: Vec<String> = outputs.iter().map(|o| o.path.clone()).collect();
     let mut v = store::update_project(&dir, |p| {
-        if upload::posts(p.step(&step)?) {
-            upload::check_idle(p, &step)?;
+        // A new round of an approved step sends later steps back too.
+        for s in p.later(&step) {
+            upload::check_idle(p, &s)?;
         }
         p.submit(&step, outputs, a.opt("summary"), via, Timestamp::now())?;
         // After the gate check, so a gate refusal comes first. An Err here
@@ -954,7 +955,10 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
 fn redo(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     store::update_project(&a.project()?, |p| {
-        upload::check_idle(p, &step)?;
+        // The cascade sends later steps back too, so none may be sending.
+        for s in p.later(&step) {
+            upload::check_idle(p, &s)?;
+        }
         p.redo(&step, &a.text("note"), via, Timestamp::now())?;
         Ok(json!(p.last_decision(&step)))
     })

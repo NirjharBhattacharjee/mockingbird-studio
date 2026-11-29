@@ -664,6 +664,65 @@ fn a_live_claim_stops_a_second_run() {
 }
 
 #[test]
+fn a_redo_is_refused_while_a_later_steps_upload_is_live() {
+    let w = World::new(|_| {});
+    let id = "20261126-100000-cafe";
+    let job = w.home.path().join("jobs").join(id).join("job.toml");
+    std::fs::create_dir_all(job.parent().unwrap()).unwrap();
+    let running = format!(
+        "id = \"{id}\"\nkind = \"youtube\"\ntool = \"upload\"\ncommand = []\nstate = \"running\"\ncreated = \"2026-11-26T10:00:00Z\"\n"
+    );
+    std::fs::write(&job, &running).unwrap();
+    let p = w.project_toml()
+        + &format!(
+            r#"
+[[step]]
+id = "shorts"
+gate = true
+state = "approved"
+round = 1
+[[step.output]]
+path = "shorts/hook.mp4"
+kind = "video"
+
+[[step]]
+id = "upload-hook"
+gate = true
+after = ["shorts"]
+state = "approved"
+round = 1
+short = "shorts/hook.mp4"
+
+[[post]]
+step = "upload-hook"
+round = 1
+at = "{}"
+job = "{id}"
+state = "uploading"
+channel = "main"
+visibility_asked = "private"
+"#,
+            jiff::Timestamp::now()
+        );
+    std::fs::write(w.project.join("project.toml"), p).unwrap();
+    let dir = w.project.to_str().unwrap();
+    let redo = || w.cli(&["redo", "--project", dir, "--step", "shorts", "--note", "x"]);
+    let (ok, out) = redo();
+    assert!(
+        !ok && out.contains("uploading the upload-hook step now"),
+        "{out}"
+    );
+    assert!(!w.project_toml().contains("decision = \"redo\""));
+
+    // Once the job ends, the redo goes through and sends the short back.
+    std::fs::write(&job, running.replace("running", "done")).unwrap();
+    let (ok, out) = redo();
+    assert!(ok, "{out}");
+    let p = w.project_toml();
+    assert!(p.contains("shorts was sent back for a redo"), "{p}");
+}
+
+#[test]
 fn chunks_that_google_never_takes_give_up_after_five() {
     let w = World::new(|f| f.stall = true);
     let (ok, out) = w.upload();
