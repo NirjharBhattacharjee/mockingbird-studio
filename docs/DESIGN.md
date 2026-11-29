@@ -776,6 +776,19 @@ feeds = ["https://example.com/feed.xml"]
   workflow), and the window hides Keep and Drop there. Undecided counts as
   not kept; only `keep` rows are candidates to post. A keep isn't a post
   approval: each short still needs its own approved upload and sheet.
+- `short_upload` (project, path) adds the upload step for one kept short,
+  once `shorts` is approved: a gate named `upload-<file name>`, after
+  `shorts`, with `short = "<path>"` on it. Asking again returns the same
+  step; dropped and undecided shorts are refused. The agent submits two
+  files to it: the short, and a `.toml` sheet laid out like
+  `description/sheet.toml` (chapters optional). Approving it is the one
+  approval for both, and queues a `youtube` job for that step
+  (`--step=<id>`). It posts like the film, private through MCP, but with no
+  thumbnail. Posts, claims and busy jobs are per step, so the film and each
+  short post exactly once, apart. The job checks the keep again when it
+  runs, so a redone `shorts` round takes the short back. `status` puts each
+  short step's posts under its own `upload`; `sheet` takes an optional step
+  to show a short's sheet.
 
 ## Security and privacy
 

@@ -54,6 +54,10 @@ pub struct Step {
     /// Who is working on the step, from `claim`. `submit` clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<Claim>,
+    /// On a step `short_upload` added: the kept short it posts, as listed in
+    /// the shorts step's outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
     /// Keys this version doesn't know, kept so a write never drops them.
     #[serde(flatten)]
     pub rest: toml::Table,
@@ -261,6 +265,7 @@ impl Project {
                 summary: None,
                 outputs: vec![],
                 claim: None,
+                short: None,
                 rest: Default::default(),
             })
             .collect();
@@ -485,6 +490,14 @@ impl Project {
         });
     }
 
+    /// Refuses a project with no film step: a lone short has nothing to keep.
+    fn has_film(&self) -> Result<()> {
+        self.step("film").map(|_| ()).map_err(|_| {
+            "this project has no film step: it is one short, posted through its own upload step"
+                .into()
+        })
+    }
+
     /// Keeps or drops one short of the `shorts` step's round in review.
     /// Deciding again adds a row; the latest one counts.
     pub fn short_decide(
@@ -495,12 +508,7 @@ impl Project {
         via: Via,
         now: Timestamp,
     ) -> Result<&Decision> {
-        if self.step("film").is_err() {
-            return Err(
-                "this project has no film step: it is one short, posted through its own upload step"
-                    .into(),
-            );
-        }
+        self.has_film()?;
         let step = self.step(SHORTS)?;
         if step.state != State::Review {
             return Err(format!(
@@ -522,6 +530,70 @@ impl Project {
             rest: Default::default(),
         });
         Ok(self.decisions.last().unwrap())
+    }
+
+    /// Refuses `path` unless it's a short of the approved shorts round that
+    /// was kept. Undecided counts as not kept.
+    pub fn short_kept(&self, path: &str) -> Result<()> {
+        self.has_film()?;
+        let step = self.step(SHORTS)?;
+        if !matches!(step.state, State::Approved | State::Done) {
+            return Err(format!(
+                "step {SHORTS:?} is {:?}; a short is posted once its round is approved",
+                step.state
+            ));
+        }
+        match self.output_decision(SHORTS, path).map(|d| d.decision) {
+            Some(Verdict::Keep) => Ok(()),
+            Some(_) => Err(format!("{path:?} was dropped, so it isn't posted")),
+            None => Err(format!(
+                "{path:?} wasn't kept in this round of shorts, so it isn't posted"
+            )),
+        }
+    }
+
+    /// Adds the upload step for one kept short: a gate after `shorts`,
+    /// `upload-<file name>`, which takes the short and its sheet and posts
+    /// when approved. Asking again returns the same step.
+    pub fn short_upload(&mut self, path: &str) -> Result<&Step> {
+        self.short_kept(path)?;
+        if let Some(i) = self
+            .steps
+            .iter()
+            .position(|s| s.short.as_deref() == Some(path))
+        {
+            return Ok(&self.steps[i]);
+        }
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let name: String = stem
+            .chars()
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c,
+                _ => '-',
+            })
+            .collect();
+        let id = format!("upload-{name}");
+        if self.step(&id).is_ok() {
+            return Err(format!(
+                "there's already a step {id:?}; give the short another file name"
+            ));
+        }
+        self.steps.push(Step {
+            id,
+            gate: true,
+            after: vec![SHORTS.into()],
+            state: State::Todo,
+            round: 0,
+            summary: None,
+            outputs: vec![],
+            claim: None,
+            short: Some(path.into()),
+            rest: Default::default(),
+        });
+        Ok(self.steps.last().unwrap())
     }
 
     /// The latest keep or drop on `path` in step `id`'s current round.
