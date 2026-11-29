@@ -280,7 +280,9 @@ text = "25 minutes on item 2, planned 10."
 ```
 
 A marker row is edited only by `marker_set` and removed only by
-`marker_remove`, and only until the stream's cuts are made.
+`marker_remove`, and only until the stream's cuts are made, never while
+the `prep` job is queued or running. An edit removes that marker's
+`cuts/NN.mp4` and `cuts/NN.txt`, so the next `prep` job makes them again.
 
 ### The `live` workflow
 
@@ -304,7 +306,7 @@ All in the one table, so each is a CLI command and an MCP tool.
 | `plan_set` | project, items | Replaces the plan. `items` is JSON: `[{id?, title, minutes?}]`. An item sent with its `id` keeps its tick. |
 | `plan_tick` | project, id, undo? | Ticks an item with the time, or unticks it. |
 | `stream_start` | project | Starts the stream: refuses if another is live or a job that uploads is running, asks OBS to record if it isn't, writes `[live]`. |
-| `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream. |
+| `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream and queues the `prep` job, as `stream_end` does. |
 | `mark` | minutes, label?, project? | Writes a marker for the last 1, 3 or 5 minutes. |
 | `marker_set` | id, minutes?, label?, project? | Changes a marker's length or label. |
 | `marker_remove` | id, project? | Removes a marker pressed by mistake. |
@@ -324,8 +326,10 @@ All in the one table, so each is a CLI command and an MCP tool.
   stream in OBS first. If OBS is still recording, it stops the recording
   and takes the file's path from OBS's reply. If OBS already stopped, it
   takes the newest file in OBS's recording folder that changed since the
-  stream started. `recording` names the file yourself, for when neither
-  works or OBS has quit.
+  recording began (`record_zero`, less 5 seconds). With no `record_zero`
+  OBS never said it recorded this stream, so no file is guessed.
+  `recording` names the file yourself, for when neither works or OBS has
+  quit.
 - `stream_status` leaves the stream live when OBS doesn't answer, and says
   so. A stream is never ended on a guess, because ending it lets heavy jobs
   start.
@@ -344,11 +348,12 @@ Tools, WebSocket Server Settings.
 - The requests used: `GetRecordStatus` (is it recording, and the
   recording's timecode), `GetStreamStatus`, `StartRecord`, `StopRecord`
   (its reply names the file), `GetRecordDirectory`.
-- The host is `127.0.0.1`, a constant. The port and the password come from
-  OBS's own settings file for the WebSocket server. If that file can't be
-  read on a given OBS version (S7), the fallback is the Keychain, through
-  the code that already holds the Google token, and an `obs_connect`
-  operation that takes the password from a file.
+- The host is `127.0.0.1`, a constant. The port and the password are read
+  from OBS's own settings file for the WebSocket server each time they're
+  needed, and never stored:
+  `~/Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json`.
+  S7 found it plain JSON on OBS 33, so there's no Keychain fallback and no
+  `obs_connect` operation.
 - The password is never written to `config.toml`, `project.toml`, a job
   file or a log, and no operation returns it.
 - Where a stretch sits in the recording comes from the timecode OBS gives
@@ -572,8 +577,8 @@ backend = "local"
   an upload or a `command` render, the runner starts no job, and the scan
   waits. The stream's own network use is OBS on `127.0.0.1`.
 - The app never connects to OBS on another host.
-- The OBS password is read when needed and never stored by the app outside
-  the Keychain, logged or returned.
+- The OBS password is read from OBS's own `config.json` each time it's
+  needed, and never stored, logged or returned by the app.
 - The app itself contacts no cloud machine. The `command` backend runs a
   program you named in `config.toml`, with one render job's manifest, only
   after the stream has ended.
