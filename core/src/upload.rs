@@ -14,8 +14,9 @@
 //! it got before starting anything new.
 //!
 //! A film's kept short posts the same way through its own step, which
-//! `short_upload` adds: the step id is passed as `--step=<id>`, its sheet is
-//! the step's own, and it has no thumbnail. Each step posts once.
+//! `short_upload` adds, and so does a stream's kept clip: the step id is
+//! passed as `--step=<id>`, its sheet is the step's own, and only a clip's
+//! may carry a thumbnail. Each step posts once.
 //!
 //! It talks only to Google's token address and YouTube's API host, and the
 //! upload session must stay on that host. The access token is never
@@ -32,7 +33,7 @@ use serde_json::{Value, json};
 
 use crate::jobs::{self, Job, JobState};
 use crate::niche::Visibility;
-use crate::project::{Kind, Output, Post, Project, Result, State, Step, Verdict, Via};
+use crate::project::{CLIPS, Kind, Output, Post, Project, Result, State, Step, Verdict, Via};
 use crate::sheet::{self, Sheet};
 use crate::store::{self, Config, PROJECT_FILE};
 use crate::youtube;
@@ -56,7 +57,7 @@ struct Plan {
     video: PathBuf,
     size: u64,
     sheet: Sheet,
-    /// None for a short.
+    /// None for a short, and for a clip sent without one.
     thumbnail: Option<PathBuf>,
     label: String,
     visibility: Visibility,
@@ -108,20 +109,36 @@ pub fn posts(step: &Step) -> bool {
 }
 
 /// A short's upload step takes the short and one `.toml` sheet that
-/// YouTube would take.
+/// YouTube would take. A clip's may take a thumbnail as well, under the
+/// thumbnail step's rules.
 pub fn check_short(dir: &Path, step: &Step) -> Result<()> {
     let short = step.short.as_deref().unwrap_or_default();
     let sheet = short_sheet(step).ok().filter(|s| s.path.ends_with(".toml"));
-    let (2, true, Some(sheet)) = (
-        step.outputs.len(),
+    let images: Vec<String> = step
+        .outputs
+        .iter()
+        .filter(|o| o.kind == Kind::Image)
+        .map(|o| o.path.clone())
+        .collect();
+    let clip = step.after == [CLIPS];
+    let (true, true, Some(sheet)) = (
+        step.outputs.len() == 2 + images.len() && images.len() <= usize::from(clip),
         step.outputs.iter().any(|o| o.path == short),
         sheet,
     ) else {
+        let more = if clip {
+            ", and a thumbnail if you like"
+        } else {
+            ""
+        };
         return Err(format!(
-            "the {} step takes two files: {short} and its sheet, a .toml file",
+            "the {} step takes two files: {short} and its sheet, a .toml file{more}",
             step.id
         ));
     };
+    if !images.is_empty() {
+        crate::thumbnail::check(dir, &images)?;
+    }
     store::read::<Sheet>(&dir.join(&sheet.path))?
         .check()
         .map_err(|e| format!("{}: {e}", sheet.path))
@@ -213,7 +230,11 @@ fn plan(dir: &Path, id: &str, again: bool, private: bool) -> Result<Plan> {
             // A redone shorts step or a changed keep takes the short back.
             p.short_kept(short)?;
             let path = short_sheet(step)?.path;
-            (sheet::submitted(dir, id, &path, step.round)?.0, None)
+            let thumbnail = step.outputs.iter().find(|o| o.kind == Kind::Image);
+            (
+                sheet::submitted(dir, id, &path, step.round)?.0,
+                thumbnail.map(|t| dir.join(&t.path)),
+            )
         }
     };
     let (label, visibility) = target(&p, &store::read_config()?, id, private)?;

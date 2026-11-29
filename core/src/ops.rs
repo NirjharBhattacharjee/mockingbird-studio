@@ -203,13 +203,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "short_decide",
-        help: "Keep or drop one short of the shorts step while its round is in review. Written to project.toml with the time; deciding again adds a row and the latest counts. status shows each short's decision.",
+        help: "Keep or drop one short of a film's shorts step, or one clip of a stream's clips step, while its round is in review. Written to project.toml with the time; deciding again adds a row and the latest counts. status shows each one's decision.",
         args: &[
             PROJECT,
             req(
                 "path",
                 Text,
-                "The short, as listed in the shorts step's outputs.",
+                "The short or clip, as listed in the shorts or clips step's outputs.",
             ),
             req("decision", Text, "keep or drop."),
             opt("note", Text, "Why."),
@@ -218,13 +218,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "short_upload",
-        help: "Add the upload step for one kept short of a film, once the shorts round is approved: a gate named upload-<file name>. Submit the short and its sheet (a .toml laid out like description/sheet.toml) to it; approving it posts that short, with no thumbnail. Asking again returns the same step. Dropped and undecided shorts are refused.",
+        help: "Add the upload step for one kept short of a film, or one kept clip of a stream, once its shorts or clips round is approved: a gate named upload-<file name>. Submit the video and its sheet (a .toml laid out like description/sheet.toml) to it, and for a clip a thumbnail if you like (1280x720 PNG or JPEG, under 2 MB); approving it posts that video, and the job sets the thumbnail after it. Asking again returns the same step. Dropped and undecided ones are refused.",
         args: &[
             PROJECT,
             req(
                 "path",
                 Text,
-                "The short, as listed in the shorts step's outputs.",
+                "The short or clip, as listed in the shorts or clips step's outputs.",
             ),
         ],
         run: short_upload,
