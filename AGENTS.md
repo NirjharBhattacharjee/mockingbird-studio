@@ -24,14 +24,30 @@ If a task, a review comment or your own idea would cross one of these, stop
 and say so. Don't implement it quietly.
 
 - No LLM calls from the app. The agent is the user's MCP client. The morning
-  scan runs a CLI the user configures.
+  scan runs a CLI the user configures. Suggestions during a stream are
+  written by the user's agent through an MCP tool. The app stores and shows
+  them.
 - No paywall, usage cap, licence key or telemetry. The app has no account of
   its own. The one sign-in is to the user's own Google account, used only to
-  post to their YouTube channel, and everything else works without it.
+  post to their YouTube channel, and everything else works without it. A
+  cloud render backend runs under the user's own cloud account, set up
+  outside the app. The app holds no cloud credentials.
 - Network only for what the user asked for: the feeds they listed, downloads
-  they approved, and the YouTube upload they approved (Google's token
+  they approved, the YouTube upload they approved (Google's token
   and revoke addresses, `oauth2.googleapis.com/token` and
-  `oauth2.googleapis.com/revoke`, and YouTube's API, nothing else). mockingbird itself stays offline.
+  `oauth2.googleapis.com/revoke`, and YouTube's API), and OBS on this Mac
+  (its WebSocket server on `127.0.0.1`, never another host). Nothing else.
+  The app itself contacts no cloud machine. The render backend the user set
+  in `config.toml` may.
+- mockingbird stays offline on this Mac. The one exception is the render
+  backend the user chose, which may run mockingbird on a rented machine. It
+  is given one render job's cuts and edit files and nothing else: not the
+  recording, not a token, not another project.
+- While a stream is live, nothing heavy runs and nothing is uploaded. The
+  job runner starts no job, and the render backend is called only after the
+  stream has ended.
+- The OBS password stays in OBS's own settings or the macOS Keychain. It
+  never goes into a project folder, a config file, a log or a tool's reply.
 - Nothing is posted without an approval of the upload step in
   `project.toml`. A video goes up private unless the niche says otherwise.
 - The Google token stays in the macOS Keychain. It never goes into a project

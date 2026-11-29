@@ -5,7 +5,7 @@ and revised the same day after the owner's decisions.
 
 [PRD.md](./PRD.md) says what gets built and why. This says how. M1 is
 designed in full. M2 to M5 are designed far enough that M1's files don't have
-to change shape later.
+to change shape later. M6, live streams, is designed in [LIVE.md](./LIVE.md).
 
 ## The shape
 

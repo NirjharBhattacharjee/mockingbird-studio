@@ -195,6 +195,7 @@ there's a film to post.
 | M3 | Publish | Review the description and the thumbnail as YouTube will show them, approve the upload step, and find the film on your channel. |
 | M4 | The scan | List feeds per niche, get a shortlist every morning, pick a topic and start its project. |
 | M5 | Workflows | Give each niche its own steps. Run steps side by side. Review and post each short on its own. |
+| M6 | Live streams | Mark moments from OBS while you're live, and review the cut and edited clips after the stream. Added 29 November 2026, with its own requirements and decisions in [LIVE.md](./LIVE.md). |
 
 ## M1 requirements
 

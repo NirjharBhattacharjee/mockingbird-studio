@@ -7,13 +7,20 @@ an agent (Claude Desktop is the one I use). The agent does the work through
 this app's. The app keeps the state, shows every preview, holds the render
 jobs, and waits for your yes at each step.
 
-Only the first slice is built: projects, the gate on each step, notes, and
-Approve or Redo, from the window, the command line and the MCP server. Jobs,
-preview copies and the YouTube upload come later. The rest of this README is
-the plan, written after doing the whole pipeline by hand once, on 24 November
-2026. What gets built first, and in what order, is in [docs/](./docs/): the
-[PRD](./docs/PRD.md), the [design](./docs/DESIGN.md) and the
-[tasks](./docs/PLAN.md).
+Built so far: projects with a gate on each step, notes, and Approve or Redo,
+from the window, the command line and the MCP server; render jobs that
+outlive the chat; preview copies and a timeline; niches; the description and
+thumbnail steps; the upload to YouTube after your yes; the morning scan;
+workflow templates. What was built, and in what order, is in
+[docs/](./docs/): the [PRD](./docs/PRD.md), the [design](./docs/DESIGN.md)
+and the [tasks](./docs/PLAN.md).
+
+Next is live streams: mark moments from OBS with a key while you're live,
+and find them cut, edited and waiting for your yes after the stream. That
+plan is in [docs/LIVE.md](./docs/LIVE.md). None of it is built yet.
+
+The rest of this README is the first plan, written after doing the whole
+pipeline by hand once, on 24 November 2026.
 
 > The Claude Code plugin that used to live here moved into mockingbird's repo
 > as [`plugin/`](https://github.com/NirjharBhattacharjee/mockingbird/tree/main/plugin).
@@ -181,7 +188,8 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
   the upload step.
 - Go online except for what you asked for: the feeds you listed, assets you
   approved for download, and the upload to your own channel that you
-  approved.
+  approved. Live streams will add two: OBS on this Mac, and the render
+  backend you set, which is called only after a stream has ended.
 - Ask for an account. The only sign-in is to your own Google account, for
   posting, and everything else works without it.
 

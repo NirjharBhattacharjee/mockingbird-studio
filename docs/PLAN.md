@@ -7,8 +7,10 @@ The tasks for [PRD.md](./PRD.md), built the way [DESIGN.md](./DESIGN.md)
 says. Each task is one issue and one PR under 30 files. The rating says which
 coder takes it: hard, medium or easy.
 
-There are 28 tasks in five milestones: M1 the first slice, M2 jobs and
-previews, M3 publishing, M4 the scan, M5 workflows.
+There are 36 tasks in six milestones: M1 the first slice, M2 jobs and
+previews, M3 publishing, M4 the scan, M5 workflows, M6 live streams. M6 was
+added on 29 November 2026. Its requirements and design are in
+[LIVE.md](./LIVE.md).
 
 ## Rules for every task
 
@@ -196,6 +198,193 @@ A first cut. Split again when M2 has been used on a real video.
 | M5-2 | Steps side by side: what can be worked on now, who has claimed it, shown in the window | medium | M5-1 |
 | M5-3 | Shorts: a decision per output | medium | M5-2 |
 | M5-4 | Post a film's shorts, each with its own sheet | medium | M5-3, M3-6 |
+
+## M6. Live streams
+
+Added 29 November 2026. Read [LIVE.md](./LIVE.md) before any of these: it
+has the decisions (D7 to D12), the file formats and the operations.
+
+Order: 1, 2, 3, 4, 5, 6, 7, 8.
+
+M6-5 touches only `ui/` and `app/`, so it can overlap M6-3 or M6-4. M6-6
+depends only on M2 and can go in any gap, but not beside M6-5: both change
+`ui/app.js`. M6-7 waits for M5-4 (#56).
+
+Two more rules for these tasks:
+
+- New code goes in new files: `core/src/live.rs`, `core/src/obs.rs`,
+  `core/src/render.rs`. `core/src/ops.rs` gets rows in the table and
+  nothing else, edited by hand.
+- No task here spends money, signs up for anything or contacts a cloud
+  machine. If one seems to need that, stop and say so.
+
+| # | Task | Rating | After | Files |
+|---|---|---|---|---|
+| M6-1 | Streams in core: the `live` workflow, the plan, markers, suggestions | medium | M5 | about 8 |
+| M6-2 | OBS: the client, timecodes, the recording's file, the end of the stream | hard | M6-1 | about 6 |
+| M6-3 | The `prep` job: cut, transcribe, submit. The runner holds jobs while live | medium | M6-1 | about 6 |
+| M6-4 | The `render` job and its two backends | medium | M6-3 | about 6 |
+| M6-5 | Window: the stream page and the keys | medium | M6-2 | about 8 |
+| M6-6 | Notes on a stretch of the timeline | medium | M2-5 | about 5 |
+| M6-7 | Keep, drop and post a stream's clips | medium | M6-1, M5-4 | about 6 |
+| M6-8 | The agent's part: instructions, the how-to, the loop end to end | easy | M6-4, M6-7 | about 5 |
+
+**M6-1 Streams in core.** The built-in `live` workflow (`cuts`, `edits`,
+`clips`). The `[live]`, `[[plan]]`, `[[marker]]` and `[[suggestion]]`
+tables in `project.toml`, with the schema still 1. The operations
+`plan_set`, `plan_tick`, `stream_start`, `stream_status`, `mark`,
+`marker_set`, `marker_remove`, `suggest` and `stream_end`, and the
+`~/.mockingbird-studio/live` file that makes one stream live at a time.
+`status` shows a stream's plan, markers and state. No OBS yet: a marker
+carries the clock time, and `stream_end` takes `recording`. No job is
+queued yet either.
+Done when: tests cover a plan set twice that keeps its ticks, a second
+`stream_start` refused while one is live, `mark` with no project finding
+the live stream, a mark refused for a length other than 1, 3 or 5, a
+marker changed and removed, a suggestion over one line refused, `via` set
+by the layer, and two processes marking at once without losing a marker.
+The test that every operation is a CLI command and an MCP tool still
+passes.
+
+**M6-2 OBS.** `core/src/obs.rs`: a blocking WebSocket client to
+`127.0.0.1`, the password check, and the five requests in LIVE.md. The
+port and password read from OBS's own settings; the Keychain and an
+`obs_connect` operation only if that file can't be relied on.
+`stream_start` asks OBS to record if it isn't and works out `record_zero`.
+`mark` adds the timecode and still writes the marker when OBS doesn't
+answer. `stream_end` refuses during a broadcast, stops the recording and
+takes the file's path, or finds the newest file in the recording folder.
+`stream_status` ends a stream when OBS says both have stopped, and never
+when OBS doesn't answer. Measure S7 and S8.
+Done when: tests against a WebSocket server the test starts cover a good
+and a wrong password, a mark with a timecode, a mark with OBS down, a
+recording started by `stream_start`, `stream_end` in each of its three
+cases, and `stream_status` ending a stream. A test shows that no reply,
+file or log holds the password, and that a host other than `127.0.0.1` is
+refused. The PR shows a run against real OBS: three marks, and each
+timecode checked against the recording by eye.
+
+**M6-3 The `prep` job.** A job kind that, for each marker, works out the
+stretch, copies it out with `ffmpeg` with no re-encode, has mockingbird
+transcribe it with `[live]`'s language and model, and then submits `cuts`
+with a `marked` segment per video. It skips what's already done.
+`transcribe` joins the tools a `mockingbird` job may call. `stream_end`
+queues the job. The runner starts no job while
+`~/.mockingbird-studio/live` exists, and `jobs` says why they wait.
+Measure S10 on a real recording's cuts: their total size, and the owner's
+upload speed.
+Done when: tests cover the stretch arithmetic (the pad, a marker in the
+first minute, one at the very end, one with no timecode), a `tool` job
+held while a stream is live and started once it ends, and `stream_end`
+queuing the job. An `#[ignore]` test makes a recording with `ffmpeg`,
+marks it three times and finds three cuts, three transcripts and `cuts`
+done. The PR has the S10 numbers.
+
+**M6-4 The `render` job.** A job kind that takes a stream's project and a
+list of edits, and a `RenderBackend` with one method and two
+implementations: `local`, one mockingbird `render` per edit through the
+existing call, and `command`, the manifest and the command from
+`[render]` in `config.toml`. Refused while a stream is live. Each clip is
+written to the job's folder and moved into `clips/` when whole. One failed
+clip doesn't stop the rest. The job doesn't submit. Measure S11: this
+Mac's render time for a minute of clip.
+Done when: tests run the `command` backend with a stand-in script and
+cover a clean batch, one clip the script didn't write, a path that leaves
+the project, a cancel, and a refusal while a stream is live. An
+`#[ignore]` test renders one edit with the `local` backend. The PR has
+S11.
+
+**M6-5 Window: the stream page.** For a project with a `cuts` step that
+hasn't ended: the plan with ticks and an editor, Start and End, a line for
+OBS (recording, broadcasting, time run), the markers with a label field
+and a remove button, "Clip 1, 3, 5 min" buttons, and the latest
+suggestions. A "New stream" button that makes a `live` project under
+`[live] folder`. The global keys from `[live] keys`, registered while a
+stream is live, with Tauri's `global-shortcut` plugin. Measure S9.
+Done when: the PR has screenshots of a plan before the stream, the page
+while live with markers and a suggestion, and the warning when OBS isn't
+recording. A marker made by a key has `via = "window"`. The PR says
+whether the keys fired with OBS in front and whether macOS asked for a
+permission.
+
+**M6-6 Notes on a stretch.** A note gains `to`. `note_add` takes it and
+refuses a `to` at or before `at`, or past the file's end. On the timeline,
+`i` and `o` set the start and the end, "Start here", "End here" and "Cut
+this out" write the note, and the strip draws a stretch as a bar. `notes`
+returns `to`, so the agent gets the stretch.
+Done when: tests cover a good stretch, the two refusals, and a file
+written before `to` existed still loading. The PR has a screenshot of a
+clip with a point note and a stretch note on its strip.
+
+**M6-7 Keep, drop and post a stream's clips.** `short_decide` and
+`short_upload` take a clip of a `live` project's `clips` step as they take
+a short of a film's `shorts`. A clip's upload step takes an optional third
+file, a thumbnail under the thumbnail step's rules, and the `youtube` job
+sets it after the upload. The window shows Keep and Drop on a stream's
+clips.
+Done when: a headless test against the local YouTube server keeps one
+clip and drops another, adds the kept clip's upload step, submits a video,
+a sheet and a thumbnail, approves, and finds one `post` row with the
+thumbnail set. A dropped clip's upload step is refused, an approval
+through MCP posts private, and a second approval makes no second upload.
+
+**M6-8 The agent's part.** The stream section of the MCP server's
+instructions. `[live] instructions` passed on by `status`. `docs/OBS.md`:
+turning on OBS's WebSocket server, recording while streaming, the keys,
+the `mark` command for a Stream Deck, the line that keeps Claude Code
+checking, and the model setting for Bangla. One headless test of LIVE.md's
+"done when": plan, start, three marks, a tick, a suggestion, end, cuts
+submitted by the test, edits, a render through the stand-in command, keep
+two and drop one, a note on a stretch, redo, a re-render, approve. The
+README's line about live streams brought up to date.
+Done when: the test passes, and the steps in `docs/OBS.md` work on a clean
+checkout with OBS installed.
+
+### Needs money
+
+Not part of the plan. Autopilot spends nothing and makes no account, so no
+coder takes these until the owner says so. The free tasks stop at the
+cloud's door: M6-4's `command` backend is tested with a stand-in script,
+and swapping in the real command is N2.
+
+| # | Task | What it costs | Why it needs money | After |
+|---|---|---|---|---|
+| N1 | The measured test run: one real recording's cuts rendered on rented machines, timed and priced | A few dollars at most; the machine time is likely under $1 | It needs a cloud account in the owner's name, which asks for an email and usually a card | M6-3, M6-4 |
+| N2 | The cloud render command that `[render] command` points at, and the image its machines start from | Estimated at $7 to $10 a month for 30 streams of 15 clips. The owner's limit is $20 a month | Rented machine time, billed by the second or the hour | N1 |
+
+**N1 The test run.** With the cuts and edits M6-3 and M6-4 produce from
+one real stream: start machines by hand, send the cuts, render, bring the
+clips back. Measure the minutes from the end of the stream to the last
+clip, the cost per clip, and how much of the time is the upload (S10).
+Compare with S11, this Mac's own time. The result picks the provider and
+says whether the cloud is worth it at all.
+
+**N2 The command.** A program in `cloud/` that reads a manifest, starts
+the machines, sends each clip's cuts and edit, runs mockingbird, writes
+each `out`, and removes the machines on every way out, including a failure
+and a cancel. It keeps a ledger of what each run cost and refuses to start
+when the month has passed the limit you set. A machine left running is the
+one thing that can break the limit, so it also has a command that finds
+and removes any it started.
+
+What's known about the price:
+
+- Modal bills by the second. Its list price is about $0.0000131 per
+  physical core per second, and its free plan lists $30 of compute a month,
+  which would cover the estimate if both hold. It still needs an account.
+- Hetzner bills by the hour. Its prices rose by 2.1 to 2.75 times on 15
+  June 2026 (two dedicated vCPUs are now about €0.07 an hour), so an
+  estimate made from older prices has to be redone.
+- Neither figure has been checked against a real render. That's what N1 is
+  for.
+
+Two things N2 needs that aren't money, and belong to mockingbird's repo:
+
+- mockingbird has no one-shot render command (D6), so a rented machine
+  needs one, or a small script that calls its MCP server.
+- On Linux mockingbird picks Whisper's `small` model, which is weak on
+  Bangla. A clip with captions has to carry the Mac's transcript with it.
+  The live-clips style has no captions, so this can wait.
 
 ## What changed in this revision
 
