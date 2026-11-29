@@ -22,6 +22,8 @@ let previewKey = ""; // the file in the preview, so a refresh doesn't reload a p
 let pinned = null; // the player's time when `n` was pressed
 let asked = 0; // the latest refresh; an older reply is dropped
 let uploadKey = ""; // what the posting panel last drew
+// The short the selected step posts, when it's a short's upload step.
+const shortOf = () => status?.steps.find((t) => t.id === sel.step)?.short;
 
 const op = (name, args = {}) => invoke("op", { name, args });
 
@@ -181,15 +183,17 @@ $("unclaim").onclick = async () => {
   }
 };
 
-// The upload step: what goes up and where, then what Google did with it.
+// The upload step, or a short's: what goes up and where, then what Google did with it.
 function drawUpload(s) {
-  const u = s?.id === "upload" ? status?.upload : null;
+  const u = s?.id === "upload" ? status?.upload : (s?.upload ?? null);
   const box = $("upload");
   box.hidden = !u;
   const posted = u?.posts.some((p) => !p.state);
   $("approve").textContent = u?.signed_in && !posted ? "Approve and post" : "Approve";
-  const thumb = status?.steps.find((t) => t.id === "thumbnail")?.output?.find((o) => o.kind === "image");
-  const key = u ? JSON.stringify([sel.project, s.round, u, thumb]) : "";
+  // A short has no thumbnail; its sheet is one of its own files.
+  const thumb = s?.short ? null : status?.steps.find((t) => t.id === "thumbnail")?.output?.find((o) => o.kind === "image");
+  const ownSheet = s?.short && s.output?.some((o) => o.path.endsWith(".toml"));
+  const key = u ? JSON.stringify([sel.project, s.id, s.round, u, thumb]) : "";
   if (key === uploadKey) return;
   uploadKey = key;
   box.replaceChildren();
@@ -220,14 +224,17 @@ function drawUpload(s) {
     line(`Goes to ${u.channel} as ${u.visibility}. An approval through your agent posts private.`);
   }
   if (u.error && !u.waiting) line(u.error, "warn");
+  let title;
   if (thumb) {
     const feed = el("div", null, { class: "feed" });
-    const title = el("span", status.title);
+    title = el("span", status.title);
     feed.append(el("img", null, { src: `${convertFileSrc(`${status.project}/${thumb.path}`)}?r=${s.round}`, alt: "The thumbnail", width: 168, height: 94 }), title);
     facts.append(feed);
+  }
+  if (thumb || ownSheet) {
     const sheet = el("div", null, { class: "upload-sheet" });
     box.append(sheet);
-    drawSheet(sheet).then((got) => got && (title.textContent = got.title));
+    drawSheet(sheet).then((got) => got && title && (title.textContent = got.title));
   }
 }
 
@@ -306,7 +313,7 @@ function drawPreview(out, round) {
   if (!out) return;
   // status.project is the canonical folder, which is what the scope allows.
   const url = `${convertFileSrc(`${status.project}/${out.path}`)}?r=${round}`; // a new round of the same file name isn't served from cache
-  if (out.path === "description/sheet.toml") return drawSheet(box);
+  if (out.path === "description/sheet.toml" || (shortOf() && out.path.endsWith(".toml"))) return drawSheet(box);
   switch (out.kind) {
     case "text":
       drawText(box, out.path);
@@ -384,7 +391,7 @@ async function drawSheet(box) {
   const key = previewKey;
   let s;
   try {
-    s = await op("sheet", { project: sel.project });
+    s = await op("sheet", shortOf() ? { project: sel.project, step: sel.step } : { project: sel.project });
   } catch (e) {
     if (key === previewKey) showError(e);
     return;

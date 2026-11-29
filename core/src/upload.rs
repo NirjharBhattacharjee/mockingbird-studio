@@ -13,6 +13,10 @@
 //! and a run that finds a dead job's claim asks that job's session how far
 //! it got before starting anything new.
 //!
+//! A film's kept short posts the same way through its own step, which
+//! `short_upload` adds: the step id is passed as `--step=<id>`, its sheet is
+//! the step's own, and it has no thumbnail. Each step posts once.
+//!
 //! It talks only to Google's token address and YouTube's API host, and the
 //! upload session must stay on that host. The access token is never
 //! printed or written: everything printed here goes to the job's log.
@@ -33,7 +37,8 @@ use crate::sheet::{self, Sheet};
 use crate::store::{self, Config, PROJECT_FILE};
 use crate::youtube;
 
-const STEP: &str = "upload";
+/// The film's posting step.
+pub const STEP: &str = "upload";
 const UPLOADING: &str = "uploading";
 /// A multiple of 256 KiB, as the resumable protocol asks.
 const CHUNK: u64 = 8 << 20;
@@ -44,13 +49,15 @@ const SESSION_LIFE: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 /// What a post needs, checked when the job is queued and again when it runs.
 struct Plan {
+    step: String,
     round: u32,
     /// The film, relative to the project, then its full path and size.
     file: String,
     video: PathBuf,
     size: u64,
     sheet: Sheet,
-    thumbnail: PathBuf,
+    /// None for a short.
+    thumbnail: Option<PathBuf>,
     label: String,
     visibility: Visibility,
 }
@@ -95,19 +102,51 @@ fn live(claim: &Post) -> bool {
             .is_some_and(|j| matches!(j.state, JobState::Queued | JobState::Running))
 }
 
-/// Refuses a project that's posted or being posted. `again` lets a posted
-/// project post once more; a live claim stops it all the same.
-fn check_unposted(p: &Project, again: bool) -> Result<()> {
-    for post in &p.posts {
+/// Whether approving `step` posts: the film's upload step, or a short's.
+pub fn posts(step: &Step) -> bool {
+    step.id == STEP || step.short.is_some()
+}
+
+/// A short's upload step takes the short and one `.toml` sheet that
+/// YouTube would take.
+pub fn check_short(dir: &Path, step: &Step) -> Result<()> {
+    let short = step.short.as_deref().unwrap_or_default();
+    let sheet = the_only(step, Kind::Text, "sheet")
+        .ok()
+        .filter(|s| s.path.ends_with(".toml"));
+    let (2, true, Some(sheet)) = (
+        step.outputs.len(),
+        step.outputs.iter().any(|o| o.path == short),
+        sheet,
+    ) else {
+        return Err(format!(
+            "the {} step takes two files: {short} and its sheet, a .toml file",
+            step.id
+        ));
+    };
+    store::read::<Sheet>(&dir.join(&sheet.path))?
+        .check()
+        .map_err(|e| format!("{}: {e}", sheet.path))
+}
+
+/// A short's sheet, as listed in its upload step.
+pub fn short_sheet(step: &Step) -> Result<Output> {
+    the_only(step, Kind::Text, "sheet")
+}
+
+/// Refuses a step that's posted or being posted. `again` lets a posted
+/// step post once more; a live claim stops it all the same.
+fn check_unposted(p: &Project, step: &str, again: bool) -> Result<()> {
+    for post in p.posts.iter().filter(|x| x.step == step) {
         if post.state.is_none() && !again {
             return Err(format!(
-                "this project is already posted: {}. job_start with again posts it once more",
+                "the {step} step is already posted: {}. job_start with again posts it once more",
                 post.url
             ));
         }
         if live(post) {
             return Err(format!(
-                "job {} is already uploading this project",
+                "job {} is already uploading the {step} step",
                 post.job.as_deref().unwrap_or_default()
             ));
         }
@@ -115,11 +154,11 @@ fn check_unposted(p: &Project, again: bool) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a change to the upload step while a job is sending it.
-pub fn check_idle(p: &Project) -> Result<()> {
-    match p.posts.iter().find(|c| live(c)) {
+/// Refuses a change to a posting step while a job is sending it.
+pub fn check_idle(p: &Project, step: &str) -> Result<()> {
+    match p.posts.iter().find(|c| c.step == step && live(c)) {
         Some(c) => Err(format!(
-            "job {} is uploading this project now. Wait for it to finish, or cancel it, before changing the upload step",
+            "job {} is uploading the {step} step now. Wait for it to finish, or cancel it, before changing it",
             c.job.as_deref().unwrap_or_default()
         )),
         None => Ok(()),
@@ -128,7 +167,7 @@ pub fn check_idle(p: &Project) -> Result<()> {
 
 /// The channel label a project posts to and the visibility it asks for.
 /// `private` is a second post asked for through MCP.
-fn target(p: &Project, config: &Config, private: bool) -> Result<(String, Visibility)> {
+fn target(p: &Project, config: &Config, step: &str, private: bool) -> Result<(String, Visibility)> {
     let niche = p
         .niche
         .as_ref()
@@ -142,9 +181,9 @@ fn target(p: &Project, config: &Config, private: bool) -> Result<(String, Visibi
         }
     };
     // PRD F5: an approval of this round that came through MCP posts private.
-    let round = p.step(STEP)?.round;
+    let round = p.step(step)?.round;
     let by_mcp = p
-        .last_decision(STEP)
+        .last_decision(step)
         .is_some_and(|d| d.via == Via::Mcp && d.decision == Verdict::Approved && d.round == round);
     let visibility = match niche {
         Some(n) if !by_mcp && !private => n.visibility,
@@ -157,14 +196,29 @@ fn not_signed_in(label: &str) -> String {
     format!("{label} isn't signed in. Sign in with youtube_connect")
 }
 
-fn plan(dir: &Path, again: bool, private: bool) -> Result<Plan> {
+fn plan(dir: &Path, id: &str, again: bool, private: bool) -> Result<Plan> {
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
-    check_unposted(&p, again)?;
-    let step = approved(&p, STEP)?;
+    if !posts(p.step(id)?) {
+        return Err(format!("{id} isn't a step that posts"));
+    }
+    check_unposted(&p, id, again)?;
+    let step = approved(&p, id)?;
     let video = the_only(step, Kind::Video, "video")?;
-    let thumbnail = the_only(approved(&p, "thumbnail")?, Kind::Image, "image")?;
-    let (sheet, _) = sheet::submitted(dir, approved(&p, "description")?.round)?;
-    let (label, visibility) = target(&p, &store::read_config()?, private)?;
+    let (sheet, thumbnail) = match &step.short {
+        None => {
+            let thumbnail = the_only(approved(&p, "thumbnail")?, Kind::Image, "image")?;
+            let round = approved(&p, "description")?.round;
+            let (sheet, _) = sheet::submitted(dir, "description", sheet::PATH, round)?;
+            (sheet, Some(dir.join(&thumbnail.path)))
+        }
+        Some(short) => {
+            // A redone shorts step or a changed keep takes the short back.
+            p.short_kept(short)?;
+            let path = short_sheet(step)?.path;
+            (sheet::submitted(dir, id, &path, step.round)?.0, None)
+        }
+    };
+    let (label, visibility) = target(&p, &store::read_config()?, id, private)?;
     if !youtube::signed_in(&label)? {
         return Err(not_signed_in(&label));
     }
@@ -176,24 +230,25 @@ fn plan(dir: &Path, again: bool, private: bool) -> Result<Plan> {
         return Err(format!("{} is empty", path.display()));
     }
     Ok(Plan {
+        step: id.into(),
         round: step.round,
         file: video.path,
         video: path,
         size,
         sheet,
-        thumbnail: dir.join(&thumbnail.path),
+        thumbnail,
         label,
         visibility,
     })
 }
 
-/// The upload step's part of `status`: the posts, where the next one goes
+/// A posting step's part of `status`: its posts, where the next one goes
 /// and as what, and why an approved step has nothing posting.
 /// It reads config.toml, not the Keychain: a channel listed there is one
 /// youtube_connect signed in and youtube_disconnect hasn't taken out.
-pub fn status(p: &Project, jobs: &[Job]) -> Value {
-    let posts: Vec<Value> = p
-        .posts
+pub fn status(p: &Project, step: &str, jobs: &[Job]) -> Value {
+    let mine: Vec<&Post> = p.posts.iter().filter(|x| x.step == step).collect();
+    let posts: Vec<Value> = mine
         .iter()
         .map(|post| {
             let mut v = json!(post);
@@ -202,7 +257,7 @@ pub fn status(p: &Project, jobs: &[Job]) -> Value {
         })
         .collect();
     let mut v = json!({"posts": posts});
-    let error = match store::read_config().and_then(|c| Ok((target(p, &c, false)?, c))) {
+    let error = match store::read_config().and_then(|c| Ok((target(p, &c, step, false)?, c))) {
         Ok(((label, visibility), config)) => {
             let signed_in = config.channel.iter().any(|c| c.label == label);
             v["visibility"] = json!(visibility);
@@ -215,12 +270,9 @@ pub fn status(p: &Project, jobs: &[Job]) -> Value {
     if let Some(e) = &error {
         v["error"] = e.as_str().into();
     }
-    let busy = jobs
-        .iter()
-        .any(|j| j.kind == "youtube" && matches!(j.state, JobState::Queued | JobState::Running))
-        || p.posts.iter().any(live);
-    let posted = p.posts.iter().any(|x| x.state.is_none());
-    let stopped = p.posts.iter().any(|x| x.state.is_some());
+    let busy = jobs.iter().any(|j| sending(j, step)) || mine.iter().any(|x| live(x));
+    let posted = mine.iter().any(|x| x.state.is_none());
+    let stopped = mine.iter().any(|x| x.state.is_some());
     let waiting = if busy {
         None
     } else if stopped {
@@ -228,7 +280,7 @@ pub fn status(p: &Project, jobs: &[Job]) -> Value {
         Some(format!(
             "An upload stopped before it finished. Start the youtube job{again}: it asks YouTube how far that upload got before sending anything."
         ))
-    } else if !posted && approved(p, STEP).is_ok() {
+    } else if !posted && approved(p, step).is_ok() {
         Some(
             error.unwrap_or_else(|| {
                 "Nothing is posting. Start it with job_start, kind youtube.".into()
@@ -243,22 +295,30 @@ pub fn status(p: &Project, jobs: &[Job]) -> Value {
     v
 }
 
-/// Queues a `youtube` job for the project in `dir`, which is canonical.
-/// `again` posts a project that's already posted; only a person asks for it.
-/// `private` asks for private whatever the niche says.
-pub fn start(dir: PathBuf, again: bool, private: bool) -> Result<Job> {
-    plan(&dir, again, private)?;
-    let busy = jobs::list(Some(&dir))
-        .into_iter()
-        .any(|j| j.kind == "youtube" && matches!(j.state, JobState::Queued | JobState::Running));
-    if busy {
-        return Err("a youtube job for this project is already queued or running".into());
+/// A youtube job for `step` that's queued or running. Jobs from before
+/// shorts posted have no step: they're the film's.
+fn sending(j: &Job, step: &str) -> bool {
+    j.kind == "youtube"
+        && j.step.as_deref().unwrap_or(STEP) == step
+        && matches!(j.state, JobState::Queued | JobState::Running)
+}
+
+/// Queues a `youtube` job for posting step `step` of the project in `dir`,
+/// which is canonical. `again` posts a step that's already posted; only a
+/// person asks for it. `private` asks for private whatever the niche says.
+pub fn start(dir: PathBuf, step: &str, again: bool, private: bool) -> Result<Job> {
+    plan(&dir, step, again, private)?;
+    if jobs::list(Some(&dir)).iter().any(|j| sending(j, step)) {
+        return Err(format!(
+            "a youtube job for the {step} step is already queued or running"
+        ));
     }
     let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
     let mut command = vec![
         exe.to_string_lossy().into_owned(),
         "youtube-upload".into(),
         dir.to_string_lossy().into_owned(),
+        format!("--step={step}"),
     ];
     if again {
         command.push("--again".into());
@@ -271,24 +331,28 @@ pub fn start(dir: PathBuf, again: bool, private: bool) -> Result<Job> {
         "upload",
         command,
         Some(dir),
-        None,
+        Some(step.into()),
         Default::default(),
         None,
     )
 }
 
-/// `mockingbird-studio youtube-upload <project> [--again] [--private]`.
+/// `mockingbird-studio youtube-upload <project> [--step=<id>] [--again] [--private]`.
 pub fn run(args: &[String]) -> ExitCode {
     let flags = args.get(1..).unwrap_or_default();
-    let (Some(dir), true) = (
-        args.first(),
-        flags.iter().all(|f| f == "--again" || f == "--private"),
-    ) else {
-        eprintln!("usage: mockingbird-studio youtube-upload <project> [--again] [--private]");
+    let step = flags
+        .iter()
+        .find_map(|f| f.strip_prefix("--step="))
+        .unwrap_or(STEP);
+    let known = |f: &String| f == "--again" || f == "--private" || f.starts_with("--step=");
+    let (Some(dir), true) = (args.first(), flags.iter().all(known)) else {
+        eprintln!(
+            "usage: mockingbird-studio youtube-upload <project> [--step=<id>] [--again] [--private]"
+        );
         return ExitCode::from(2);
     };
     let has = |f: &str| flags.iter().any(|a| a == f);
-    match upload(Path::new(dir), has("--again"), has("--private")) {
+    match upload(Path::new(dir), step, has("--again"), has("--private")) {
         Ok(lines) => {
             println!("{lines}");
             ExitCode::SUCCESS
@@ -317,7 +381,7 @@ enum Prior {
 
 fn fresh(plan: &Plan, job: &Option<String>) -> Post {
     Post {
-        step: STEP.into(),
+        step: plan.step.clone(),
         round: plan.round,
         at: Timestamp::now(),
         job: job.clone(),
@@ -339,8 +403,12 @@ fn fresh(plan: &Plan, job: &Option<String>) -> Post {
 /// over; its session is resumed only for the same round and file.
 fn claim(dir: &Path, plan: &Plan, job: &Option<String>, again: bool) -> Result<Prior> {
     store::update_project(dir, |p| {
-        check_unposted(p, again)?;
-        let Some(i) = p.posts.iter().position(|c| c.state.is_some()) else {
+        check_unposted(p, &plan.step, again)?;
+        let Some(i) = p
+            .posts
+            .iter()
+            .position(|c| c.step == plan.step && c.state.is_some())
+        else {
             p.posts.push(fresh(plan, job));
             return Ok(Prior::Fresh);
         };
@@ -385,20 +453,20 @@ fn ask(agent: &ureq::Agent, auth: &str, session: &str, size: Option<u64>) -> Opt
     }
 }
 
-fn with_claim(dir: &Path, f: impl FnOnce(&mut Post)) -> Result<()> {
+fn with_claim(dir: &Path, step: &str, f: impl FnOnce(&mut Post)) -> Result<()> {
     store::update_project(dir, |p| {
         let c = p
             .posts
             .iter_mut()
-            .find(|c| c.state.is_some())
+            .find(|c| c.step == step && c.state.is_some())
             .ok_or("the claim on this post is gone from project.toml")?;
         f(c);
         Ok(())
     })
 }
 
-fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
-    let plan = plan(dir, again, private)?;
+fn upload(dir: &Path, step: &str, again: bool, private: bool) -> Result<String> {
+    let plan = plan(dir, step, again, private)?;
     let size = plan.size;
     let token = youtube::access_token(&plan.label)?;
     let auth = format!("Bearer {token}");
@@ -429,7 +497,7 @@ fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
                 eprintln!("it did, so that video is the post and nothing more is sent");
                 asked = visibility;
             } else {
-                with_claim(dir, |c| *c = fresh(&plan, &job))?;
+                with_claim(dir, step, |c| *c = fresh(&plan, &job))?;
             }
         }
     }
@@ -442,7 +510,7 @@ fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
                 Some(s) => s,
                 None => {
                     let s = open(&agent, &auth, &plan, size)?;
-                    with_claim(dir, |c| c.session = Some(s.clone()))?;
+                    with_claim(dir, step, |c| c.session = Some(s.clone()))?;
                     s
                 }
             };
@@ -470,7 +538,7 @@ fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
         .as_str()
         .unwrap_or("unknown")
         .to_string();
-    with_claim(dir, |c| {
+    with_claim(dir, step, |c| {
         c.at = Timestamp::now();
         c.job = job.clone();
         c.state = None;
@@ -495,7 +563,10 @@ fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
     }
     remember_channel(&plan.label, &video);
 
-    let (state, why) = thumbnail(&agent, &auth, &id, &plan.thumbnail);
+    let Some(image) = &plan.thumbnail else {
+        return Ok(lines.join("\n"));
+    };
+    let (state, why) = thumbnail(&agent, &auth, &id, image);
     match (state, why) {
         ("refused", Some(why)) => lines.push(format!(
             "YouTube refused the thumbnail: {why}. Custom thumbnails need a verified channel."
@@ -504,7 +575,7 @@ fn upload(dir: &Path, again: bool, private: bool) -> Result<String> {
         _ => {}
     }
     store::update_project(dir, |p| {
-        if let Some(post) = p.posts.iter_mut().find(|p| p.video == id) {
+        if let Some(post) = p.posts.iter_mut().find(|p| p.video == id && p.step == step) {
             post.thumbnail = Some(state.into());
         }
         Ok(())

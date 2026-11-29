@@ -190,7 +190,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "approve",
-        help: "Approve a step in review. Written to project.toml with the time. Approving the upload step queues the youtube job when the project has no post yet and its channel is signed in; an approval through MCP posts private.",
+        help: "Approve a step in review. Written to project.toml with the time. Approving the upload step, or a short's upload step, queues the youtube job when that step has no post yet and its channel is signed in; an approval through MCP posts private.",
         args: &[PROJECT, STEP, opt("note", Text, "The words of the yes.")],
         run: approve,
     },
@@ -216,8 +216,21 @@ pub const OPS: &[Op] = &[
         run: short_decide,
     },
     Op {
+        name: "short_upload",
+        help: "Add the upload step for one kept short of a film, once the shorts round is approved: a gate named upload-<file name>. Submit the short and its sheet (a .toml laid out like description/sheet.toml) to it; approving it posts that short, with no thumbnail. Asking again returns the same step. Dropped and undecided shorts are refused.",
+        args: &[
+            PROJECT,
+            req(
+                "path",
+                Text,
+                "The short, as listed in the shorts step's outputs.",
+            ),
+        ],
+        run: short_upload,
+    },
+    Op {
         name: "job_start",
-        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render or look with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once.",
+        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render or look with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's.",
         args: &[
             req(
                 "kind",
@@ -247,7 +260,7 @@ pub const OPS: &[Op] = &[
             opt(
                 "step",
                 Text,
-                "The step it builds. Refused under the same rule as submit.",
+                "The step it builds. Refused under the same rule as submit. For kind youtube, the step that posts: upload if left out.",
             ),
             opt(
                 "again",
@@ -277,8 +290,15 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "sheet",
-        help: "The description step's sheet as YouTube lays it out: the description with its chapter lines, and the counts YouTube limits.",
-        args: &[PROJECT],
+        help: "The description step's sheet as YouTube lays it out: the description with its chapter lines, and the counts YouTube limits. Give a short's upload step to see that short's sheet.",
+        args: &[
+            PROJECT,
+            opt(
+                "step",
+                Text,
+                "A short's upload step; description if left out.",
+            ),
+        ],
         run: sheet,
     },
     Op {
@@ -679,11 +699,16 @@ fn status(a: &Args, _: Via) -> Result<Value> {
 
 pub(crate) fn status_of(dir: &Path) -> Result<Value> {
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    let jobs = jobs::list(Some(dir));
+    jobs::wake(&jobs);
     let steps: Vec<Value> = p
         .steps
         .iter()
         .map(|s| {
             let mut v = json!(s);
+            if s.short.is_some() {
+                v["upload"] = upload::status(&p, &s.id, &jobs);
+            }
             for (o, out) in s.outputs.iter().zip(v["output"].as_array_mut().unwrap()) {
                 if let Some(d) = p.output_decision(&s.id, &o.path) {
                     out["decision"] = json!(d);
@@ -705,9 +730,10 @@ pub(crate) fn status_of(dir: &Path) -> Result<Value> {
         .iter()
         .filter(|n| n.state == NoteState::Open)
         .collect();
-    let jobs = jobs::list(Some(dir));
-    jobs::wake(&jobs);
-    let upload = p.step("upload").is_ok().then(|| upload::status(&p, &jobs));
+    let upload = p
+        .step(upload::STEP)
+        .is_ok()
+        .then(|| upload::status(&p, upload::STEP, &jobs));
     Ok(json!({
         "project": dir,
         "title": p.title,
@@ -749,8 +775,8 @@ fn submit(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     let paths: Vec<String> = outputs.iter().map(|o| o.path.clone()).collect();
     let mut v = store::update_project(&dir, |p| {
-        if step == "upload" {
-            upload::check_idle(p)?;
+        if upload::posts(p.step(&step)?) {
+            upload::check_idle(p, &step)?;
         }
         p.submit(&step, outputs, a.opt("summary"), via, Timestamp::now())?;
         // After the gate check, so a gate refusal comes first. An Err here
@@ -763,6 +789,7 @@ fn submit(a: &Args, via: Via) -> Result<Value> {
                     return Err("the upload step takes exactly one file: the video to post".into());
                 }
             }
+            _ if p.step(&step)?.short.is_some() => upload::check_short(&dir, p.step(&step)?)?,
             _ => {}
         }
         let s = p.step(&step)?;
@@ -912,10 +939,11 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
     let dir = a.project()?;
     let (mut v, unposted) = store::update_project(&dir, |p| {
         p.approve(&step, a.opt("note"), via, Timestamp::now())?;
-        Ok((json!(p.last_decision(&step)), p.posts.is_empty()))
+        let unposted = upload::posts(p.step(&step)?) && !p.posts.iter().any(|x| x.step == step);
+        Ok((json!(p.last_decision(&step)), unposted))
     })?;
-    if step == "upload" && unposted {
-        match upload::start(dir, false, false) {
+    if unposted {
+        match upload::start(dir, &step, false, false) {
             Ok(job) => v["youtube_job"] = json!(job),
             Err(e) => v["not_posted"] = e.into(),
         }
@@ -926,9 +954,7 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
 fn redo(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     store::update_project(&a.project()?, |p| {
-        if step == "upload" {
-            upload::check_idle(p)?;
-        }
+        upload::check_idle(p, &step)?;
         p.redo(&step, &a.text("note"), via, Timestamp::now())?;
         Ok(json!(p.last_decision(&step)))
     })
@@ -951,13 +977,27 @@ fn short_decide(a: &Args, via: Via) -> Result<Value> {
     })
 }
 
+fn short_upload(a: &Args, _: Via) -> Result<Value> {
+    let dir = a.project()?;
+    let path = inside(&dir, &a.text("path"))?;
+    let step = store::update_project(&dir, |p| Ok(p.short_upload(&path)?.id.clone()))?;
+    fs::create_dir_all(dir.join(&step)).map_err(|e| format!("can't make {step}: {e}"))?;
+    status_of(&dir)
+}
+
 fn job_start(a: &Args, via: Via) -> Result<Value> {
     let kind = a.text("kind");
     if kind == "youtube" {
         let dir = a.opt("project").ok_or("a youtube job needs its project")?;
+        let step = a.opt("step").unwrap_or_else(|| upload::STEP.into());
         let again = a.flag("again");
         let private = again && via == Via::Mcp;
-        return Ok(json!(upload::start(project_dir(&dir)?, again, private)?));
+        return Ok(json!(upload::start(
+            project_dir(&dir)?,
+            &step,
+            again,
+            private
+        )?));
     }
     if kind != "tool" && kind != "mockingbird" {
         return Err(format!(
@@ -1020,7 +1060,22 @@ fn job_cancel(a: &Args, _: Via) -> Result<Value> {
 fn sheet(a: &Args, _: Via) -> Result<Value> {
     let dir = a.project()?;
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
-    let (s, kept) = sheet::submitted(&dir, p.step("description")?.round)?;
+    let (s, kept) = match a.opt("step") {
+        None => sheet::submitted(
+            &dir,
+            "description",
+            sheet::PATH,
+            p.step("description")?.round,
+        )?,
+        Some(id) => {
+            let step = p.step(&id)?;
+            if step.short.is_none() {
+                return Err(format!("{id} isn't a short's upload step"));
+            }
+            let path = upload::short_sheet(step)?.path;
+            sheet::submitted(&dir, &id, &path, step.round)?
+        }
+    };
     let description = s.full_description();
     Ok(json!({
         "kept": kept,
@@ -1101,6 +1156,7 @@ mod tests {
                 "approve",
                 "redo",
                 "short_decide",
+                "short_upload",
                 "job_start",
                 "jobs",
                 "job",

@@ -643,7 +643,10 @@ fn a_live_claim_stops_a_second_run() {
     assert!(!ok && out.contains("already uploading"), "{out}");
     // Nor can the step change under it.
     let (ok, out) = w.cli(&["redo", "--project", dir, "--step", "upload", "--note", "x"]);
-    assert!(!ok && out.contains("uploading this project now"), "{out}");
+    assert!(
+        !ok && out.contains("uploading the upload step now"),
+        "{out}"
+    );
     let (ok, out) = w.cli(&[
         "submit",
         "--project",
@@ -653,7 +656,10 @@ fn a_live_claim_stops_a_second_run() {
         "--files",
         "upload/film.mp4",
     ]);
-    assert!(!ok && out.contains("uploading this project now"), "{out}");
+    assert!(
+        !ok && out.contains("uploading the upload step now"),
+        "{out}"
+    );
     assert!(w.fake.lock().unwrap().paths.is_empty());
 }
 
@@ -883,4 +889,135 @@ fn a_dead_claim_from_an_earlier_round_is_asked_once_and_never_sent_to() {
             && !p.contains("upload_id=old"),
         "{p}"
     );
+}
+
+#[test]
+fn a_kept_short_posts_from_its_own_step_private_and_once() {
+    let w = World::new(|_| {});
+    w.in_review();
+    std::fs::create_dir_all(w.project.join("shorts")).unwrap();
+    // The fake checks every upload is FILM bytes long.
+    std::fs::write(w.project.join("shorts/hook.mp4"), film()).unwrap();
+    std::fs::write(w.project.join("shorts/cut.mp4"), film()).unwrap();
+    std::fs::write(
+        w.project.join("shorts/hook.toml"),
+        "title = \"The hook\"\ndescription = \"A short.\"\ntags = [\"test\"]\ncategory = 28\nmade_for_kids = false\naltered_content = true\n",
+    )
+    .unwrap();
+    let p = w.project_toml()
+        + r#"
+[[step]]
+id = "shorts"
+gate = true
+after = ["film"]
+state = "approved"
+round = 1
+[[step.output]]
+path = "shorts/hook.mp4"
+kind = "video"
+[[step.output]]
+path = "shorts/cut.mp4"
+kind = "video"
+
+[[decision]]
+step = "shorts"
+round = 1
+decision = "keep"
+path = "shorts/hook.mp4"
+at = "2026-11-26T09:50:00Z"
+via = "window"
+
+[[decision]]
+step = "shorts"
+round = 1
+decision = "approved"
+at = "2026-11-26T09:55:00Z"
+via = "window"
+"#;
+    std::fs::write(w.project.join("project.toml"), p).unwrap();
+    let dir = w.project.to_str().unwrap();
+
+    // Undecided counts as not kept.
+    let (ok, out) = w.cli(&["short-upload", "--project", dir, "--path", "shorts/cut.mp4"]);
+    assert!(!ok && out.contains("wasn't kept"), "{out}");
+    let (ok, out) = w.cli(&[
+        "short-upload",
+        "--project",
+        dir,
+        "--path",
+        "shorts/hook.mp4",
+    ]);
+    assert!(ok, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let step = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "upload-hook")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(step["short"], "shorts/hook.mp4", "{step}");
+    assert!(
+        step["upload"]["posts"].as_array().unwrap().is_empty(),
+        "{step}"
+    );
+
+    // The short alone is refused: it needs its sheet.
+    let submit = |files: &[&str]| {
+        let mut args = vec![
+            "submit",
+            "--project",
+            dir,
+            "--step",
+            "upload-hook",
+            "--files",
+        ];
+        args.extend(files);
+        w.cli(&args)
+    };
+    let (ok, out) = submit(&["shorts/hook.mp4"]);
+    assert!(!ok && out.contains("takes two files"), "{out}");
+    let (ok, out) = submit(&["shorts/hook.mp4", "shorts/hook.toml"]);
+    assert!(ok, "{out}");
+
+    // An approval through MCP posts it private, with no thumbnail.
+    let (v, _) = w.mcp().call(
+        "approve",
+        json!({"project": w.project, "step": "upload-hook"}),
+    );
+    assert_eq!(v["youtube_job"]["kind"], "youtube", "{v}");
+    let jobs = w.jobs_end();
+    assert_eq!(jobs[0]["state"], "done", "{jobs:?}");
+    {
+        let f = w.fake.lock().unwrap();
+        assert_eq!(f.inserts, 1);
+        assert_eq!(f.meta["status"]["privacyStatus"], "private");
+        assert_eq!(f.meta["snippet"]["title"], "The hook");
+        assert!(
+            !f.paths.iter().any(|p| p.contains("thumbnails")),
+            "{:?}",
+            f.paths
+        );
+    }
+    let p = w.project_toml();
+    assert!(p.contains("step = \"upload-hook\""), "{p}");
+
+    // The film posts on its own.
+    let (ok, out) = w.cli(&["approve", "--project", dir, "--step", "upload"]);
+    assert!(ok && out.contains("youtube_job"), "{out}");
+    w.jobs_end();
+    assert_eq!(w.fake.lock().unwrap().inserts, 2);
+    assert_eq!(w.project_toml().matches("[[post]]").count(), 2);
+
+    // And the short isn't posted twice.
+    let (ok, out) = w.cli(&[
+        "job-start",
+        "--kind",
+        "youtube",
+        "--project",
+        dir,
+        "--step",
+        "upload-hook",
+    ]);
+    assert!(!ok && out.contains("already posted"), "{out}");
+    assert_eq!(w.fake.lock().unwrap().inserts, 2);
 }
