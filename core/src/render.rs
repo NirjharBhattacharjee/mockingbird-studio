@@ -167,6 +167,9 @@ fn place(from: &Path, to: &Path) -> Result<()> {
 /// Every file an edit names: each clip's source, insert and sound, any
 /// effect's file (a LUT), a music generator and the look. Paths are
 /// absolute or relative to the edit's folder, as mockingbird reads them.
+// ponytail: the keys (path, file, page, generator) mirror mockingbird's
+// timeline schema (packages/timeline/src/index.ts). A new file key there
+// must be added here, or the cuts-only check misses it.
 fn named_files(edit: &Value) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {

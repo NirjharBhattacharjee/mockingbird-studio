@@ -333,8 +333,14 @@ via = "window"
         let mut c = Command::new(BIN);
         c.env("MOCKINGBIRD_STUDIO_HOME", self.home.path())
             .env("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", self.keychain.path())
-            .env("MOCKINGBIRD_STUDIO_GOOGLE", &self.fake.lock().unwrap().base);
+            .env("MOCKINGBIRD_STUDIO_GOOGLE", &self.fake.lock().unwrap().base)
+            .env("MOCKINGBIRD_STUDIO_OBS", self.no_obs());
         c
+    }
+
+    /// An OBS settings file that isn't there, so no test reaches a real OBS.
+    fn no_obs(&self) -> PathBuf {
+        self.home.path().join("no-obs.json")
     }
 
     /// Runs the job's program straight, as the runner would. Returns
@@ -899,6 +905,7 @@ impl World {
                     self.keychain.path().to_str().unwrap(),
                 ),
                 ("MOCKINGBIRD_STUDIO_GOOGLE", &base),
+                ("MOCKINGBIRD_STUDIO_OBS", self.no_obs().to_str().unwrap()),
             ],
         )
     }
@@ -1224,4 +1231,240 @@ kind = "video"
     w.jobs_end();
     assert_eq!(w.fake.lock().unwrap().inserts, 1);
     assert_eq!(w.project_toml().matches("[[post]]").count(), 1);
+}
+
+/// docs/LIVE.md's "done when", headless: the person on the CLI, the agent
+/// over MCP, no OBS, a stand-in render command and the fake Google. The test
+/// writes the cuts itself, so it needs no ffmpeg or mockingbird.
+#[test]
+fn a_stream_from_plan_to_a_posted_clip() {
+    let w = World::new(|_| {});
+    let home = w.home.path();
+    // The stand-in for a cloud render: copies a film to each out and logs its name.
+    let rendered = home.join("rendered");
+    let script = home.join("render-remote.sh");
+    let film = home.join("film.mp4");
+    std::fs::write(&film, self::film()).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "grep -o '\"out\":\"[^\"]*\"' \"$1\" | sed 's/^\"out\":\"//; s/\"$//' |\n\
+             while IFS= read -r out; do cp '{}' \"$out\"; basename \"$out\" >> '{}'; done\n",
+            film.display(),
+            rendered.display()
+        ),
+    )
+    .unwrap();
+    let mut config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    config += &format!(
+        "\n[live]\ninstructions = \"Cut with my live-clips skill.\"\n\n\
+         [render]\nbackend = \"command\"\ncommand = [\"/bin/sh\", {:?}, \"{{manifest}}\"]\n",
+        script.to_str().unwrap()
+    );
+    std::fs::write(home.join("config.toml"), config).unwrap();
+
+    let d = w.project.parent().unwrap().join("stream");
+    let dir = d.to_str().unwrap();
+    let you = |args: &[&str]| -> Value {
+        let (ok, out) = w.cli(args);
+        assert!(ok, "{args:?}: {out}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let mut agent = w.mcp();
+
+    // 1. A plan with three items, and the stream starts.
+    you(&[
+        "project-new",
+        "--dir",
+        dir,
+        "--title",
+        "A synthetic stream",
+        "--niche",
+        "n",
+        "--workflow",
+        "live",
+    ]);
+    let items = r#"[{"title": "Show the build", "minutes": 15}, {"title": "The demo"}, {"title": "Questions"}]"#;
+    you(&["plan-set", "--project", dir, "--items", items]);
+    you(&["stream-start", "--project", dir]);
+
+    // 2. Each key once, a tick, and a line from the agent.
+    for m in ["1", "3", "5"] {
+        you(&["mark", "--minutes", m]);
+    }
+    you(&["plan-tick", "--project", dir, "--id", "1"]);
+    let (s, _) = agent.call("stream_status", json!({}));
+    assert_eq!(s["markers"].as_array().unwrap().len(), 3, "{s}");
+    agent.call("suggest", json!({"text": "Item 1 done; two to go."}));
+    let s = you(&["stream-status"]);
+    assert_eq!(
+        s["suggestions"][0]["text"], "Item 1 done; two to go.",
+        "{s}"
+    );
+
+    // 3. The stream ends. The prep job needs ffmpeg and mockingbird, so the
+    // test cancels it and writes the three cuts and their transcripts itself.
+    // Prep may start before the cancel lands. That's harmless: the recording
+    // isn't video, so prep fails and never submits cuts.
+    let rec = w.project.parent().unwrap().join("rec.mkv");
+    std::fs::write(&rec, "not video").unwrap();
+    let v = you(&[
+        "stream-end",
+        "--project",
+        dir,
+        "--recording",
+        rec.to_str().unwrap(),
+    ]);
+    let _ = w.cli(&["job-cancel", "--id", v["prep"]["id"].as_str().unwrap()]);
+    w.jobs_end();
+    for n in ["01", "02", "03"] {
+        std::fs::write(d.join(format!("cuts/{n}.mp4")), "cut").unwrap();
+        std::fs::write(d.join(format!("cuts/{n}.txt")), "words").unwrap();
+    }
+    let cuts = [
+        "cuts/01.mp4",
+        "cuts/01.txt",
+        "cuts/02.mp4",
+        "cuts/02.txt",
+        "cuts/03.mp4",
+        "cuts/03.txt",
+    ];
+    agent.call(
+        "submit",
+        json!({"project": d, "step": "cuts", "files": cuts}),
+    );
+
+    // 4. The agent reads the instructions, writes an edit per clip, renders
+    // them and submits the clips.
+    let (s, _) = agent.call("status", json!({"project": d}));
+    assert_eq!(
+        s["stream"]["instructions"], "Cut with my live-clips skill.",
+        "{s}"
+    );
+    let edit = |n: &str, ranges: &[(u32, u32)]| {
+        let clips: Vec<Value> = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, (from, to))| {
+                json!({"id": format!("c{i}"), "path": format!("../cuts/{n}.mp4"), "from": from, "to": to})
+            })
+            .collect();
+        let e = json!({"version": 1, "clips": clips});
+        std::fs::write(d.join(format!("edits/{n}.json")), e.to_string()).unwrap();
+    };
+    for n in ["01", "02", "03"] {
+        edit(n, &[(20, 80)]);
+    }
+    let edits = ["edits/01.json", "edits/02.json", "edits/03.json"];
+    agent.call(
+        "submit",
+        json!({"project": d, "step": "edits", "files": edits}),
+    );
+    let render = |agent: &mut common::Client, edits: &[&str]| {
+        let (j, _) = agent.call(
+            "job_start",
+            json!({"kind": "render", "project": d, "edits": edits}),
+        );
+        assert_eq!(j["tool"], "command", "{j}");
+        let jobs = w.jobs_end();
+        let job = jobs.iter().find(|x| x["id"] == j["id"]).unwrap();
+        assert_eq!(job["state"], "done", "{job}");
+    };
+    render(&mut agent, &edits);
+    let clips = ["clips/01.mp4", "clips/02.mp4", "clips/03.mp4"];
+    agent.call(
+        "submit",
+        json!({"project": d, "step": "clips", "files": clips}),
+    );
+
+    // 5. Keep two, drop one, a stretch to cut out of the first, and redo.
+    let decide = |keep: &str| {
+        for (c, k) in clips.iter().zip([keep, keep, "drop"]) {
+            you(&[
+                "short-decide",
+                "--project",
+                dir,
+                "--path",
+                c,
+                "--decision",
+                k,
+            ]);
+        }
+    };
+    decide("keep");
+    you(&[
+        "note-add",
+        "--project",
+        dir,
+        "--step",
+        "clips",
+        "--path",
+        "clips/01.mp4",
+        "--at",
+        "10",
+        "--to",
+        "25",
+        "--text",
+        "Cut this out",
+    ]);
+    you(&[
+        "redo",
+        "--project",
+        dir,
+        "--step",
+        "clips",
+        "--note",
+        "See the notes.",
+    ]);
+
+    // The agent changes only the edit the note touches and renders only it.
+    let (n, _) = agent.call("notes", json!({"project": d, "step": "clips"}));
+    let note = n["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["to"] == 25.0)
+        .unwrap_or_else(|| panic!("no stretch note: {n}"))
+        .clone();
+    assert_eq!(
+        (note["path"].as_str(), note["at"].as_f64()),
+        (Some("clips/01.mp4"), Some(10.0))
+    );
+    edit("01", &[(20, 30), (45, 80)]);
+    std::fs::remove_file(&rendered).unwrap();
+    render(&mut agent, &["edits/01.json"]);
+    assert_eq!(std::fs::read_to_string(&rendered).unwrap(), "01.mp4\n");
+    agent.call(
+        "note_done",
+        json!({"project": d, "id": note["id"], "reply": "Cut 10-25 s."}),
+    );
+    agent.call("submit", json!({"project": d, "step": "clips", "files": clips, "summary": "Cut the stretch out of 01."}));
+
+    // 6. The person decides again on the new round and approves; one kept
+    // clip goes up private through its own upload step.
+    decide("keep");
+    you(&["approve", "--project", dir, "--step", "clips"]);
+    let step = you(&["short-upload", "--project", dir, "--path", "clips/01.mp4"]);
+    assert_eq!(step["ready"], json!(["upload-01"]), "{step}");
+    std::fs::write(
+        d.join("clips/01.toml"),
+        "title = \"The demo worked\"\ndescription = \"A clip.\"\ntags = [\"test\"]\ncategory = 28\nmade_for_kids = false\naltered_content = true\n",
+    )
+    .unwrap();
+    agent.call(
+        "submit",
+        json!({"project": d, "step": "upload-01", "files": ["clips/01.mp4", "clips/01.toml"]}),
+    );
+    let (v, _) = agent.call(
+        "approve",
+        json!({"project": d, "step": "upload-01", "note": "yes, post 01"}),
+    );
+    assert_eq!(v["youtube_job"]["kind"], "youtube", "{v}");
+    let jobs = w.jobs_end();
+    let up = jobs.iter().find(|j| j["kind"] == "youtube").unwrap();
+    assert_eq!(up["state"], "done", "{up}");
+    let f = w.fake.lock().unwrap();
+    assert_eq!(f.inserts, 1);
+    assert_eq!(f.meta["status"]["privacyStatus"], "private");
+    assert_eq!(f.meta["snippet"]["title"], "The demo worked");
 }

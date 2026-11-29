@@ -25,7 +25,17 @@ and the person reviews your work in its window or from a terminal.
 - When the person says they've reviewed something, call `notes`, work through each note, \
 and mark it with `note_done` and a reply.
 - Call `approve` only when the person said yes in this chat, and put their words in `note`.
-Every reply ends with a line saying how many notes are open and which steps are waiting on you.";
+Every reply ends with a line saying how many notes are open and which steps are waiting on you.
+Live streams (projects with a `stream` in `status`):
+- While a stream is live, call `stream_status` every few minutes. Call `suggest` only when \
+there's something worth one line, such as an item running long. You can't hear the stream.
+- When it says the stream has ended, wait for the `prep` job, then work the steps `status` lists as ready.
+- For `edits`: read each `cuts/NN.txt`, follow `stream.instructions` and the person's own clip skill \
+if it names one, write one mockingbird project file per clip to `edits/`, and submit. \
+A clip may use more than one cut, and a cut may yield no clip.
+- Start one `render` job for the edits. When it's done, check the clips, then submit `clips`.
+- On a redo, read the notes (a note with `to` covers a stretch), change only the edits they touch, \
+and render only those.";
 
 /// The input schema for one operation, from its arguments in the table.
 fn schema(op: &ops::Op) -> Map<String, Value> {
