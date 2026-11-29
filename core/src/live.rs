@@ -141,7 +141,7 @@ fn started(p: &Project) -> Result<Live> {
     get(p, "live")?.ok_or_else(|| "this stream hasn't started: stream_start first".into())
 }
 
-fn live_file() -> PathBuf {
+pub(crate) fn live_file() -> PathBuf {
     store::home().join("live")
 }
 
@@ -212,12 +212,14 @@ pub fn view(p: &Project) -> Result<Value> {
     let seconds = live
         .as_ref()
         .map(|l| (l.ended.unwrap_or_else(Timestamp::now) - l.started).as_secs());
-    let instructions = store::read_config()?
-        .rest
-        .get("live")
-        .and_then(|l| l.get("instructions"))
-        .and_then(|i| i.as_str())
-        .map(str::to_string);
+    // A bad config.toml mustn't break status.
+    let instructions = store::read_config()
+        .ok()
+        .and_then(|c| c.rest.get("live").cloned())
+        .and_then(|l| {
+            l.get("instructions")
+                .and_then(|i| i.as_str().map(str::to_string))
+        });
     Ok(json!({
         "live": live,
         "seconds": seconds,
@@ -328,12 +330,34 @@ fn uploading() -> Option<String> {
         })
 }
 
-/// `stream_start`: writes `[live]` and the live file. One stream at a time.
+/// Running jobs, as `{kind, id}`, for `stream_start`'s reply: a running
+/// job isn't stopped by going live, only new ones are held.
+fn running() -> Vec<Value> {
+    jobs::list(None)
+        .into_iter()
+        .filter(|j| j.state == JobState::Running)
+        .map(|j| json!({"kind": j.kind, "id": j.id}))
+        .collect()
+}
+
+fn remove_live_file() -> Result<()> {
+    let file = live_file();
+    match fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("can't remove {}: {e}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `stream_start`: writes the live file, then `[live]`. One stream at a time.
+/// Under the live file's lock, which the runner takes before it starts a
+/// job, so no job starts once the file is written.
 pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
     let file = live_file();
     fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
-    store::locked(&file, || {
+    let running = store::locked(&file, || {
         match live_path() {
             Some(other) if missing(&other) => return Err(stale_why(&other)),
             Some(other) => {
@@ -345,39 +369,46 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
             None if file.exists() => return Err(held().unwrap_or_default()),
             None => {}
         }
-        if let Some(why) = uploading() {
-            return Err(why);
-        }
-        store::update_project(&dir, |p| {
-            p.step(CUTS).map_err(|_| {
-                format!("a stream's project needs a {CUTS} step: use the live workflow")
-            })?;
-            if let Some(l) = get::<Live>(p, "live")? {
-                return Err(match l.state {
-                    LiveState::Live => "this stream is already live".into(),
-                    LiveState::Ended => {
-                        "this stream has ended; make a new project for the next".into()
-                    }
-                });
-            }
-            let live = Live {
-                state: LiveState::Live,
-                started: Timestamp::now(),
-                record_zero: None,
-                ended: None,
-                recording: None,
-                next_marker: 1,
-                rest: Default::default(),
-            };
-            put(p, "live", &live)
-        })?;
-        // Through a rename, so `mark` never reads half a path.
+        // The file first: from here the runner starts nothing. Through a
+        // rename, so `mark` never reads half a path.
         let tmp = file.with_extension("tmp");
         let io = |e: std::io::Error| format!("can't write {}: {e}", file.display());
         fs::write(&tmp, dir.to_string_lossy().as_bytes()).map_err(io)?;
-        fs::rename(&tmp, &file).map_err(io)
+        fs::rename(&tmp, &file).map_err(io)?;
+        let started = uploading().map_or(Ok(()), Err).and_then(|()| {
+            store::update_project(&dir, |p| {
+                p.step(CUTS).map_err(|_| {
+                    format!("a stream's project needs a {CUTS} step: use the live workflow")
+                })?;
+                if let Some(l) = get::<Live>(p, "live")? {
+                    return Err(match l.state {
+                        LiveState::Live => "this stream is already live".into(),
+                        LiveState::Ended => {
+                            "this stream has ended; make a new project for the next".into()
+                        }
+                    });
+                }
+                let live = Live {
+                    state: LiveState::Live,
+                    started: Timestamp::now(),
+                    record_zero: None,
+                    ended: None,
+                    recording: None,
+                    next_marker: 1,
+                    rest: Default::default(),
+                };
+                put(p, "live", &live)
+            })
+        });
+        if let Err(e) = started {
+            remove_live_file()?;
+            return Err(e);
+        }
+        Ok(running())
     })?;
-    view_of(&dir)
+    let mut v = view_of(&dir)?;
+    v["running"] = running.into();
+    Ok(v)
 }
 
 /// `stream_status`: the live stream, or the one named. Says when the live
@@ -504,39 +535,45 @@ pub(crate) fn suggest(a: &Args, _: Via) -> Result<Value> {
 }
 
 /// `stream_end`: ends the stream, records the recording and removes the
-/// live file. On a live file whose project has gone, only clears the file.
+/// live file. On a live file whose project has gone, only clears the file;
+/// on a stream already ended whose file is still there, only removes it.
 pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
     let arg = a.text("project");
     let file = live_file();
-    if let Some(stale) = live_path().filter(|d| missing(d)) {
-        let named = Path::new(&arg) == stale || stale.file_name().is_some_and(|n| *n == *arg);
-        if named && ops::project_dir(&arg).is_err() {
-            fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
-            return Ok(json!({"cleared": file, "project": stale, "live": null}));
-        }
+    let stale = live_path().filter(|d| missing(d) && *d == Path::new(&arg));
+    if let Some(stale) = stale {
+        store::locked(&file, remove_live_file)?;
+        return Ok(json!({"cleared": file, "project": stale, "live": null}));
     }
     let dir = ops::project_dir(&arg)?;
     // ponytail: no OBS yet (M6-2), so the recording is named by hand.
-    let recording = a
-        .opt("recording")
-        .ok_or("stream_end needs recording: the file OBS wrote, until the app asks OBS")?;
-    let rec = Path::new(&recording);
-    if !rec.is_absolute() || !rec.is_file() {
-        return Err(format!("recording: {recording} is not a file's full path"));
+    let recording = a.opt("recording");
+    if let Some(r) = &recording {
+        let rec = Path::new(r);
+        if !rec.is_absolute() || !rec.is_file() {
+            return Err(format!("recording: {r} is not a file's full path"));
+        }
     }
     store::locked(&file, || {
+        let ours = live_path().is_some_and(|d| d == dir);
         store::update_project(&dir, |p| {
             let mut live = started(p)?;
-            if live.state != LiveState::Live {
-                return Err("this stream has already ended".into());
+            match live.state {
+                // A crash between the two writes left the file behind.
+                LiveState::Ended if ours => return Ok(()),
+                LiveState::Ended => return Err("this stream has already ended".into()),
+                LiveState::Live => {}
             }
+            live.recording =
+                Some(recording.clone().ok_or(
+                    "stream_end needs recording: the file OBS wrote, until the app asks OBS",
+                )?);
             live.state = LiveState::Ended;
             live.ended = Some(Timestamp::now());
-            live.recording = Some(recording.clone());
             put(p, "live", &live)
         })?;
-        if live_path().is_some_and(|d| d == dir) {
-            fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
+        if ours {
+            remove_live_file()?;
         }
         Ok(())
     })?;

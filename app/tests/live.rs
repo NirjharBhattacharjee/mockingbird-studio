@@ -209,6 +209,9 @@ fn a_stale_live_file_is_reported_and_cleared() {
     let other = new_stream(&home, "next");
     assert!(err(&home, &["stream-start", "--project", &other]).contains("stream_end"));
 
+    // The folder's name alone doesn't clear it: the full path does.
+    assert!(cli(&home, &["stream-end", "--project", "gone"]).is_err());
+    assert!(home.join("live").exists());
     let v = ok(&home, &["stream-end", "--project", &d]);
     assert!(v["cleared"].is_string(), "{v}");
     assert!(!home.join("live").exists());
@@ -280,4 +283,85 @@ fn stream_start_waits_for_a_running_post() {
     let e = err(&home, &["stream-start", "--project", &d]);
     assert!(e.contains("youtube job 20261201-140000-0001"), "{e}");
     assert!(!home.join("live").exists());
+}
+
+#[test]
+fn stream_end_after_a_crash_only_removes_the_file() {
+    let home = home("crash");
+    let d = new_stream(&home, "s");
+    ok(&home, &["stream-start", "--project", &d]);
+    ok(
+        &home,
+        &[
+            "stream-end",
+            "--project",
+            &d,
+            "--recording",
+            &recording(&home),
+        ],
+    );
+    // As if stream_end died between writing [live] and removing the file.
+    fs::write(home.join("live"), &d).unwrap();
+    let v = ok(&home, &["stream-end", "--project", &d]);
+    assert_eq!(v["live"]["state"], "ended");
+    assert!(!home.join("live").exists());
+    assert!(err(&home, &["stream-end", "--project", &d]).contains("already ended"));
+}
+
+#[test]
+fn stream_start_names_the_jobs_still_running() {
+    let home = home("running");
+    let d = new_stream(&home, "s");
+    let args = [
+        "job-start",
+        "--kind",
+        "tool",
+        "--tool",
+        "nap",
+        "--values",
+        "secs=30",
+    ];
+    let id = ok(&home, &args)["id"].as_str().unwrap().to_string();
+    let end = Instant::now() + Duration::from_secs(20);
+    while job_state(&home, &id) != "running" {
+        assert!(Instant::now() < end, "the job never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let v = ok(&home, &["stream-start", "--project", &d]);
+    assert_eq!(v["running"], json!([{"kind": "tool", "id": id}]));
+    ok(&home, &["job-cancel", "--id", &id]);
+}
+
+#[test]
+fn the_runner_checks_the_live_file_under_its_lock() {
+    let home = home("lock");
+    // Hold the lock stream_start holds, so the runner waits on it.
+    let lock = fs::File::create(home.join("live.lock")).unwrap();
+    lock.lock().unwrap();
+    let args = [
+        "job-start",
+        "--kind",
+        "tool",
+        "--tool",
+        "nap",
+        "--values",
+        "secs=0",
+    ];
+    let id = ok(&home, &args)["id"].as_str().unwrap().to_string();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(job_state(&home, &id), "queued");
+
+    // The file is written while the runner waits: once it gets the lock, it
+    // sees the file and starts nothing.
+    fs::write(home.join("live"), home.join("s").to_str().unwrap()).unwrap();
+    drop(lock);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(job_state(&home, &id), "queued");
+
+    fs::remove_file(home.join("live")).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while job_state(&home, &id) != "done" {
+        assert!(Instant::now() < end, "the job never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
