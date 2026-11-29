@@ -1097,3 +1097,131 @@ via = "window"
         "{step}"
     );
 }
+
+#[test]
+fn a_streams_kept_clip_posts_once_private_with_its_thumbnail() {
+    let w = World::new(|_| {});
+    let clips = w.project.join("clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    std::fs::write(clips.join("01.mp4"), film()).unwrap();
+    std::fs::write(clips.join("02.mp4"), film()).unwrap();
+    std::fs::write(
+        clips.join("01.toml"),
+        "title = \"The demo worked\"\ndescription = \"A clip.\"\ntags = [\"test\"]\ncategory = 28\nmade_for_kids = false\naltered_content = true\n",
+    )
+    .unwrap();
+    // A PNG header that says 1280x720 is all the thumbnail check reads.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(1280u32.to_be_bytes());
+    png.extend(720u32.to_be_bytes());
+    png.extend([8, 2, 0, 0, 0]);
+    std::fs::write(clips.join("01.png"), &png).unwrap();
+    std::fs::write(
+        w.project.join("project.toml"),
+        r#"schema = 1
+title = "A synthetic stream"
+niche = "n"
+workflow = "live"
+created = "2026-12-01T13:00:00Z"
+next_note = 1
+
+[[step]]
+id = "cuts"
+gate = false
+state = "done"
+round = 1
+
+[[step]]
+id = "edits"
+gate = false
+after = ["cuts"]
+state = "done"
+round = 1
+
+[[step]]
+id = "clips"
+gate = true
+after = ["edits"]
+state = "review"
+round = 1
+[[step.output]]
+path = "clips/01.mp4"
+kind = "video"
+[[step.output]]
+path = "clips/02.mp4"
+kind = "video"
+"#,
+    )
+    .unwrap();
+    let dir = w.project.to_str().unwrap();
+    let decide = |path: &str, d: &str| {
+        w.cli(&[
+            "short-decide",
+            "--project",
+            dir,
+            "--path",
+            path,
+            "--decision",
+            d,
+        ])
+    };
+    assert!(decide("clips/01.mp4", "keep").0);
+    assert!(decide("clips/02.mp4", "drop").0);
+    let (ok, out) = w.cli(&["approve", "--project", dir, "--step", "clips"]);
+    assert!(ok, "{out}");
+
+    let short_upload = |path: &str| w.cli(&["short-upload", "--project", dir, "--path", path]);
+    let (ok, out) = short_upload("clips/02.mp4");
+    assert!(!ok && out.contains("was dropped"), "{out}");
+    let (ok, out) = short_upload("clips/01.mp4");
+    assert!(ok, "{out}");
+    assert!(w.project_toml().contains("after = [\"clips\"]"));
+
+    let submit = |files: &[&str]| {
+        let mut args = vec!["submit", "--project", dir, "--step", "upload-01", "--files"];
+        args.extend(files);
+        w.cli(&args)
+    };
+    // A second image is one too many.
+    let (ok, out) = submit(&[
+        "clips/01.mp4",
+        "clips/01.toml",
+        "clips/01.png",
+        "clips/01.png",
+    ]);
+    assert!(!ok && out.contains("a thumbnail if you like"), "{out}");
+    let (ok, out) = submit(&["clips/01.mp4", "clips/01.toml", "clips/01.png"]);
+    assert!(ok, "{out}");
+
+    // An approval through MCP posts private, on a public niche.
+    let (v, _) = w.mcp().call(
+        "approve",
+        json!({"project": w.project, "step": "upload-01"}),
+    );
+    assert_eq!(v["youtube_job"]["kind"], "youtube", "{v}");
+    let jobs = w.jobs_end();
+    assert_eq!(jobs[0]["state"], "done", "{jobs:?}");
+    {
+        let f = w.fake.lock().unwrap();
+        assert_eq!(f.inserts, 1);
+        assert_eq!(f.meta["status"]["privacyStatus"], "private");
+        assert_eq!(f.meta["snippet"]["title"], "The demo worked");
+        assert_eq!(f.thumbnail, png);
+    }
+    let p = w.project_toml();
+    assert_eq!(p.matches("[[post]]").count(), 1, "{p}");
+    assert!(
+        p.contains("step = \"upload-01\"") && p.contains("thumbnail = \"set\""),
+        "{p}"
+    );
+
+    // A second approval makes no second upload.
+    let (ok, out) = w.cli(&["approve", "--project", dir, "--step", "upload-01"]);
+    if ok {
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(v["youtube_job"].is_null(), "{v}");
+    }
+    w.jobs_end();
+    assert_eq!(w.fake.lock().unwrap().inserts, 1);
+    assert_eq!(w.project_toml().matches("[[post]]").count(), 1);
+}

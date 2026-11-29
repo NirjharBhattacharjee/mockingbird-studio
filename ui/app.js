@@ -140,7 +140,7 @@ function drawStep() {
       pinned = null;
       draw();
     };
-    if (s.id !== "shorts") {
+    if (s.id !== "shorts" && s.id !== "clips") {
       files.append(b);
       continue;
     }
@@ -157,7 +157,7 @@ function shortRow(s, o, b) {
   const d = o.decision;
   const said = d ? `${d.decision === "keep" ? "kept" : "dropped"} via ${d.via}${d.note ? `: ${d.note}` : ""}` : "undecided";
   row.append(b, el("span", said, { class: `said ${d?.decision ?? "none"}`, title: d ? new Date(d.at).toLocaleString() : "" }));
-  if (s.state !== "review" || !status.steps.some((t) => t.id === "film")) return row;
+  if (s.state !== "review" || !status.steps.some((t) => t.id === "film" || t.id === "cuts")) return row;
   for (const [decision, label] of [["keep", "Keep"], ["drop", "Drop"]]) {
     const btn = el("button", label, { type: "button", "aria-label": `${label} ${o.path}`, "aria-pressed": String(d?.decision === decision) });
     btn.onclick = async () => {
@@ -190,8 +190,8 @@ function drawUpload(s) {
   box.hidden = !u;
   const posted = u?.posts.some((p) => !p.state);
   $("approve").textContent = u?.signed_in && !posted ? "Approve and post" : "Approve";
-  // A short has no thumbnail; its sheet is one of its own files.
-  const thumb = s?.short ? null : status?.steps.find((t) => t.id === "thumbnail")?.output?.find((o) => o.kind === "image");
+  // A short has no thumbnail, a clip may bring its own; its sheet is one of its own files.
+  const thumb = s?.short ? (s.output?.find((o) => o.kind === "image") ?? null) : status?.steps.find((t) => t.id === "thumbnail")?.output?.find((o) => o.kind === "image");
   const ownSheet = s?.short && s.output?.some((o) => o.path.endsWith(".toml"));
   const key = u ? JSON.stringify([sel.project, s.id, s.round, u, thumb]) : "";
   if (key === uploadKey) return;

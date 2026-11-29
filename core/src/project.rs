@@ -9,8 +9,10 @@ use crate::niche::Visibility;
 
 pub const SCHEMA: u32 = 1;
 
-/// The step whose outputs each get a keep or drop.
+/// The step whose outputs each get a keep or drop: a film's shorts, or a
+/// stream's clips.
 pub const SHORTS: &str = "shorts";
+pub const CLIPS: &str = "clips";
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -497,12 +499,16 @@ impl Project {
         });
     }
 
-    /// Refuses a project with no film step: a lone short has nothing to keep.
-    fn has_film(&self) -> Result<()> {
-        self.step("film").map(|_| ()).map_err(|_| {
-            "this project has no film step: it is one short, posted through its own upload step"
-                .into()
-        })
+    /// The step whose outputs are kept or dropped: a film's shorts, or a
+    /// stream's clips. A lone short has nothing to keep.
+    pub fn kept_step(&self) -> Result<&'static str> {
+        if self.step("film").is_ok() {
+            Ok(SHORTS)
+        } else if self.step("cuts").is_ok() && self.step(CLIPS).is_ok() {
+            Ok(CLIPS)
+        } else {
+            Err("this project has no film step: it is one short, posted through its own upload step".into())
+        }
     }
 
     /// Keeps or drops one short of the `shorts` step's round in review.
@@ -515,19 +521,19 @@ impl Project {
         via: Via,
         now: Timestamp,
     ) -> Result<&Decision> {
-        self.has_film()?;
-        let step = self.step(SHORTS)?;
+        let id = self.kept_step()?;
+        let step = self.step(id)?;
         if step.state != State::Review {
             return Err(format!(
-                "step {SHORTS:?} is {:?}; a short is kept or dropped while its round is in review",
+                "step {id:?} is {:?}; each of its outputs is kept or dropped while its round is in review",
                 step.state
             ));
         }
         if !step.outputs.iter().any(|o| o.path == path) {
-            return Err(format!("{path:?} isn't one of this round's shorts"));
+            return Err(format!("{path:?} isn't one of this round's {id}"));
         }
         self.decisions.push(Decision {
-            step: SHORTS.into(),
+            step: id.into(),
             round: step.round,
             decision: if keep { Verdict::Keep } else { Verdict::Drop },
             path: Some(path.into()),
@@ -542,24 +548,24 @@ impl Project {
     /// Refuses `path` unless it's a short of the approved shorts round that
     /// was kept. Undecided counts as not kept.
     pub fn short_kept(&self, path: &str) -> Result<()> {
-        self.has_film()?;
-        let step = self.step(SHORTS)?;
+        let id = self.kept_step()?;
+        let step = self.step(id)?;
         if !matches!(step.state, State::Approved | State::Done) {
             return Err(format!(
-                "step {SHORTS:?} is {:?}; a short is posted once its round is approved",
+                "step {id:?} is {:?}; each of its outputs is posted once its round is approved",
                 step.state
             ));
         }
-        match self.output_decision(SHORTS, path).map(|d| d.decision) {
+        match self.output_decision(id, path).map(|d| d.decision) {
             Some(Verdict::Keep) => Ok(()),
             Some(_) => Err(format!("{path:?} was dropped, so it isn't posted")),
             None => Err(format!(
-                "{path:?} wasn't kept in this round of shorts, so it isn't posted"
+                "{path:?} wasn't kept in this round of {id}, so it isn't posted"
             )),
         }
     }
 
-    /// Adds the upload step for one kept short: a gate after `shorts`,
+    /// Adds the upload step for one kept short or clip: a gate after its step,
     /// `upload-<file name>`, which takes the short and its sheet and posts
     /// when approved. Asking again returns the same step.
     pub fn short_upload(&mut self, path: &str) -> Result<&Step> {
@@ -591,7 +597,7 @@ impl Project {
         self.steps.push(Step {
             id,
             gate: true,
-            after: vec![SHORTS.into()],
+            after: vec![self.kept_step()?.into()],
             state: State::Todo,
             round: 0,
             summary: None,
