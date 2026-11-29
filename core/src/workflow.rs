@@ -1,5 +1,5 @@
 //! Workflow templates: the `[[step]]` list of a `project.toml` without the
-//! state. `explainer` and `short` are built in; your own are
+//! state. `explainer`, `short` and `live` are built in; your own are
 //! `~/.mockingbird-studio/workflows/<name>.toml`. A project copies its
 //! template when it's made, so editing a template doesn't change old ones.
 
@@ -66,7 +66,15 @@ const SHORT: Builtin = &[
     ("upload", true, &["shorts", "thumbnail", "description"]),
 ];
 
-const BUILTIN: [(&str, Builtin); 2] = [("explainer", EXPLAINER), ("short", SHORT)];
+/// A live stream (docs/LIVE.md): the marked stretches, the agent's edits,
+/// and the rendered clips, reviewed. Each kept clip gets its own upload step.
+const LIVE: Builtin = &[
+    ("cuts", false, &[]),
+    ("edits", false, &["cuts"]),
+    ("clips", true, &["edits"]),
+];
+
+const BUILTIN: [(&str, Builtin); 3] = [("explainer", EXPLAINER), ("short", SHORT), ("live", LIVE)];
 
 fn dir() -> PathBuf {
     store::home().join("workflows")
@@ -94,7 +102,7 @@ pub fn load(name: &str) -> Result<Vec<Step>> {
     }
     let unknown = || {
         format!(
-            "unknown workflow {name:?}; the built-in ones are explainer and short, and your own go in {}",
+            "unknown workflow {name:?}; the built-in ones are explainer, short and live, and your own go in {}",
             dir().display()
         )
     };

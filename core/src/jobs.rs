@@ -666,6 +666,8 @@ fn serve() {
 
         let limit = at_once();
         let mut waiting = false;
+        // While a stream is live nothing starts (docs/LIVE.md, D8).
+        let held = crate::live::held().is_some();
         for mut job in list(None)
             .into_iter()
             .filter(|j| j.state == JobState::Queued)
@@ -676,7 +678,7 @@ fn serve() {
                 keep(&job);
                 continue;
             }
-            if running.len() >= limit {
+            if held || running.len() >= limit {
                 waiting = true;
                 continue;
             }

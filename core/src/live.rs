@@ -1,0 +1,598 @@
+//! Live streams (docs/LIVE.md): the plan, markers and suggestions of a
+//! stream's project, and `~/.mockingbird-studio/live`, which names the one
+//! stream that's live. While that file exists the runner starts no job.
+//!
+//! The `[live]`, `[[plan]]`, `[[marker]]` and `[[suggestion]]` tables live in
+//! the project's `rest`, so the schema stays 1 and `project.rs` doesn't
+//! change. No OBS yet: a marker carries the clock time only.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+
+use crate::jobs::{self, JobState};
+use crate::ops::{self, Args};
+use crate::project::{Project, Result, State, Via, time};
+use crate::store::{self, PROJECT_FILE};
+
+/// The step every stream operation needs: its state says whether the
+/// markers can still change.
+const CUTS: &str = "cuts";
+const LENGTHS: [u64; 3] = [1, 3, 5];
+const SUGGESTION_MAX: usize = 200;
+/// How many suggestions `stream_status` and `status` show, newest last.
+const SUGGESTIONS_SHOWN: usize = 5;
+
+fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
+    time(d).map(Some)
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveState {
+    Live,
+    Ended,
+}
+
+/// `[live]`. No table: the stream hasn't started.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Live {
+    pub state: LiveState,
+    #[serde(deserialize_with = "time")]
+    pub started: Timestamp,
+    /// The clock time of 0:00 in the recording, from OBS (M6-2).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_time"
+    )]
+    pub record_zero: Option<Timestamp>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_time"
+    )]
+    pub ended: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
+    pub next_marker: u64,
+    #[serde(flatten)]
+    pub rest: toml::Table,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlanItem {
+    pub id: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
+    /// When it was ticked.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_time"
+    )]
+    pub done: Option<Timestamp>,
+    #[serde(flatten)]
+    pub rest: toml::Table,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Marker {
+    pub id: u64,
+    /// The clock, always.
+    #[serde(deserialize_with = "time")]
+    pub at: Timestamp,
+    /// Seconds into the recording, from OBS; absent if OBS didn't answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timecode: Option<f64>,
+    pub minutes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub via: Via,
+    #[serde(flatten)]
+    pub rest: toml::Table,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    #[serde(deserialize_with = "time")]
+    pub at: Timestamp,
+    pub text: String,
+    #[serde(flatten)]
+    pub rest: toml::Table,
+}
+
+fn get<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
+    p.rest
+        .get(key)
+        .map(|v| {
+            v.clone()
+                .try_into()
+                .map_err(|e| format!("[{key}] is not valid: {e}"))
+        })
+        .transpose()
+}
+
+fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>> {
+    Ok(get(p, key)?.unwrap_or_default())
+}
+
+fn put<T: Serialize>(p: &mut Project, key: &str, v: &T) -> Result<()> {
+    let v = toml::Value::try_from(v).map_err(|e| format!("can't write [{key}]: {e}"))?;
+    p.rest.insert(key.into(), v);
+    Ok(())
+}
+
+fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
+    if v.is_empty() {
+        p.rest.remove(key);
+        return Ok(());
+    }
+    put(p, key, &v)
+}
+
+/// The stream's `[live]`, refused if it hasn't started.
+fn started(p: &Project) -> Result<Live> {
+    get(p, "live")?.ok_or_else(|| "this stream hasn't started: stream_start first".into())
+}
+
+fn live_file() -> PathBuf {
+    store::home().join("live")
+}
+
+/// The project the live file names, if there is one.
+fn live_path() -> Option<PathBuf> {
+    let text = fs::read_to_string(live_file()).ok()?;
+    let path = text.trim_end_matches('\n');
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn missing(dir: &Path) -> bool {
+    !dir.join(PROJECT_FILE).is_file()
+}
+
+fn stale_why(dir: &Path) -> String {
+    format!(
+        "{} names {}, which has no {PROJECT_FILE}; stream_end with project={} clears it",
+        live_file().display(),
+        dir.display(),
+        dir.display()
+    )
+}
+
+/// Why the runner holds jobs, or None when no stream is live.
+pub fn held() -> Option<String> {
+    if !live_file().exists() {
+        return None;
+    }
+    Some(match live_path() {
+        Some(dir) if missing(&dir) => format!("jobs wait: {}", stale_why(&dir)),
+        Some(dir) => format!(
+            "jobs wait while the stream in {} is live; stream_end starts them",
+            dir.display()
+        ),
+        None => format!(
+            "jobs wait while {} exists; it names no project, so remove it",
+            live_file().display()
+        ),
+    })
+}
+
+/// The `project` argument, else the live stream.
+fn project(a: &Args) -> Result<PathBuf> {
+    if let Some(p) = a.opt("project") {
+        return ops::project_dir(&p);
+    }
+    match live_path() {
+        Some(dir) if missing(&dir) => Err(stale_why(&dir)),
+        Some(dir) => Ok(dir),
+        None => Err("no stream is live; give project".into()),
+    }
+}
+
+fn read(dir: &Path) -> Result<Project> {
+    store::read(&dir.join(PROJECT_FILE))
+}
+
+/// A stream's part of `status`: Null for a project that isn't a stream.
+pub fn view(p: &Project) -> Result<Value> {
+    let live: Option<Live> = get(p, "live")?;
+    let plan: Vec<PlanItem> = list(p, "plan")?;
+    if live.is_none() && plan.is_empty() && p.step(CUTS).is_err() {
+        return Ok(Value::Null);
+    }
+    let markers: Vec<Marker> = list(p, "marker")?;
+    let suggestions: Vec<Suggestion> = list(p, "suggestion")?;
+    let shown = &suggestions[suggestions.len().saturating_sub(SUGGESTIONS_SHOWN)..];
+    let seconds = live
+        .as_ref()
+        .map(|l| (l.ended.unwrap_or_else(Timestamp::now) - l.started).as_secs());
+    let instructions = store::read_config()?
+        .rest
+        .get("live")
+        .and_then(|l| l.get("instructions"))
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
+    Ok(json!({
+        "live": live,
+        "seconds": seconds,
+        "plan": plan,
+        "markers": markers,
+        "suggestions": shown,
+        "instructions": instructions,
+    }))
+}
+
+fn view_of(dir: &Path) -> Result<Value> {
+    let mut v = view(&read(dir)?)?;
+    v["project"] = json!(dir);
+    Ok(v)
+}
+
+fn one_line(what: &str, text: &str) -> Result<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    if t.contains(['\n', '\r']) {
+        return Err(format!("{what} is one line"));
+    }
+    Ok(t.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemIn {
+    id: Option<u64>,
+    title: String,
+    minutes: Option<u64>,
+}
+
+/// `plan_set`: replaces the plan. An item sent with its id keeps its tick.
+pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
+    let dir = ops::project_dir(&a.text("project"))?;
+    let items: Vec<ItemIn> = a
+        .objects("items")
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| format!("items: {e}")))
+        .collect::<Result<_>>()?;
+    store::update_project(&dir, |p| {
+        let old: Vec<PlanItem> = list(p, "plan")?;
+        let mut next = old
+            .iter()
+            .map(|i| i.id)
+            .chain(items.iter().filter_map(|i| i.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut plan: Vec<PlanItem> = vec![];
+        for i in &items {
+            let id = i.id.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            if plan.iter().any(|p| p.id == id) {
+                return Err(format!("items: id {id} is listed twice"));
+            }
+            let kept = old.iter().find(|o| o.id == id);
+            plan.push(PlanItem {
+                id,
+                title: one_line("an item's title", &i.title)?,
+                minutes: i.minutes,
+                done: kept.and_then(|o| o.done),
+                rest: kept.map(|o| o.rest.clone()).unwrap_or_default(),
+            });
+        }
+        put_list(p, "plan", &plan)
+    })?;
+    view_of(&dir)
+}
+
+/// `plan_tick`: ticks an item with the time, or unticks it.
+pub(crate) fn plan_tick(a: &Args, _: Via) -> Result<Value> {
+    let dir = ops::project_dir(&a.text("project"))?;
+    let id = a.number("id").unwrap_or_default() as u64;
+    let undo = a.flag("undo");
+    store::update_project(&dir, |p| {
+        let mut plan: Vec<PlanItem> = list(p, "plan")?;
+        let item = plan
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or(format!("no plan item {id}"))?;
+        item.done = (!undo).then(Timestamp::now);
+        put_list(p, "plan", &plan)
+    })?;
+    view_of(&dir)
+}
+
+/// A job that mustn't run during a stream and that holding the queue
+/// doesn't stop because it has already started: a post, or a render sent
+/// to the `command` backend, which may upload.
+fn uploading() -> Option<String> {
+    jobs::list(None)
+        .into_iter()
+        .find(|j| {
+            j.state == JobState::Running
+                && (j.kind == "youtube" || (j.kind == "render" && j.tool == "command"))
+        })
+        .map(|j| {
+            format!(
+                "the {} job {} is running; wait for it or job_cancel it before going live",
+                j.kind, j.id
+            )
+        })
+}
+
+/// `stream_start`: writes `[live]` and the live file. One stream at a time.
+pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
+    let dir = ops::project_dir(&a.text("project"))?;
+    let file = live_file();
+    fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
+    store::locked(&file, || {
+        match live_path() {
+            Some(other) if missing(&other) => return Err(stale_why(&other)),
+            Some(other) => {
+                return Err(format!(
+                    "the stream in {} is live; stream_end it first",
+                    other.display()
+                ));
+            }
+            None if file.exists() => return Err(held().unwrap_or_default()),
+            None => {}
+        }
+        if let Some(why) = uploading() {
+            return Err(why);
+        }
+        store::update_project(&dir, |p| {
+            p.step(CUTS).map_err(|_| {
+                format!("a stream's project needs a {CUTS} step: use the live workflow")
+            })?;
+            if let Some(l) = get::<Live>(p, "live")? {
+                return Err(match l.state {
+                    LiveState::Live => "this stream is already live".into(),
+                    LiveState::Ended => {
+                        "this stream has ended; make a new project for the next".into()
+                    }
+                });
+            }
+            let live = Live {
+                state: LiveState::Live,
+                started: Timestamp::now(),
+                record_zero: None,
+                ended: None,
+                recording: None,
+                next_marker: 1,
+                rest: Default::default(),
+            };
+            put(p, "live", &live)
+        })?;
+        // Through a rename, so `mark` never reads half a path.
+        let tmp = file.with_extension("tmp");
+        let io = |e: std::io::Error| format!("can't write {}: {e}", file.display());
+        fs::write(&tmp, dir.to_string_lossy().as_bytes()).map_err(io)?;
+        fs::rename(&tmp, &file).map_err(io)
+    })?;
+    view_of(&dir)
+}
+
+/// `stream_status`: the live stream, or the one named. Says when the live
+/// file is stale.
+pub(crate) fn stream_status(a: &Args, _: Via) -> Result<Value> {
+    if a.opt("project").is_none() {
+        match live_path() {
+            Some(dir) if missing(&dir) => {
+                return Ok(json!({"live": null, "stale": dir, "error": stale_why(&dir)}));
+            }
+            None => return Ok(json!({"live": null, "held": held()})),
+            Some(_) => {}
+        }
+    }
+    view_of(&project(a)?)
+}
+
+/// `mark`: a marker for the last 1, 3 or 5 minutes, with the clock time.
+pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
+    let minutes = a.number("minutes").unwrap_or_default() as u64;
+    if !LENGTHS.contains(&minutes) {
+        return Err(format!("a marker is 1, 3 or 5 minutes, not {minutes}"));
+    }
+    let label = a
+        .opt("label")
+        .map(|l| one_line("a label", &l))
+        .transpose()?;
+    let dir = project(a)?;
+    let at = Timestamp::now();
+    let marker = store::update_project(&dir, |p| {
+        let mut live = started(p)?;
+        if live.state != LiveState::Live {
+            return Err("this stream has ended; markers are made while it's live".into());
+        }
+        let m = Marker {
+            id: live.next_marker,
+            at,
+            timecode: None,
+            minutes,
+            label,
+            via,
+            rest: Default::default(),
+        };
+        live.next_marker += 1;
+        let mut markers: Vec<Marker> = list(p, "marker")?;
+        markers.push(m.clone());
+        put(p, "live", &live)?;
+        put_list(p, "marker", &markers)?;
+        Ok(m)
+    })?;
+    Ok(json!({"project": dir, "marker": marker}))
+}
+
+/// Runs `f` on the stream's markers while its cuts aren't made yet.
+fn edit_markers(a: &Args, f: impl FnOnce(&mut Vec<Marker>, u64) -> Result<()>) -> Result<Value> {
+    let dir = project(a)?;
+    let id = a.number("id").unwrap_or_default() as u64;
+    store::update_project(&dir, |p| {
+        started(p)?;
+        if p.step(CUTS)?.state != State::Todo {
+            return Err("the cuts are made; markers can't change now".into());
+        }
+        let mut markers: Vec<Marker> = list(p, "marker")?;
+        if !markers.iter().any(|m| m.id == id) {
+            return Err(format!("no marker {id}"));
+        }
+        f(&mut markers, id)?;
+        put_list(p, "marker", &markers)
+    })?;
+    view_of(&dir)
+}
+
+/// `marker_set`: a marker's length or label. An empty label clears it.
+pub(crate) fn marker_set(a: &Args, _: Via) -> Result<Value> {
+    let minutes = a.number("minutes").map(|n| n as u64);
+    if let Some(n) = minutes.filter(|n| !LENGTHS.contains(n)) {
+        return Err(format!("a marker is 1, 3 or 5 minutes, not {n}"));
+    }
+    let label = match a.opt("label") {
+        Some(l) if l.trim().is_empty() => Some(None),
+        Some(l) => Some(Some(one_line("a label", &l)?)),
+        None => None,
+    };
+    edit_markers(a, |markers, id| {
+        let m = markers.iter_mut().find(|m| m.id == id).unwrap();
+        if let Some(n) = minutes {
+            m.minutes = n;
+        }
+        if let Some(l) = label {
+            m.label = l;
+        }
+        Ok(())
+    })
+}
+
+/// `marker_remove`: a marker pressed by mistake.
+pub(crate) fn marker_remove(a: &Args, _: Via) -> Result<Value> {
+    edit_markers(a, |markers, id| {
+        markers.retain(|m| m.id != id);
+        Ok(())
+    })
+}
+
+/// `suggest`: one line for the stream page.
+pub(crate) fn suggest(a: &Args, _: Via) -> Result<Value> {
+    let text = one_line("a suggestion", &a.text("text"))?;
+    if text.chars().count() > SUGGESTION_MAX {
+        return Err(format!(
+            "a suggestion is {SUGGESTION_MAX} characters at most"
+        ));
+    }
+    let dir = project(a)?;
+    store::update_project(&dir, |p| {
+        started(p)?;
+        let mut all: Vec<Suggestion> = list(p, "suggestion")?;
+        all.push(Suggestion {
+            at: Timestamp::now(),
+            text,
+            rest: Default::default(),
+        });
+        put_list(p, "suggestion", &all)
+    })?;
+    view_of(&dir)
+}
+
+/// `stream_end`: ends the stream, records the recording and removes the
+/// live file. On a live file whose project has gone, only clears the file.
+pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
+    let arg = a.text("project");
+    let file = live_file();
+    if let Some(stale) = live_path().filter(|d| missing(d)) {
+        let named = Path::new(&arg) == stale || stale.file_name().is_some_and(|n| *n == *arg);
+        if named && ops::project_dir(&arg).is_err() {
+            fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
+            return Ok(json!({"cleared": file, "project": stale, "live": null}));
+        }
+    }
+    let dir = ops::project_dir(&arg)?;
+    // ponytail: no OBS yet (M6-2), so the recording is named by hand.
+    let recording = a
+        .opt("recording")
+        .ok_or("stream_end needs recording: the file OBS wrote, until the app asks OBS")?;
+    let rec = Path::new(&recording);
+    if !rec.is_absolute() || !rec.is_file() {
+        return Err(format!("recording: {recording} is not a file's full path"));
+    }
+    store::locked(&file, || {
+        store::update_project(&dir, |p| {
+            let mut live = started(p)?;
+            if live.state != LiveState::Live {
+                return Err("this stream has already ended".into());
+            }
+            live.state = LiveState::Ended;
+            live.ended = Some(Timestamp::now());
+            live.recording = Some(recording.clone());
+            put(p, "live", &live)
+        })?;
+        if live_path().is_some_and(|d| d == dir) {
+            fs::remove_file(&file).map_err(|e| format!("can't remove {}: {e}", file.display()))?;
+        }
+        Ok(())
+    })?;
+    view_of(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tables_round_trip_through_project_toml() {
+        let mut p = Project::new("S", None, "live", Timestamp::now()).unwrap();
+        let live = Live {
+            state: LiveState::Live,
+            started: "2026-12-01T14:00:05Z".parse().unwrap(),
+            record_zero: None,
+            ended: None,
+            recording: None,
+            next_marker: 2,
+            rest: Default::default(),
+        };
+        put(&mut p, "live", &live).unwrap();
+        let m = Marker {
+            id: 1,
+            at: "2026-12-01T14:41:07Z".parse().unwrap(),
+            timecode: Some(2467.2),
+            minutes: 3,
+            label: Some("the demo worked".into()),
+            via: Via::Window,
+            rest: Default::default(),
+        };
+        put_list(&mut p, "marker", std::slice::from_ref(&m)).unwrap();
+        let text = toml::to_string(&p).unwrap();
+        let back: Project = toml::from_str(&text).unwrap();
+        assert_eq!(get::<Live>(&back, "live").unwrap(), Some(live));
+        assert_eq!(list::<Marker>(&back, "marker").unwrap(), vec![m]);
+        // A TOML datetime, as a person might type it, reads too.
+        let typed: Project = toml::from_str(
+            &text.replace("at = \"2026-12-01T14:41:07Z\"", "at = 2026-12-01T14:41:07Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            list::<Marker>(&typed, "marker").unwrap()[0].at,
+            back_at(&back)
+        );
+    }
+
+    fn back_at(p: &Project) -> Timestamp {
+        list::<Marker>(p, "marker").unwrap()[0].at
+    }
+
+    #[test]
+    fn one_line_only() {
+        assert!(one_line("x", " ok ").is_ok());
+        assert!(one_line("x", "two\nlines").is_err());
+        assert!(one_line("x", "  ").is_err());
+    }
+}

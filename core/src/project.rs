@@ -235,7 +235,7 @@ pub enum NoteState {
 
 /// Times are written as RFC 3339 strings. Reading also takes a bare TOML
 /// datetime, in case someone typed one by hand.
-fn time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Timestamp, D::Error> {
+pub(crate) fn time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Timestamp, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Either {
