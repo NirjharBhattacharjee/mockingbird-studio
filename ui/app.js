@@ -19,7 +19,8 @@ let projects = [];
 let status = null;
 let shown = ""; // what the page last drew, to skip redraws that change nothing
 let previewKey = ""; // the file in the preview, so a refresh doesn't reload a playing video
-let pinned = null; // the player's time when `n` was pressed
+let pinned = null; // the player's time when `n` or `i` was pressed: a note's start
+let until = null; // the player's time when `o` was pressed: a stretch's end
 let asked = 0; // the latest refresh; an older reply is dropped
 let uploadKey = ""; // what the posting panel last drew
 // The short the selected step posts, when it's a short's upload step.
@@ -74,7 +75,7 @@ async function refresh() {
 }
 
 function draw() {
-  const now = JSON.stringify([projects, status, sel, pinned]);
+  const now = JSON.stringify([projects, status, sel, pinned, until]);
   if (now === shown) return;
   shown = now;
   drawProjects();
@@ -101,7 +102,7 @@ function drawProjects() {
       if (p.project === sel.project && s.id === sel.step) b.setAttribute("aria-current", "true");
       b.onclick = () => {
         Object.assign(sel, { project: p.project, step: s.id, file: null });
-        pinned = null;
+        pinned = until = null;
         refresh();
       };
       const item = el("li");
@@ -137,7 +138,7 @@ function drawStep() {
     const b = el("button", o.path, { type: "button", "aria-pressed": String(o.path === sel.file) });
     b.onclick = () => {
       sel.file = o.path;
-      pinned = null;
+      pinned = until = null;
       draw();
     };
     if (s.id !== "shorts" && s.id !== "clips") {
@@ -239,7 +240,7 @@ function drawUpload(s) {
 }
 
 // The step's audio and video outputs in order, each as wide as its length,
-// with its segments as ticks and its open notes as pins. A click seeks.
+// with its segments as ticks and its open notes as pins, or bars for a stretch. A click seeks.
 // Redrawn only when what it shows changes, so focus and tooltips survive the refresh.
 let timelineKey = "";
 function drawTimeline(s) {
@@ -251,7 +252,7 @@ function drawTimeline(s) {
     s?.round,
     sel.file,
     outs.map((o) => [o.path, o.duration, o.segments]),
-    notes.map((n) => [n.id, n.path, n.at, n.text]),
+    notes.map((n) => [n.id, n.path, n.at, n.to, n.text]),
   ]);
   if (key === timelineKey) return;
   timelineKey = key;
@@ -278,8 +279,12 @@ function drawTimeline(s) {
       clip.append(seg);
     }
     for (const n of notes.filter((n) => n.path === o.path)) {
-      const pin = el("button", null, { type: "button", class: "pin", title: n.text, "aria-label": `Note at ${clock(n.at)}: ${n.text}` });
+      const pin = el("button", null, { type: "button", class: "pin", title: n.text, "aria-label": `Note ${when(n)}: ${n.text}` });
       pin.style.left = pct(n.at);
+      if (n.to != null) {
+        pin.classList.add("stretch");
+        pin.style.width = `calc(${pct(n.to)} - ${pct(n.at)})`;
+      }
       pin.onclick = (e) => {
         e.stopPropagation();
         seek(n);
@@ -427,15 +432,19 @@ function drawNotes() {
     const li = el("li");
     if (n.path && n.path !== sel.file) li.append(el("span", n.path, { class: "path" }));
     if (n.at != null) {
-      const b = el("button", clock(n.at), { type: "button", "aria-label": `Play from ${clock(n.at)}` });
+      const b = el("button", n.to != null ? `${clock(n.at)}–${clock(n.to)}` : clock(n.at), { type: "button", "aria-label": `Play from ${clock(n.at)}` });
       b.onclick = () => seek(n);
       li.append(b, " ");
     }
     li.append(el("span", n.text));
     list.append(li);
   }
-  $("note-at").textContent = pinned != null ? `at ${clock(pinned)}` : "";
+  $("note-at").textContent = [pinned != null && `from ${clock(pinned)}`, until != null && `to ${clock(until)}`].filter(Boolean).join(" ");
+  $("marks").hidden = !media();
 }
+
+// "at 0:04" for a point, "from 0:04 to 0:09" for a stretch.
+const when = (n) => (n.to != null ? `from ${clock(n.at)} to ${clock(n.to)}` : `at ${clock(n.at)}`);
 
 function seek(note) {
   if (note.path && note.path !== sel.file) {
@@ -450,24 +459,37 @@ function seek(note) {
   }
 }
 
-$("note-form").onsubmit = async (e) => {
-  e.preventDefault();
+async function addNote(text, at, to) {
   if (!step()) return;
-  const m = media();
-  const args = { project: sel.project, step: sel.step, text: $("note-text").value };
+  const args = { project: sel.project, step: sel.step, text };
   if (sel.file) args.path = sel.file;
-  // A time only when it means something: pinned with `n`, or the player has played.
-  const at = pinned ?? (m?.played.length ? m.currentTime : null);
   if (at != null) args.at = at;
+  if (to != null) args.to = to;
   try {
     await op("note_add", args);
     $("note-text").value = "";
-    pinned = null;
+    pinned = until = null;
     await refresh();
   } catch (err) {
     showError(err);
   }
+}
+
+$("note-form").onsubmit = (e) => {
+  e.preventDefault();
+  const m = media();
+  // A time only when it means something: set with `n` or `i`, or the player has played.
+  addNote($("note-text").value, pinned ?? (m?.played.length ? m.currentTime : null), until);
 };
+
+// The three usual notes. Words typed in the box go after the button's.
+const said = (words) => [words, $("note-text").value.trim()].filter(Boolean).join(": ");
+$("start-here").onclick = () => addNote(said("Start here"), pinned ?? media()?.currentTime);
+$("end-here").onclick = () => addNote(said("End here"), until ?? media()?.currentTime);
+$("cut-out").onclick = () =>
+  pinned == null || until == null
+    ? showError("Press i where the cut starts and o where it ends, then Cut this out.")
+    : addNote(said("Cut this out"), pinned, until);
 
 $("approve").onclick = async () => {
   try {
@@ -495,7 +517,8 @@ $("redo-dialog").onclose = async () => {
   }
 };
 
-// Space plays and pauses; `n` pins a note at the player's current time.
+// Space plays and pauses; `n` pins a note at the player's current time;
+// `i` and `o` set where a stretch starts and ends.
 document.addEventListener("keydown", (e) => {
   const m = media();
   const typing = e.target.closest("input, textarea, dialog");
@@ -507,8 +530,17 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     m.pause();
     pinned = m.currentTime;
+    until = null;
     draw();
     $("note-text").focus();
+  } else if (e.key === "i") {
+    pinned = m.currentTime;
+    draw();
+  } else if (e.key === "o") {
+    // No later than the length `submit` measured, which the player can pass by a hair.
+    const length = step()?.output.find((o) => o.path === sel.file)?.duration;
+    until = Math.min(m.currentTime, length ?? Infinity);
+    draw();
   }
 });
 

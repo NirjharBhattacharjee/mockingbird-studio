@@ -171,6 +171,9 @@ pub struct Note {
     /// Seconds into the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
+    /// Where a stretch from `at` ends, in seconds into the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
     pub text: String,
     #[serde(deserialize_with = "time")]
     pub created: Timestamp,
@@ -624,6 +627,7 @@ impl Project {
         text: &str,
         path: Option<String>,
         at: Option<f64>,
+        to: Option<f64>,
         now: Timestamp,
     ) -> Result<&Note> {
         if text.trim().is_empty() {
@@ -635,6 +639,24 @@ impl Project {
         if at.is_some() && path.is_none() {
             return Err("at is a time in a file, so it needs a path".into());
         }
+        if let Some(to) = to {
+            let Some(at) = at else {
+                return Err("to ends a stretch that starts at at, so it needs at".into());
+            };
+            if !(to > at && to.is_finite()) {
+                return Err(format!("to ({to} s) must come after at ({at} s)"));
+            }
+            // The file's length, when `submit` could measure it.
+            let length = self
+                .step(step)?
+                .outputs
+                .iter()
+                .find(|o| Some(&o.path) == path.as_ref())
+                .and_then(|o| o.rest.get("duration")?.as_float());
+            if let Some(d) = length.filter(|d| to > *d) {
+                return Err(format!("to ({to} s) is past the file's end ({d} s)"));
+            }
+        }
         let round = self.step(step)?.round;
         let id = self.next_note;
         self.next_note += 1;
@@ -643,6 +665,7 @@ impl Project {
             step: step.to_string(),
             path,
             at,
+            to,
             text: text.to_string(),
             created: now,
             round,
@@ -1013,7 +1036,9 @@ mod tests {
     fn notes_take_ids_in_order_and_close_with_a_reply() {
         let mut p = project();
         assert_eq!(
-            p.note_add("research", "a", None, None, now()).unwrap().id,
+            p.note_add("research", "a", None, None, None, now())
+                .unwrap()
+                .id,
             1
         );
         let n = p
@@ -1022,16 +1047,20 @@ mod tests {
                 "b",
                 Some("research/r.md".into()),
                 Some(4.0),
+                None,
                 now(),
             )
             .unwrap();
         assert_eq!((n.id, n.round, n.at), (2, 1, Some(4.0)));
         assert!(
-            p.note_add("research", "c", Some("r".into()), Some(-1.0), now())
+            p.note_add("research", "c", Some("r".into()), Some(-1.0), None, now())
                 .is_err()
         );
-        assert!(p.note_add("research", "c", None, Some(1.0), now()).is_err());
-        assert!(p.note_add("nope", "c", None, None, now()).is_err());
+        assert!(
+            p.note_add("research", "c", None, Some(1.0), None, now())
+                .is_err()
+        );
+        assert!(p.note_add("nope", "c", None, None, None, now()).is_err());
         let n = p.note_done(2, Some("fixed".into())).unwrap();
         assert_eq!(
             (n.state, n.reply.as_deref()),
@@ -1042,10 +1071,65 @@ mod tests {
     }
 
     #[test]
+    fn a_note_covers_a_stretch_inside_the_file() {
+        let mut p = project();
+        let clip = Output {
+            path: "script/clip.mp4".into(),
+            kind: Kind::Video,
+            rest: toml::Table::from_iter([("duration".to_string(), 10.0.into())]),
+        };
+        p.submit("script", vec![clip], None, Via::Cli, now())
+            .unwrap();
+        let add = |p: &mut Project, at, to| {
+            p.note_add(
+                "script",
+                "cut",
+                Some("script/clip.mp4".into()),
+                at,
+                to,
+                now(),
+            )
+            .map(|n| (n.at, n.to))
+        };
+        assert_eq!(
+            add(&mut p, Some(2.0), Some(10.0)),
+            Ok((Some(2.0), Some(10.0)))
+        );
+        for (at, to, says) in [
+            (Some(4.0), Some(4.0), "after at"),
+            (Some(4.0), Some(3.0), "after at"),
+            (Some(4.0), Some(10.5), "past the file's end"),
+            (None, Some(3.0), "needs at"),
+        ] {
+            let err = add(&mut p, at, to).unwrap_err();
+            assert!(err.contains(says), "{err}");
+        }
+        assert_eq!(p.next_note, 2);
+    }
+
+    #[test]
+    fn a_note_written_before_to_existed_still_loads() {
+        let text = "schema = 1\ntitle = \"T\"\nworkflow = \"explainer\"\n\
+                    created = 2026-11-25T09:00:00Z\nnext_note = 2\n\
+                    [[note]]\nid = 1\nstep = \"script\"\npath = \"a.mp4\"\nat = 4.0\n\
+                    text = \"t\"\ncreated = 2026-11-25T09:00:00Z\nround = 1\nstate = \"open\"\n";
+        let p: Project = toml::from_str(text).unwrap();
+        assert_eq!((p.notes[0].at, p.notes[0].to), (Some(4.0), None));
+        assert!(!toml::to_string(&p).unwrap().contains("to ="));
+    }
+
+    #[test]
     fn toml_round_trips_and_reads_a_bare_datetime() {
         let mut p = project();
-        p.note_add("research", "n", Some("r.wav".into()), Some(1.5), now())
-            .unwrap();
+        p.note_add(
+            "research",
+            "n",
+            Some("r.wav".into()),
+            Some(1.5),
+            Some(2.5),
+            now(),
+        )
+        .unwrap();
         let text = toml::to_string(&p).unwrap();
         assert_eq!(toml::from_str::<Project>(&text).unwrap(), p);
 

@@ -275,6 +275,7 @@ id = 2
 step = "previews"
 path = "previews/ch1.mp4"
 at = 4.0                     # seconds into the file, optional
+to = 6.5                     # where a stretch from at ends, optional
 text = "This card stays up too long."
 created = 2026-11-25T11:02:00Z
 round = 1
@@ -383,7 +384,7 @@ M1:
 | `status` | project | Steps, states, outputs, the last decision on each step, open notes, and jobs from M2. |
 | `submit` | project, step, files, summary? | Records the step's files for a new round. |
 | `notes` | project, step? | Open notes, and the note on any step in `redo`. |
-| `note_add` | project, step, text, path?, at? | Adds a note. |
+| `note_add` | project, step, text, path?, at?, to? | Adds a note: on a moment with `at`, or on a stretch from `at` to `to`. |
 | `note_done` | project, id, reply? | Marks a note done. |
 | `approve` | project, step, note? | Writes the decision. |
 | `redo` | project, step, note | Writes the decision. |
