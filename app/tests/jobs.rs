@@ -336,7 +336,7 @@ cat > /dev/null
     config(&format!("{:?}", fake.to_str().unwrap())).unwrap();
 
     for (tool, args) in [
-        ("transcribe", json!({})),
+        ("scenes", json!({})),
         ("motion", json!(["not", "an", "object"])),
         (
             "motion",

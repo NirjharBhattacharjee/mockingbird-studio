@@ -307,6 +307,13 @@ fn pick(c: &store::Config, key: Option<String>) -> Result<Vec<&Niche>> {
 }
 
 pub(crate) fn scan(a: &Args, via: Via) -> Result<Value> {
+    // However it was started, nothing is fetched or run while a stream is
+    // live (docs/LIVE.md, D8). A clean reply, so launchd logs a line.
+    if let Some(why) = crate::live::held() {
+        return Ok(json!({"scans": [], "errors": [], "waited": format!(
+            "no scan while a stream is live, and this one isn't made up later: {why}"
+        )}));
+    }
     let c = store::read_config()?;
     let hours = window_hours(&c)?;
     let one = a.opt("niche");

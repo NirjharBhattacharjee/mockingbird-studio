@@ -577,7 +577,11 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
         }
         Ok(())
     })?;
-    view_of(&dir)
+    // The stream has ended either way: a prep job that can't be queued is
+    // said in the reply, and job_start with kind prep tries again.
+    let mut v = view_of(&dir)?;
+    v["prep"] = crate::prep::start(dir).map_or_else(|e| json!({"error": e}), |j| json!(j));
+    Ok(v)
 }
 
 #[cfg(test)]
