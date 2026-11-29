@@ -10,6 +10,7 @@ pub mod ops;
 pub mod prep;
 pub mod project;
 pub mod proxy;
+pub mod render;
 pub mod rounds;
 pub mod scan;
 pub mod schedule;

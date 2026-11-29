@@ -231,12 +231,12 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "job_start",
-        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render, look or transcribe with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's. The kind prep cuts and transcribes an ended stream's markers and submits cuts; stream_end queues it, so start it only to carry on after a failure.",
+        help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render, look or transcribe with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's. The kind prep cuts and transcribes an ended stream's markers and submits cuts; stream_end queues it, so start it only to carry on after a failure. The kind render renders a stream's edits into clips/ through [render] backend in config.toml: local (this Mac) or command (the program set there, given a manifest; refused if an edit names a file outside cuts/). Refused while a stream is live. It doesn't submit clips: check them, then submit.",
         args: &[
             req(
                 "kind",
                 Text,
-                "The job's kind: tool, mockingbird, youtube or prep.",
+                "The job's kind: tool, mockingbird, youtube, prep or render.",
             ),
             opt(
                 "tool",
@@ -267,6 +267,11 @@ pub const OPS: &[Op] = &[
                 "again",
                 Flag,
                 "For kind youtube: post a project that's already posted, once more. Only when the person asked for a second post. Through MCP, a second post goes up private.",
+            ),
+            opt(
+                "edits",
+                TextList,
+                "For kind render: the edit files to render, edits/<name>.json, relative to the project. Each becomes clips/<name>.mp4.",
             ),
         ],
         run: job_start,
@@ -1116,9 +1121,16 @@ fn job_start(a: &Args, via: Via) -> Result<Value> {
         let dir = a.opt("project").ok_or("a prep job needs its project")?;
         return Ok(json!(crate::prep::start(project_dir(&dir)?)?));
     }
+    if kind == "render" {
+        let dir = a.opt("project").ok_or("a render job needs its project")?;
+        return Ok(json!(crate::render::start(
+            project_dir(&dir)?,
+            &a.list("edits")
+        )?));
+    }
     if kind != "tool" && kind != "mockingbird" {
         return Err(format!(
-            "no job kind {kind:?}; the kinds are: tool, mockingbird, youtube, prep"
+            "no job kind {kind:?}; the kinds are: tool, mockingbird, youtube, prep, render"
         ));
     }
     let tool = a.opt("tool").ok_or(format!("a {kind} job needs tool"))?;
