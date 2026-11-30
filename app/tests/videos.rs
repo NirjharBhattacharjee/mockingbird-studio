@@ -333,6 +333,28 @@ fn a_kept_short_gets_its_upload_step() {
 }
 
 #[test]
+fn a_films_changed_title_sends_its_description_back() {
+    let p = at("Film sent back", "upload");
+    let mut h = open();
+    project(&mut h, "Film sent back");
+    // The upload step is the one waiting, so it's the one showing.
+    until(&mut h, "the sheet", |h| shows(h, "21 / 100 characters"));
+    h.get_by_role_and_label(Role::TextInput, "Title").focus();
+    h.run_steps(1);
+    h.key_press(eframe::egui::Key::End);
+    h.get_by_role_and_label(Role::TextInput, "Title")
+        .type_text(" again");
+    h.run_steps(2);
+    h.get_by_label("Send back").click();
+    until(&mut h, "sent back", |_| {
+        step(&p, "description")["state"] == "redo"
+    });
+    let d = &step(&p, "description")["last_decision"];
+    assert_eq!(d["note"], "Title: Inside a chip factory again", "{d}");
+    assert_eq!(step(&p, "upload")["state"], "redo");
+}
+
+#[test]
 fn a_posted_upload_step_shows_its_link() {
     posted("Posted video");
     let mut h = open();

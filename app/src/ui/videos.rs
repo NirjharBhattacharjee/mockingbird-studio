@@ -69,12 +69,14 @@ pub struct Videos {
     images: HashMap<String, Option<TextureHandle>>,
 }
 
-/// An op's reply for what's showing, asked once per version. A failed ask
-/// waits `REFRESH` before the next.
+/// An op's reply for what's showing, asked once per version and one call at
+/// a time, so a failure is the last ask's. A failed ask waits `REFRESH`
+/// before it's sent again; another ask doesn't wait.
 #[derive(Default)]
 struct Fetch {
     got: Value,
     asked: Option<(Value, u64)>,
+    out: bool,
     failed: Option<Instant>,
 }
 
@@ -93,19 +95,22 @@ impl Fetch {
             return Some(self.got.clone());
         }
         let want = Some((args.clone(), round));
-        let retry = self.failed.is_none_or(|f| f.elapsed() >= REFRESH);
-        if self.asked != want && retry {
-            self.asked = want;
-            self.failed = None;
-            send(op, args);
+        let wait = self.failed.is_none_or(|f| f.elapsed() < REFRESH);
+        if self.out || (self.asked == want && wait) {
+            return None;
         }
+        self.asked = want;
+        self.out = true;
+        self.failed = None;
+        send(op, args);
         None
     }
 
     fn take(&mut self, result: Result<Value, String>) {
+        self.out = false;
         match result {
             Ok(v) => self.got = v,
-            Err(_) => (self.asked, self.failed) = (None, Some(Instant::now())),
+            Err(_) => self.failed = Some(Instant::now()),
         }
     }
 }
@@ -204,7 +209,7 @@ impl Videos {
     fn take(&mut self, to: &str, result: Result<Value, String>) {
         match to {
             "status" | "projects" => self.waiting = false,
-            "approve" | "redo" => self.deciding = false,
+            "approve" | "redo" | "short_decide" => self.deciding = false,
             "note_add" => (self.noting, self.marks.sending) = (false, false),
             "round_text" => return self.text.take(result),
             "sheet" => return self.desc.take(result),
@@ -649,7 +654,9 @@ impl Videos {
                 }
                 for (decision, label) in [("keep", "Keep"), ("drop", "Drop")] {
                     let b = Button::selectable(d["decision"] == decision, label);
-                    if ui.add(b).on_hover_text(format!("{label} {path}")).clicked() {
+                    let b = ui.add_enabled(!self.deciding, b);
+                    if b.on_hover_text(format!("{label} {path}")).clicked() {
+                        self.deciding = true;
                         send(
                             "short_decide",
                             json!({"project": project, "path": path, "decision": decision}),
@@ -853,7 +860,7 @@ impl Videos {
         }
         match output["kind"].as_str().unwrap_or_default() {
             "text" => {
-                let args = json!({"project": project, "step": step, "path": path});
+                let args = json!({"project": project, "step": step, "path": path, "round": round});
                 let got = self.text.get("round_text", args, round, send);
                 box_frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -974,7 +981,8 @@ impl Videos {
             return;
         };
         let place = |n: &Note| n.path.clone().unwrap_or_default();
-        let (note, close) = timeline::send_back(ctx, overall, &notes, place, self.deciding);
+        let (note, close) =
+            timeline::send_back(ctx, overall, &notes, place, "See the notes.", self.deciding);
         if let Some(note) = note {
             self.deciding = true;
             send(
@@ -1019,15 +1027,17 @@ fn sheet(ui: &mut Ui, s: &Value) {
         ui.add_space(8.0);
     }
     let yes = |v: &Value| if v == true { "yes" } else { "no" };
-    dim(
-        ui,
-        &format!(
-            "Category {} · made for kids: {} · altered or synthetic content: {}",
-            s["category"],
-            yes(&s["made_for_kids"]),
-            yes(&s["altered_content"]),
-        ),
-    );
+    let mut line: Vec<String> = s["category"]
+        .as_u64()
+        .map(|c| format!("Category {c}"))
+        .into_iter()
+        .collect();
+    line.push(format!("made for kids: {}", yes(&s["made_for_kids"])));
+    line.push(format!(
+        "altered or synthetic content: {}",
+        yes(&s["altered_content"])
+    ));
+    dim(ui, &line.join(" · "));
 }
 
 /// A text as submitted this version and, after the first, each line marked
@@ -1089,7 +1099,7 @@ mod tests {
     }
 
     fn ask(f: &mut Fetch, project: &str, send: &mut dyn FnMut(&str, Value)) -> Option<String> {
-        let args = json!({"project": project, "step": "script", "path": "script.md"});
+        let args = json!({"project": project, "step": "script", "path": "script.md", "round": 1});
         f.get("round_text", args, 1, send).map(|t| text(&t["text"]))
     }
 
@@ -1116,13 +1126,18 @@ mod tests {
         let sent = std::cell::Cell::new(0);
         let mut send = |_: &str, _: Value| sent.set(sent.get() + 1);
         ask(&mut f, "A", &mut send);
+        ask(&mut f, "B", &mut send);
+        assert_eq!(sent.get(), 1, "B asked while A was out");
         f.take(Err("busy".into()));
-        assert!(f.asked.is_none());
         ask(&mut f, "A", &mut send);
-        assert_eq!(sent.get(), 1, "asked again before REFRESH");
-        f.failed = Some(Instant::now() - REFRESH);
-        ask(&mut f, "A", &mut send);
+        assert_eq!(sent.get(), 1, "A asked again before REFRESH");
+        // Only A failed: B doesn't wait.
+        ask(&mut f, "B", &mut send);
         assert_eq!(sent.get(), 2);
+        f.take(Err("busy".into()));
+        f.failed = Some(Instant::now() - REFRESH);
+        ask(&mut f, "B", &mut send);
+        assert_eq!(sent.get(), 3);
     }
 
     #[test]

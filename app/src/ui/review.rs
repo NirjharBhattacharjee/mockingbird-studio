@@ -441,7 +441,9 @@ impl Review {
             let clip = clips.iter().position(|c| Some(&c.path) == n.path.as_ref());
             clip.map_or(String::new(), |i| format!("Clip {:02}", i + 1))
         };
-        let (note, close) = timeline::send_back(ctx, overall, notes, place, self.deciding);
+        let fallback = "See the notes on the clips.";
+        let (note, close) =
+            timeline::send_back(ctx, overall, notes, place, fallback, self.deciding);
         if let Some(note) = note {
             self.deciding = true;
             send(

@@ -378,9 +378,16 @@ impl Post {
                 .clicked()
             {
                 self.busy = true;
+                // A film's sheet is the description step's: sending that
+                // back sends the upload step back with it.
+                let to = if step["short"].is_string() {
+                    id
+                } else {
+                    "description"
+                };
                 send(
                     "redo",
-                    json!({"project": project, "step": id, "note": note.join("\n")}),
+                    json!({"project": project, "step": to, "note": note.join("\n")}),
                 );
             }
         });

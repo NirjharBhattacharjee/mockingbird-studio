@@ -411,13 +411,14 @@ impl Marks {
 }
 
 /// The Send back sheet: the notes that go back, each after `place` and its
-/// times, and one optional overall note. Returns the note to send once
-/// Send back is clicked, and whether the sheet closes.
+/// times, and one optional overall note, else `fallback`. Returns the note
+/// to send once Send back is clicked, and whether the sheet closes.
 pub fn send_back(
     ctx: &Context,
     overall: &mut String,
     notes: &[Note],
     place: impl Fn(&Note) -> String,
+    fallback: &str,
     busy: bool,
 ) -> (Option<String>, bool) {
     let (mut sent, mut close) = (None, false);
@@ -449,7 +450,7 @@ pub fn send_back(
         ui.horizontal(|ui| {
             let note = match overall.trim() {
                 "" if notes.is_empty() => None,
-                "" => Some("See the notes.".to_string()),
+                "" => Some(fallback.to_string()),
                 t => Some(t.to_string()),
             };
             let send = ui.add_enabled(note.is_some() && !busy, Button::new("Send back"));
