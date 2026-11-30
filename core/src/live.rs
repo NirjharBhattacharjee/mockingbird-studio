@@ -10,10 +10,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use global_hotkey::hotkey::{HotKey, Modifiers};
 use jiff::{SignedDuration, Timestamp};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::jobs::{self, JobState};
 use crate::obs::{self, Obs};
@@ -149,7 +150,7 @@ pub(crate) fn live_file() -> PathBuf {
 }
 
 /// The project the live file names, if there is one.
-fn live_path() -> Option<PathBuf> {
+pub(crate) fn live_path() -> Option<PathBuf> {
     let text = fs::read_to_string(live_file()).ok()?;
     let path = text.trim_end_matches('\n');
     (!path.is_empty()).then(|| PathBuf::from(path))
@@ -752,6 +753,113 @@ fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
     // The stream has ended either way: a prep job that can't be queued is
     // said in the reply, and job_start with kind prep tries again.
     Ok(crate::prep::start(dir.to_path_buf()).map_or_else(|e| json!({"error": e}), |j| json!(j)))
+}
+
+/// The mark keys when `[live] keys` doesn't set them: minutes and key.
+const KEYS: [(&str, &str); 3] = [
+    ("1", "Control+Alt+1"),
+    ("3", "Control+Alt+3"),
+    ("5", "Control+Alt+5"),
+];
+
+/// The `[live]` fields `live_settings` writes as text.
+const TEXTS: [&str; 4] = ["folder", "language", "model", "instructions"];
+
+/// A mark key's text, read the way the window registers it. macOS refuses
+/// a key whose only modifiers are Option and Shift.
+pub fn key(text: &str) -> Result<HotKey> {
+    let key: HotKey = text.parse().map_err(|e| format!("{e}"))?;
+    if !key.mods.intersects(Modifiers::CONTROL | Modifiers::SUPER) {
+        return Err("macOS refuses a shortcut whose only modifiers are Option and Shift; add Control or Command".into());
+    }
+    Ok(key)
+}
+
+/// `live_settings`: writes the fields given to `[live]` in config.toml,
+/// once every one checks, then reads `[live]` back with the render backend.
+pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
+    let keys: Option<Map<String, Value>> = a
+        .opt("keys")
+        .map(|t| serde_json::from_str(&t).map_err(|e| format!("keys isn't a JSON object: {e}")))
+        .transpose()?;
+    for (m, v) in keys.iter().flatten() {
+        if !KEYS.iter().any(|(k, _)| k == m) {
+            return Err(format!("keys: {m:?} isn't 1, 3 or 5"));
+        }
+        let text = v.as_str().ok_or(format!("keys \"{m}\" isn't text"))?;
+        key(text).map_err(|e| format!("keys \"{m}\" = {text:?}: {e}"))?;
+    }
+    let pad = a.number("pad_seconds");
+    if pad.is_some_and(|p| p < 0.0) {
+        return Err("pad_seconds is 0 or more".into());
+    }
+    if a.opt("folder")
+        .is_some_and(|f| !f.is_empty() && !Path::new(&f).is_absolute())
+    {
+        return Err("folder: write the full path, starting with /".into());
+    }
+    if keys.is_some() || pad.is_some() || TEXTS.iter().any(|k| a.opt(k).is_some()) {
+        store::update_config(|c| {
+            let not_table = |t: &str| format!("{t} in config.toml isn't a table");
+            let live = c
+                .rest
+                .entry("live")
+                .or_insert(toml::Table::new().into())
+                .as_table_mut()
+                .ok_or_else(|| not_table("[live]"))?;
+            // Empty text clears the field.
+            for k in TEXTS {
+                match a.opt(k) {
+                    Some(v) if v.is_empty() => drop(live.remove(k)),
+                    Some(v) => drop(live.insert(k.into(), v.into())),
+                    None => {}
+                }
+            }
+            if let Some(p) = pad {
+                live.insert("pad_seconds".into(), p.into());
+            }
+            if let Some(keys) = keys {
+                let table = live
+                    .entry("keys")
+                    .or_insert(toml::Table::new().into())
+                    .as_table_mut()
+                    .ok_or_else(|| not_table("[live] keys"))?;
+                for (m, v) in keys {
+                    table.insert(m, v.as_str().unwrap_or_default().into());
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let config = store::read_config()?;
+    let live = config.rest.get("live");
+    let field = |k: &str| live.and_then(|l| l.get(k)).and_then(|v| v.as_str());
+    let mut error = None;
+    let mut keys = Map::new();
+    for (m, default) in KEYS {
+        let text = match live.and_then(|l| l.get("keys")).and_then(|k| k.get(m)) {
+            None => default,
+            Some(v) => v.as_str().unwrap_or_default(),
+        };
+        if let Err(e) = key(text) {
+            error.get_or_insert(format!("[live] keys \"{m}\" = {text:?}: {e}"));
+        }
+        keys.insert(m.into(), text.into());
+    }
+    let mut v = json!({
+        "folder": field("folder"),
+        "keys": keys,
+        "pad_seconds": crate::prep::settings().0,
+        "language": field("language"),
+        "model": field("model"),
+        "instructions": field("instructions"),
+        "error": error,
+    });
+    match crate::render::RenderBackend::from_config() {
+        Ok(b) => v["backend"] = b.name().into(),
+        Err(e) => v["backend_error"] = e.into(),
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

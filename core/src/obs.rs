@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::{Message, WebSocket};
 
-use crate::project::Result;
+use crate::ops::Args;
+use crate::project::{Result, Via};
 use crate::youtube::test_var;
 
 const HOST: &str = "127.0.0.1";
@@ -197,6 +198,31 @@ impl Obs {
             .map(PathBuf::from)
             .ok_or_else(|| "OBS didn't say where it records".into())
     }
+}
+
+/// `obs_check`: connects once and says what OBS is doing, or why it can't
+/// be reached. The password stays out of the reply.
+pub(crate) fn obs_check(_: &Args, _: Via) -> Result<Value> {
+    let s = match settings() {
+        Ok(s) => s,
+        Err(e) => return Ok(json!({"reachable": false, "port": null, "error": e})),
+    };
+    let port = s.server_port;
+    let check = || -> Result<Value> {
+        let mut obs = Obs::open(HOST, port)?;
+        obs.identify(&s.server_password)?;
+        let version = obs.request("GetVersion")?["obsVersion"].clone();
+        let (recording, _) = obs.record()?;
+        let streaming = obs.streaming()?;
+        Ok(json!({
+            "reachable": true,
+            "port": port,
+            "version": version,
+            "recording": recording,
+            "streaming": streaming,
+        }))
+    };
+    Ok(check().unwrap_or_else(|e| json!({"reachable": false, "port": port, "error": e})))
 }
 
 impl Drop for Obs {

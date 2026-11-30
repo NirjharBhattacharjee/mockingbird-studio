@@ -3479,6 +3479,7 @@ dependencies = [
  "clap",
  "feed-rs",
  "form_urlencoded",
+ "global-hotkey",
  "jiff 1.0.3",
  "libc",
  "rmcp",

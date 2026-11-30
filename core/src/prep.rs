@@ -63,7 +63,7 @@ fn table<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
 }
 
 /// `[live]` in config.toml: (pad, language, model).
-fn settings() -> (f64, Option<String>, Option<String>) {
+pub(crate) fn settings() -> (f64, Option<String>, Option<String>) {
     let live = store::read_config()
         .ok()
         .and_then(|c| c.rest.get("live").cloned());

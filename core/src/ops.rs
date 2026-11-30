@@ -102,6 +102,12 @@ pub const OPS: &[Op] = &[
         run: project_add,
     },
     Op {
+        name: "project_remove",
+        help: "Take a project folder off the list. Nothing in the folder is touched. Refused for the stream that's live.",
+        args: &[PROJECT],
+        run: store::project_remove,
+    },
+    Op {
         name: "projects",
         help: "Every listed project with each step's state, whether it can be worked on now, and who has claimed it.",
         args: &[],
@@ -586,6 +592,49 @@ pub const OPS: &[Op] = &[
             ),
         ],
         run: live::stream_end,
+    },
+    Op {
+        name: "obs_check",
+        help: "Connect to OBS on 127.0.0.1 once. Says whether it answered, the port tried, OBS's version, and whether it's recording and broadcasting; error says why not.",
+        args: &[],
+        run: crate::obs::obs_check,
+    },
+    Op {
+        name: "live_settings",
+        help: "Read [live] in config.toml, after writing the fields given. Nothing is written unless every field checks. keys falls back to Control+Alt+1, 3 and 5; error names a key that won't register. backend is the render backend in [render], read only.",
+        args: &[
+            opt(
+                "folder",
+                Text,
+                "The folder new streams go in: a full path. Empty clears it.",
+            ),
+            opt(
+                "keys",
+                Text,
+                "JSON from minutes to key, such as {\"1\": \"Control+Alt+1\", \"5\": \"Command+Shift+5\"}. Each needs Control or Command.",
+            ),
+            opt(
+                "pad_seconds",
+                Number,
+                "Seconds added before and after each marker's cut.",
+            ),
+            opt(
+                "language",
+                Text,
+                "The transcript's language for mockingbird. Empty clears it.",
+            ),
+            opt(
+                "model",
+                Text,
+                "mockingbird's transcribe model. Empty clears it.",
+            ),
+            opt(
+                "instructions",
+                Text,
+                "What the agent is told during a stream. Empty clears it.",
+            ),
+        ],
+        run: live::live_settings,
     },
 ];
 
@@ -1280,6 +1329,7 @@ mod tests {
             [
                 "project_new",
                 "project_add",
+                "project_remove",
                 "projects",
                 "status",
                 "submit",
@@ -1322,6 +1372,8 @@ mod tests {
                 "marker_remove",
                 "suggest",
                 "stream_end",
+                "obs_check",
+                "live_settings",
             ]
         );
         assert!(OPS.iter().all(|o| o.args.iter().all(|a| a.name != "via")));
