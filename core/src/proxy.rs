@@ -1,5 +1,5 @@
 //! Preview copies (D4). On `submit`, `ffprobe` reads each audio and video
-//! output's length and codecs. A file WebKit can't play gets a `proxy` job:
+//! output's length and codecs. A file the player can't play gets a `proxy` job:
 //! `ffmpeg` writes an H.264 and AAC copy, 720p at most, to
 //! `.studio/proxies/<path>.mp4` (`.m4a` for audio). The original is never
 //! touched. This is the only thing the app runs ffmpeg for.
@@ -100,7 +100,7 @@ pub fn path_for(o: &Output) -> String {
     format!(".studio/proxies/{}.{ext}", o.path)
 }
 
-/// Whether WebKit plays this file as it is, from ffprobe's streams.
+/// Whether the player (AVPlayer) plays this file as it is, from ffprobe's streams.
 fn plays(o: &Output, probe: &Value) -> bool {
     let streams: Vec<&Value> = probe["streams"]
         .as_array()
@@ -179,7 +179,7 @@ fn ffprobe(bin: &Path, file: &Path, timeout: Duration) -> Option<Value> {
 }
 
 /// Records each audio and video output's `duration`, in seconds. Returns
-/// the paths WebKit can't play. Without ffprobe, or for a file it can't
+/// the paths the player can't play. Without ffprobe, or for a file it can't
 /// read in 10 seconds, nothing is recorded and the submit goes on.
 pub fn probe(dir: &Path, outputs: &mut [Output], warn: &mut Vec<String>) -> Vec<String> {
     let Some(bin) = find("ffprobe", warn) else {
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn what_webkit_plays() {
+    fn what_the_player_plays() {
         let h264 = streams(&["video:h264:yuv420p", "audio:aac"]);
         assert!(plays(&out("a.mp4"), &h264));
         assert!(plays(&out("a.m4v"), &streams(&["video:h264:yuvj420p"])));

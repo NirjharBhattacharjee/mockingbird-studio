@@ -442,10 +442,6 @@ Rebuilt in M7 as native Rust with egui, in `app/src/ui/`. Its pages, words,
 look, architecture and tests are in [WINDOW.md](./WINDOW.md). It calls
 `ops::dispatch(name, args, Via::Window)` and nothing else in core.
 
-Until M7-9 merges, the window this section used to describe still opens
-when the binary gets no arguments: plain HTML, CSS and JavaScript in `ui/`,
-calling one Tauri command, `op(name, args)`. Don't add to it.
-
 ## Jobs (M2)
 
 ```
@@ -512,7 +508,7 @@ without it the runner looks on its `PATH`.
 ### Preview copies and the timeline
 
 - On `submit`, `ffprobe` reads each audio and video output's codec and
-  length. A file WebKit can't play gets a `proxy` job that writes an H.264
+  length. A file the player can't play gets a `proxy` job that writes an H.264
   and AAC copy, 720p at most, to `.studio/proxies/`. The window plays the
   copy and says so. The original is never touched and the copy never goes
   into a film. The output records `duration` and, when there's a copy,
@@ -819,8 +815,7 @@ app/            the binary: arguments go to core, no arguments opens the window
 ```
 
 `app/src/` and the window's dependencies are laid out in
-[WINDOW.md](./WINDOW.md#architecture). Until M7-9 merges, `ui/` and the
-`tauri` crates are still there for the old window.
+[WINDOW.md](./WINDOW.md#architecture).
 
 Two crates, so `cargo test -p studio-core` never builds the window. The
 library isn't named `core`, which is the name of Rust's own.

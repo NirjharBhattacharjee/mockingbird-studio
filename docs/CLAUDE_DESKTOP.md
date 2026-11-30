@@ -6,14 +6,10 @@ doesn't need to be open.
 
 ## Build the app
 
-Install Tauri's CLI once: `cargo install tauri-cli --version "^2" --locked`.
-(If it says it needs a newer rustc, pin an older release, such as
-`--version "=2.11.5"` for Rust 1.89.)
-Then, from `app/`, run `cargo tauri build`. The bundle is
-`<repo>/target/release/bundle/macos/mockingbird-studio.app`, at the repo
-root, not in `app/`. Copy it to
-`/Applications`. It isn't signed or notarized, so the first time, right-click
-it and choose Open.
+From the repo, run `scripts/bundle.sh`. It builds a release and writes
+`target/mockingbird-studio.app`, or the app into the folder you give it
+(`scripts/bundle.sh ~/Applications`). Copy it to `/Applications`. It isn't
+signed or notarized, so the first time, right-click it and choose Open.
 
 The binary inside the bundle is
 `mockingbird-studio.app/Contents/MacOS/mockingbird-studio`. It's the same

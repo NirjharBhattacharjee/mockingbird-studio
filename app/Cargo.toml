@@ -10,9 +10,6 @@ rust-version.workspace = true
 studio-core = { path = "../core" }
 serde_json = "1"
 jiff = "1"
-tauri = { version = "2", features = ["protocol-asset"] }
-tauri-plugin-global-shortcut = "2"
-# The egui window (M7). Tauri goes in M7-9.
 eframe = "0.33"
 egui_extras = { version = "0.33", features = ["image"] }
 global-hotkey = "0.8"
@@ -37,9 +34,6 @@ base64 = "0.22"
 sha2 = "0.10"
 form_urlencoded = "1"
 egui_kittest = { version = "0.33", features = ["eframe"] }
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
 
 # AVPlayer needs the main thread, so this test has its own main.
 [[test]]

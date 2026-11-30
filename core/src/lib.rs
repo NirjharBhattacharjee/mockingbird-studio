@@ -1,4 +1,4 @@
-//! The studio-core library: everything the app does, without Tauri.
+//! The studio-core library: everything the app does, without the window.
 
 pub mod cli;
 pub mod jobs;

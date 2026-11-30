@@ -122,10 +122,10 @@ app.
 **No model inside.** The app never calls an LLM API. The agent is whatever MCP
 client you use, so nothing here is tied to Claude.
 
-**Built in Rust with Tauri.** One Mac app: an MCP server, a job runner and
-a window. The window is plain HTML and JavaScript in the system's WebKit, not
-a bundled browser. Voice, score and research
-tools stay as they are and run as subprocesses.
+**Built in Rust.** One Mac app: an MCP server, a job runner and a native
+window drawn with egui, with no webview or bundled browser.
+`scripts/bundle.sh` builds it into `mockingbird-studio.app`. Voice, score
+and research tools stay as they are and run as subprocesses.
 
 ## Try it
 
