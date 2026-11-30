@@ -968,7 +968,7 @@ fn add_segments(dir: &Path, outputs: &mut [Output], json: &str) -> Result<()> {
                 s.label
             ));
         }
-        if let Some(d) = o.rest.get("duration").and_then(toml::Value::as_float)
+        if let Some(d) = o.rest.get("duration").and_then(crate::project::seconds)
             && let Some(s) = segments.iter().find(|s| s.to > d + SLACK)
         {
             return Err(format!(
@@ -1760,7 +1760,7 @@ mod tests {
         let mut outs = [Output {
             path: "a.mp4".into(),
             kind: Kind::Video,
-            rest: toml::Table::from_iter([("duration".to_string(), 10.0.into())]),
+            rest: toml::Table::from_iter([("duration".to_string(), 10.into())]),
         }];
         let seg = |to: f64| format!(r#"{{"a.mp4": [{{"label": "x", "from": 0, "to": {to}}}]}}"#);
         add_segments(t.path(), &mut outs, &seg(10.4)).unwrap();

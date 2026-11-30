@@ -76,7 +76,7 @@ fn settings() -> (f64, Option<String>, Option<String>) {
     let pad = live
         .as_ref()
         .and_then(|l| l.get("pad_seconds"))
-        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .and_then(crate::project::seconds)
         .filter(|p| *p >= 0.0)
         .unwrap_or(PAD);
     (pad, s("language"), s("model"))
