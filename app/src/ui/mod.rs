@@ -9,6 +9,7 @@ mod ideas;
 mod review;
 pub mod settings;
 mod stream;
+mod timeline;
 mod videos;
 mod welcome;
 
@@ -273,8 +274,9 @@ impl App {
         if count > 0 {
             button = button.right_text(RichText::new(count.to_string()).color(theme::ACCENT));
         }
-        if ui.add(button).clicked() {
+        if ui.add(button).clicked() && self.page != page {
             self.page = page;
+            timeline::stop();
         }
     }
 
