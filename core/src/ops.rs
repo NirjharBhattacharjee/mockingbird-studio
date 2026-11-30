@@ -1321,24 +1321,27 @@ fn job_cancel(a: &Args, _: Via) -> Result<Value> {
 fn sheet(a: &Args, _: Via) -> Result<Value> {
     let dir = a.project()?;
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
-    let (s, kept) = match a.opt("step") {
-        None => sheet::submitted(
-            &dir,
-            "description",
-            sheet::PATH,
-            p.step("description")?.round,
-        )?,
+    let (s, kept, round) = match a.opt("step") {
+        None => {
+            let round = p.step("description")?.round;
+            let (s, kept) = sheet::submitted(&dir, "description", sheet::PATH, round)?;
+            (s, kept, round)
+        }
         Some(id) => {
             let step = p.step(&id)?;
             if step.short.is_none() {
                 return Err(format!("{id} isn't a short's upload step"));
             }
             let path = upload::short_sheet(step)?.path;
-            sheet::submitted(&dir, &id, &path, step.round)?
+            let (s, kept) = sheet::submitted(&dir, &id, &path, step.round)?;
+            (s, kept, step.round)
         }
     };
     let description = s.full_description();
+    // The project and round as asked, so a reply can be matched to its ask.
     Ok(json!({
+        "project": a.text("project"),
+        "round": round,
         "kept": kept,
         "error": s.check().err(),
         "limits": {
@@ -1367,7 +1370,10 @@ fn round_text(a: &Args, _: Via) -> Result<Value> {
         Some(r) => Some(u32::try_from(r).map_err(|_| format!("round {r} is too large"))?),
         None => None,
     };
-    rounds::text(&dir, p.step(&a.text("step"))?, &a.text("path"), round)
+    let mut v = rounds::text(&dir, p.step(&a.text("step"))?, &a.text("path"), round)?;
+    // The project as asked, so a reply can be matched to its ask.
+    v["project"] = a.text("project").into();
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -2107,6 +2113,7 @@ mod tests {
         fs::write(&file, "later\n").unwrap();
         let r = text(json!({})).unwrap();
         assert_eq!(r["text"], "one\nthree\n");
+        assert_eq!(r["project"], dir);
         assert_eq!(r["previous_round"], 1);
         assert_eq!(
             r["changes"],
@@ -2212,6 +2219,7 @@ mod tests {
             json!({"title": 7, "description": 9, "tags": 1})
         );
         assert_eq!(view["limits"]["description"], 5000);
+        assert_eq!((&view["project"], &view["round"]), (&json!(dir), &json!(1)));
         assert_eq!(view["error"], Value::Null);
         // A sheet changed after submit: the view is still the submitted one.
         fs::write(root.join(sheet::PATH), good.replace("[\"a\"]", "[\"a,b\"]")).unwrap();

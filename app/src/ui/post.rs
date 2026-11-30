@@ -4,7 +4,8 @@
 //! goes back to the agent as a note (`redo`); "Approve and post" approves the
 //! step (`approve`), which posts the sheet as the agent wrote it. A thumbnail
 //! goes on through `short_thumbnail`. Progress is the step's `upload` and
-//! its youtube job, from the `status` Review already polls.
+//! its youtube job, from the `status` Review already polls. [`film`] is the
+//! same panel for a film's own upload step, in Videos.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -64,9 +65,11 @@ fn job_of<'a>(status: &'a Value, step: &str) -> Option<&'a Value> {
 /// What a clip's thumbnail in Review says about its post: "posted",
 /// "failed" or "".
 pub fn mark(status: &Value, clip: &str) -> &'static str {
-    let Some(s) = step_of(status, clip) else {
-        return "";
-    };
+    step_of(status, clip).map_or("", |s| said(status, s))
+}
+
+/// "posted", "failed" or "" for an upload step.
+fn said(status: &Value, s: &Value) -> &'static str {
     let posts = s["upload"]["posts"].as_array().cloned().unwrap_or_default();
     if posts.iter().any(|p| p["state"].is_null()) {
         return "posted";
@@ -76,9 +79,40 @@ pub fn mark(status: &Value, clip: &str) -> &'static str {
     if stopped || failed { "failed" } else { "" }
 }
 
-/// The panel for the kept clip `clip` of the stream `project`. Returns true
-/// when Review should ask for `status` again now.
+/// The panel for the kept clip or short `clip` of `project`. Returns true
+/// when the page should ask for `status` again now.
 pub fn show(ui: &mut Ui, project: &str, status: &Value, clip: &str) -> bool {
+    let step = step_of(status, clip).cloned();
+    panel(ui, project, status, step.as_ref(), clip, None)
+}
+
+/// The panel for a film's upload step. Its sheet is the description step's,
+/// and its thumbnail the thumbnail step's, shown at feed size by the title.
+pub fn film(ui: &mut Ui, project: &str, status: &Value) -> bool {
+    let steps = status["steps"].as_array().cloned().unwrap_or_default();
+    let find = |id: &str| steps.iter().find(|s| s["id"] == id);
+    let mut step = find("upload").cloned().unwrap_or_default();
+    step["upload"] = status["upload"].clone();
+    let thumb = find("thumbnail")
+        .and_then(image_of)
+        .map(|o| text(&o["path"]));
+    panel(ui, project, status, Some(&step), "", thumb)
+}
+
+/// The step's image output, its thumbnail.
+fn image_of(step: &Value) -> Option<&Value> {
+    let out = step["output"].as_array()?;
+    out.iter().find(|o| o["kind"] == "image")
+}
+
+fn panel(
+    ui: &mut Ui,
+    project: &str,
+    status: &Value,
+    step: Option<&Value>,
+    clip: &str,
+    feed: Option<&str>,
+) -> bool {
     let page = page::<Post>(ui.ctx());
     let mut page = page.lock().unwrap();
     let Page { backend, state } = &mut *page;
@@ -88,7 +122,7 @@ pub fn show(ui: &mut Ui, project: &str, status: &Value, clip: &str) -> bool {
     }
     let mut send = |op: &str, args: Value| backend.send(op, args, op_name(op));
     ui.label(RichText::new("Post to YouTube").text_style(theme::section()));
-    let Some(step) = step_of(status, clip) else {
+    let Some(step) = step else {
         ui.label(
             RichText::new(
                 "Your agent writes its title, description and tags, then it's yours to post.",
@@ -115,14 +149,14 @@ pub fn show(ui: &mut Ui, project: &str, status: &Value, clip: &str) -> bool {
     }
     state.progress(ui, step);
     match text(&step["state"]) {
-        "review" => state.review(ui, project, step, &mut send),
+        "review" => state.review(ui, project, step, feed, &mut send),
         "redo" => dim(ui, "Sent back. Your agent is changing it."),
         "todo" => dim(
             ui,
             "Waiting for your agent to submit the clip and its sheet.",
         ),
         // Once posted, the job's state says nothing more.
-        _ if mark(status, clip) == "posted" => {}
+        _ if said(status, step) == "posted" => {}
         _ => match job_of(status, id).map(|j| text(&j["state"])) {
             Some("queued") => dim(
                 ui,
@@ -244,6 +278,7 @@ impl Post {
         ui: &mut Ui,
         project: &str,
         step: &Value,
+        feed: Option<&str>,
         send: &mut dyn FnMut(&str, Value),
     ) {
         let id = text(&step["id"]);
@@ -251,7 +286,12 @@ impl Post {
         if (self.sheet.is_none() || retry) && self.sheet_asked.is_none() {
             self.sheet_asked = self.from.clone();
             self.sheet_failed = None;
-            send("sheet", json!({"project": project, "step": id}));
+            // A film's sheet is the description step's.
+            let args = match step["short"].is_string() {
+                true => json!({"project": project, "step": id}),
+                false => json!({"project": project}),
+            };
+            send("sheet", args);
         }
         if self.sheet_failed.is_some() {
             ui.ctx().request_repaint_after(RETRY);
@@ -269,12 +309,10 @@ impl Post {
             warn(ui, &format!("YouTube would refuse this sheet: {e}"));
         }
         // The name labels its field; the count beside it is YouTube's limit.
-        let field = |ui: &mut Ui, label: &str, count: &str| {
+        let field = |ui: &mut Ui, label: &str, key: &str| {
             ui.horizontal(|ui| {
                 let name = ui.label(label).id;
-                let limit = &sheet["limits"][count];
-                let n = &sheet["counts"][count];
-                ui.label(RichText::new(format!("{n} / {limit}")).color(theme::DIM));
+                ui.label(count(&sheet, key));
                 name
             })
             .inner
@@ -305,7 +343,15 @@ impl Post {
         }
 
         ui.add_space(8.0);
-        self.thumbnail(ui, project, step, send);
+        // Only a stream's clip takes a thumbnail here; a film has its step.
+        if step["after"] == json!(["clips"]) {
+            self.thumbnail(ui, project, step, send);
+        } else if let Some(path) = feed {
+            ui.horizontal_top(|ui| {
+                self.picture(ui, project, path);
+                ui.label(RichText::new(&self.title).strong());
+            });
+        }
 
         ui.add_space(8.0);
         ui.add(
@@ -368,19 +414,8 @@ impl Post {
         step: &Value,
         send: &mut dyn FnMut(&str, Value),
     ) {
-        let image = step["output"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|o| o["kind"] == "image");
-        if let Some(path) = image.map(|o| text(&o["path"])) {
-            if self.thumb.as_ref().is_none_or(|t| t.0 != path) {
-                let picture = picture(ui, &Path::new(project).join(path));
-                self.thumb = Some((path.to_string(), picture));
-            }
-            if let Some((_, Some(t))) = &self.thumb {
-                ui.image((t.id(), vec2(160.0, 90.0)));
-            }
+        if let Some(path) = image_of(step).map(|o| text(&o["path"])) {
+            self.picture(ui, project, path);
         }
         let (dropped, at) = ui.ctx().input(|i| {
             let file = i.raw.dropped_files.iter().find_map(|f| f.path.clone());
@@ -424,6 +459,35 @@ impl Post {
                 json!({"project": project, "step": text(&step["id"]), "file": file}),
             );
         }
+    }
+}
+
+impl Post {
+    /// The thumbnail at `path` at about the size a feed shows it.
+    fn picture(&mut self, ui: &mut Ui, project: &str, path: &str) {
+        if self.thumb.as_ref().is_none_or(|t| t.0 != path) {
+            let picture = picture(ui, &Path::new(project).join(path));
+            self.thumb = Some((path.to_string(), picture));
+        }
+        if let Some((_, Some(t))) = &self.thumb {
+            ui.image((t.id(), vec2(160.0, 90.0)));
+        }
+    }
+}
+
+/// "15 / 100 characters" against YouTube's limit for `key` of a `sheet`
+/// reply, and said when it's over.
+pub fn count(sheet: &Value, key: &str) -> RichText {
+    let n = sheet["counts"][key].as_u64().unwrap_or_default();
+    let limit = sheet["limits"][key].as_u64().unwrap_or_default();
+    let unit = if key == "description" {
+        "bytes"
+    } else {
+        "characters"
+    };
+    match n > limit {
+        true => RichText::new(format!("{n} / {limit} {unit}, over the limit")).color(theme::WARN),
+        false => RichText::new(format!("{n} / {limit} {unit}")).color(theme::DIM),
     }
 }
 

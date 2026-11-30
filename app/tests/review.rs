@@ -323,7 +323,7 @@ fn send_back_lists_the_open_notes_and_sends_them() {
         (&d["via"], &d["decision"]),
         (&json!("window"), &json!("redo"))
     );
-    assert_eq!(d["note"], "See the notes on the clips.");
+    assert_eq!(d["note"], "See the notes.");
     // The notes stay open for the agent to act on.
     assert_eq!(notes(&project).len(), 1);
 }
