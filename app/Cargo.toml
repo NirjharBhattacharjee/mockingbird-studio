@@ -26,7 +26,6 @@ objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-pdf-kit = "0.3"
-jiff = "1"
 
 [features]
 # Renders the window to target/snapshots/*.png for PRs: `cargo test --features snapshots --test window`.
