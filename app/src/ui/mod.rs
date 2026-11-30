@@ -7,6 +7,7 @@ pub mod theme;
 
 mod activity;
 mod ideas;
+mod post;
 mod review;
 pub mod settings;
 pub mod stream;
