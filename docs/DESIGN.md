@@ -781,7 +781,8 @@ feeds = ["https://example.com/feed.xml"]
   An approval that came through MCP posts private.
 - The window loads nothing remote. It's native, with no web view, and
   text from an agent or a feed is shown as plain text, never as a link.
-- The window can read files only inside the listed project folders.
+- The window can read files only inside the listed project folders, or a
+  file the user just picked.
 - Operations refuse paths outside the project folder.
 - Jobs run only mockingbird, ffmpeg, the tools you declared and the upload.
   M6 adds a second use of ffmpeg and the render command you set: D11 and

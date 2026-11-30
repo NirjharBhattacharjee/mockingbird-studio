@@ -131,8 +131,9 @@ from Settings.
 
 - Required: clips folder, OBS reachable, valid keys. The others are
   optional and say so.
-- "How?" opens the matching part of `docs/OBS.md` in the browser. That's
-  the only link out.
+- "How?" opens `docs/OBS.md` as a file on this Mac: the copy in the app's
+  Resources, or the repo's when the app runs from a checkout. It opens no
+  web address.
 - The agent row shows the exact command to add the MCP server. It's text
   plus a Copy button. The app doesn't edit the agent's config.
 
@@ -165,8 +166,9 @@ stream's steps.
 - Plan rows are editable rows, not a textarea. Drag to reorder, an optional
   minutes field, and delete. Saving calls `plan_set`.
 - Go live calls `stream_start`. A refusal (an upload is running, another
-  stream is live, OBS isn't recording) is shown in plain words next to the
-  button.
+  stream is live) is shown in plain words next to the button. If OBS
+  doesn't start recording, the stream still starts, and the reply's
+  `obs.error` is shown as the amber warning on the live page.
 
 **2. Live**
 
@@ -250,8 +252,9 @@ A side panel, one per kept clip (`short_upload`, then the clip's upload
 step):
 
 - Title, description and tags come from the sheet (`sheet`, `round_text`).
-  They're editable, and saved as the step's notes the way the old window
-  did.
+  They're editable. A changed field goes back to your agent as a note,
+  through Send back. "Approve and post" posts the sheet as it stands, and
+  the panel says so while a field differs from the sheet.
 - Thumbnail: a drop zone or file picker, checked at 1280×720, PNG or JPEG,
   under 2 MB, with the rule shown when a file fails.
 - Visibility shows the niche's setting, private by default.
@@ -443,7 +446,7 @@ arguments still opens the Tauri one.
 
 | # | Task | Difficulty | After | Files (about) |
 |---|---|---|---|---|
-| M7-0 | Doc PR: this file, the AGENTS.md and DESIGN.md rule changes | easy | — | 3 |
+| M7-0 | Doc PR: this file, the AGENTS.md and DESIGN.md rule changes | easy | — | 4 |
 | M7-1 | Shell: eframe behind `window`, theme, sidebar, backend thread, poll, toasts, empty pages, kittest harness | hard | M7-0 | ~10 |
 | M7-2 | Player and PDF: `media/`, with the measured CPU in the PR | hard | M7-1 | ~4 |
 | M7-3 | `obs_check` and `live_settings` ops, Settings page, Welcome checklist | medium | M7-1 | ~8 |
