@@ -4,8 +4,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
-use eframe::egui::Context;
+use eframe::egui::{Context, Id};
 use serde_json::Value;
 use studio_core::{ops, project::Via};
 
@@ -28,32 +29,58 @@ pub struct Backend {
     dispatch: Dispatch,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
+    /// A page's backend: its calls count in [`Pages::working`] and its
+    /// errors go to [`Pages::errors`].
+    pages: Option<Arc<Mutex<Pages>>>,
+}
+
+/// What the pages' backends share with the window: their errors, for the
+/// toasts, and their calls in flight, for "Working…".
+#[derive(Default)]
+pub struct Pages {
+    pub errors: Vec<String>,
+    pub working: usize,
 }
 
 impl Backend {
+    /// Also leaves `dispatch` in `ctx`'s memory, for the pages' own
+    /// backends ([`page`]).
     pub fn new(ctx: Context, dispatch: Dispatch) -> Self {
+        ctx.data_mut(|d| d.insert_temp(dispatch_id(), dispatch));
         let (tx, rx) = channel();
         Self {
             ctx,
             dispatch,
             tx,
             rx,
+            pages: None,
         }
     }
 
     /// Starts `op` and returns at once. The reply comes back through
     /// [`Self::replies`], and the window repaints to take it.
     pub fn send(&self, op: &str, args: Value, to: &'static str) {
-        let (op, tx, ctx, dispatch) = (
+        let (op, tx, ctx, dispatch, pages) = (
             op.to_string(),
             self.tx.clone(),
             self.ctx.clone(),
             self.dispatch,
+            self.pages.clone(),
         );
+        if let Some(p) = &pages {
+            p.lock().unwrap().working += 1;
+        }
         std::thread::spawn(move || {
             // A panic still answers, so the window never waits forever.
             let result = catch_unwind(AssertUnwindSafe(|| dispatch(&op, &args)))
                 .unwrap_or_else(|_| Err(format!("{op} crashed")));
+            if let Some(p) = &pages {
+                let mut p = p.lock().unwrap();
+                p.working -= 1;
+                if let Err(e) = &result {
+                    p.errors.push(e.clone());
+                }
+            }
             let _ = tx.send(Reply { to, result });
             ctx.request_repaint();
         });
@@ -63,4 +90,47 @@ impl Backend {
     pub fn replies(&self) -> Vec<Reply> {
         self.rx.try_iter().collect()
     }
+}
+
+fn dispatch_id() -> Id {
+    Id::new("backend dispatch")
+}
+
+/// What the pages' backends share with the window, kept in `ctx`'s memory.
+pub fn pages(ctx: &Context) -> Arc<Mutex<Pages>> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<Arc<Mutex<Pages>>>(
+            Id::new("backend pages"),
+            Default::default,
+        )
+        .clone()
+    })
+}
+
+/// A page's state between frames, with a backend of its own so its replies
+/// come back to it and not to the window's poll.
+pub struct Page<T> {
+    pub backend: Backend,
+    pub state: T,
+}
+
+/// The page state of type `T` kept in `ctx`'s memory, made on first use.
+/// It runs operations with the window's dispatch. A refusal comes back to
+/// the page and is also shown as a toast.
+pub fn page<T: Default + Send + 'static>(ctx: &Context) -> Arc<Mutex<Page<T>>> {
+    let id = Id::new(std::any::type_name::<T>());
+    if let Some(p) = ctx.data_mut(|d| d.get_temp(id)) {
+        return p;
+    }
+    let dispatch = ctx
+        .data_mut(|d| d.get_temp::<Dispatch>(dispatch_id()))
+        .unwrap_or(window);
+    let mut backend = Backend::new(ctx.clone(), dispatch);
+    backend.pages = Some(pages(ctx));
+    let p = Arc::new(Mutex::new(Page {
+        backend,
+        state: T::default(),
+    }));
+    ctx.data_mut(|d| d.insert_temp(id, p.clone()));
+    p
 }

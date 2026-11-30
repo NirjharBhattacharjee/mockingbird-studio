@@ -94,6 +94,8 @@ impl App {
         for reply in self.backend.replies() {
             self.take(reply);
         }
+        let errors = std::mem::take(&mut backend::pages(ctx).lock().unwrap().errors);
+        errors.into_iter().for_each(|e| self.toast(e));
         self.poll(ctx);
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
             ctx.content_rect(),
@@ -188,6 +190,7 @@ impl App {
     }
 
     fn sidebar(&mut self, ctx: &Context) {
+        let working = self.working + backend::pages(ctx).lock().unwrap().working;
         SidePanel::left("sidebar")
             .exact_width(208.0)
             .resizable(false)
@@ -215,7 +218,7 @@ impl App {
                     // M7-3b fills these in.
                     ui.label(RichText::new("Agent  —").color(theme::DIM));
                     ui.label(RichText::new("OBS  —").color(theme::DIM));
-                    if self.working > 0 {
+                    if working > 0 {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(RichText::new("Working…").color(theme::DIM));
