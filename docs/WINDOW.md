@@ -216,6 +216,7 @@ stream's steps.
   step. A failed job shows its last log line and an Activity link.
 - When the `edits` step is waiting on the agent, the page shows the
   sentence to paste and a Copy button. The app never calls an LLM (rule).
+- An ended stream whose clips aren't approved shows again on launch.
 
 **4. Review** (the `clips` step is waiting for you). This is also what the
 Clips page opens.

@@ -121,10 +121,7 @@ impl App {
             .show(ctx, |ui| {
                 let go = match self.page {
                     Page::Stream if welcome::shown(ctx) => welcome::show(ui, self.open_file),
-                    Page::Stream => {
-                        stream::show(ui);
-                        None
-                    }
+                    Page::Stream => stream::show(ui),
                     Page::Clips => {
                         review::show(ui);
                         None

@@ -497,3 +497,147 @@ fn snapshots_stream() {
     snap(&mut h, "stream-obs-warning");
     fs::remove_file(home().join("live")).unwrap();
 }
+
+/// What the after-the-stream test's `status` says of the steps and jobs.
+static SCENE: Mutex<Value> = Mutex::new(Value::Null);
+
+/// The real operations, with `status`'s jobs and step states from
+/// [`SCENE`], so no job runs.
+fn after(name: &str, args: &Value) -> Result<Value, String> {
+    let mut v = obs_check_up(name, args)?;
+    if name == "status" {
+        let scene = SCENE.lock().unwrap().clone();
+        v["jobs"] = scene["jobs"].clone();
+        for step in v["steps"].as_array_mut().unwrap() {
+            let id = step["id"].as_str().unwrap().to_string();
+            for (k, x) in scene["steps"][&id].as_object().into_iter().flatten() {
+                step[k] = x.clone();
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn scene(steps: Value, jobs: Value) {
+    *SCENE.lock().unwrap() = json!({"steps": steps, "jobs": jobs});
+}
+
+/// A stream started with the real operations and ended by hand, so no prep
+/// job is queued and no runner starts.
+fn ended_stream() -> PathBuf {
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    fs::remove_file(home().join("live")).unwrap();
+    let file = dir.join("project.toml");
+    let ended = format!("state = \"ended\"\nended = \"{}\"", jiff::Timestamp::now());
+    let toml = fs::read_to_string(&file).unwrap();
+    assert!(toml.contains("state = \"live\""), "{toml}");
+    fs::write(&file, toml.replacen("state = \"live\"", &ended, 1)).unwrap();
+    dir
+}
+
+/// `target/snapshots/<name>.png` for the PR.
+fn snap(h: &mut Harness<App>, name: &str) {
+    #[cfg(feature = "snapshots")]
+    {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots");
+        fs::create_dir_all(dir).unwrap();
+        h.render()
+            .unwrap()
+            .save(format!("{dir}/{name}.png"))
+            .unwrap();
+    }
+    let _ = (h, name);
+}
+
+/// Whether a frame from now asks for `text` on the clipboard.
+fn copies(h: &mut Harness<App>, text: &str) -> bool {
+    (0..4).any(|_| {
+        h.step();
+        h.output()
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, eframe::egui::OutputCommand::CopyText(t) if t == text))
+    })
+}
+
+#[test]
+fn after_the_stream_rows_follow_the_jobs_and_steps() {
+    let _one = setup();
+    ended_stream();
+    let running = json!([{"id": "p1", "kind": "prep", "tool": "prep", "state": "running"}]);
+    scene(json!({}), running);
+    let mut h = open(after);
+    until(&mut h, "prep running", |h| {
+        h.query_by_label("Cutting and transcribing").is_some()
+    });
+    h.get_by_label("Your clips are on their way");
+    h.get_by_label("Activity ›");
+    assert!(h.query_by_label_contains("Tell it:").is_none());
+
+    let cut = json!({"state": "done", "output": [{"path": "cuts/1.mp4"}, {"path": "cuts/2.mp4"}]});
+    let prep_done = json!([{"id": "p1", "kind": "prep", "tool": "prep", "state": "done"}]);
+    scene(
+        json!({"cuts": cut, "edits": {"ready": true}}),
+        prep_done.clone(),
+    );
+    until(&mut h, "edits waiting on the agent", |h| {
+        h.query_by_label("Tell it: \"Edit my stream clips\"")
+            .is_some()
+    });
+    h.get_by_label("Cut 2 stretches from the recording");
+    snap(&mut h, "stream-after-agent");
+    h.get_by_label("Copy").click();
+    assert!(copies(&mut h, stream::SENTENCE));
+
+    // Claimed: the agent is on it. A done render from an earlier round
+    // isn't this round's.
+    let mut old = prep_done.as_array().unwrap().clone();
+    old.push(json!({"id": "r0", "kind": "render", "tool": "local", "state": "done"}));
+    scene(
+        json!({"cuts": cut, "edits": {"ready": true, "claim": {"by": "pane 1"}}}),
+        json!(old),
+    );
+    until(&mut h, "edits claimed", |h| {
+        h.query_by_label("Your agent is editing").is_some()
+    });
+    assert!(h.query_by_label_contains("Tell it:").is_none());
+    assert!(h.query_by_label("Rendered").is_none());
+    h.get_by_label("Render");
+
+    let mut jobs = prep_done.as_array().unwrap().clone();
+    jobs.push(
+        json!({"id": "r1", "kind": "render", "tool": "local", "state": "failed",
+        "error": "exited with 1: no such file: cuts/2.mp4"}),
+    );
+    scene(
+        json!({"cuts": cut, "edits": {"state": "done"}}),
+        json!(jobs),
+    );
+    until(&mut h, "the failed render", |h| {
+        h.query_by_label("Render failed").is_some()
+    });
+    h.get_by_label("exited with 1: no such file: cuts/2.mp4");
+    h.get_by_label("Your agent edited the clips");
+    snap(&mut h, "stream-after-failed");
+    press(&mut h, "Activity ›");
+    assert_eq!(h.state().page, Page::Activity);
+    let (_, icon, name) = PAGES.iter().find(|p| p.0 == Page::Stream).unwrap();
+    press(&mut h, &format!("{icon}  {name}"));
+
+    jobs[1]["state"] = "done".into();
+    let steps = json!({"cuts": cut, "edits": {"state": "done"}, "clips": {"state": "review"}});
+    scene(steps, json!(jobs));
+    until(&mut h, "clips in review", |h| {
+        h.query_by_label("Review the clips ›").is_some()
+    });
+    h.get_by_label("Rendered");
+    h.get_by_label("Your clips are ready");
+    snap(&mut h, "stream-after-review");
+    press(&mut h, "Review the clips ›");
+    assert_eq!(h.state().page, Page::Clips);
+    // On this stream's review, not the list.
+    h.run_steps(2);
+    h.get_by_label("← Clips");
+}
