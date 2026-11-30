@@ -55,6 +55,9 @@ pub struct State {
     looked: bool,
     /// Streams not started yet, newest first, still to be looked at.
     candidates: Vec<Value>,
+    /// A `found` look is in flight. [`Self::reset`] clears it, so a late
+    /// reply doesn't fill the next stream's plan.
+    finding: bool,
     /// The live file names a folder with no project in it: the folder, and
     /// core's words for it.
     pub stale: Option<(String, String)>,
@@ -294,9 +297,13 @@ impl State {
                 self.candidates = list.iter().filter(open).cloned().collect();
                 self.next_candidate(b);
             }
+            "found" if !self.finding => {}
             // Live meanwhile: the poll shows it. The next newest, then.
             "found" if v["live"]["state"] == "live" => self.next_candidate(b),
-            "found" if self.view.is_null() => self.show(v),
+            "found" if self.view.is_null() => {
+                self.finding = false;
+                self.show(v);
+            }
             "made" => {
                 self.view = json!({"project": v["project"], "live": null, "plan": []});
                 self.start(b);
@@ -386,6 +393,7 @@ impl State {
 
     /// Looks at the newest stream not started yet that's left.
     fn next_candidate(&mut self, b: &Backend) {
+        self.finding = !self.candidates.is_empty();
         if let Some(p) = self.candidates.pop() {
             b.quiet("stream_status", json!({"project": p["project"]}), "found");
         }
@@ -987,6 +995,8 @@ fn ended(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     let edit = "Your agent edits each clip";
     if past("edits") {
         ui.horizontal(|ui| mark(ui, Mark::Done, "Your agent edited the clips"));
+    } else if !step("edits")["claim"].is_null() {
+        ui.horizontal(|ui| mark(ui, Mark::Doing, "Your agent is editing"));
     } else if step("edits")["ready"] == true {
         ui.horizontal(|ui| mark(ui, Mark::Doing, edit));
         ui.indent("tell", |ui| {
@@ -1001,7 +1011,10 @@ fn ended(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     } else {
         ui.horizontal(|ui| mark(ui, Mark::Waiting, edit));
     }
-    if past("clips") {
+    if !past("edits") {
+        // An earlier round's render job isn't this round's.
+        ui.horizontal(|ui| mark(ui, Mark::Waiting, "Render"));
+    } else if past("clips") {
         ui.horizontal(|ui| mark(ui, Mark::Done, "Rendered"));
     } else {
         let render = job("render");
@@ -1016,6 +1029,9 @@ fn ended(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             ui.horizontal(|ui| {
                 mark(ui, Mark::Doing, "Ready for you");
                 if ui.button("Review the clips ›").clicked() {
+                    if let Some(p) = s.view["project"].as_str() {
+                        super::review::open(ui.ctx(), p);
+                    }
                     go = Some(Page::Clips);
                 }
             });
@@ -1032,4 +1048,24 @@ fn ended(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         s.reset();
     }
     go
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_found_reply_after_reset_is_dropped() {
+        let b = Backend::new(Context::default(), |_, _| Ok(Value::Null));
+        let mut s = State {
+            candidates: vec![json!({"project": "/old"})],
+            ..State::default()
+        };
+        s.next_candidate(&b);
+        s.reset();
+        let found = json!({"project": "/old", "live": null, "plan": [{"id": 1, "title": "old"}]});
+        s.take("found", Ok(found), &b);
+        assert!(s.view.is_null());
+        assert!(s.items.is_empty());
+    }
 }

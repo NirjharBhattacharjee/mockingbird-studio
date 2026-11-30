@@ -591,6 +591,21 @@ fn after_the_stream_rows_follow_the_jobs_and_steps() {
     h.get_by_label("Copy").click();
     assert!(copies(&mut h, stream::SENTENCE));
 
+    // Claimed: the agent is on it. A done render from an earlier round
+    // isn't this round's.
+    let mut old = prep_done.as_array().unwrap().clone();
+    old.push(json!({"id": "r0", "kind": "render", "tool": "local", "state": "done"}));
+    scene(
+        json!({"cuts": cut, "edits": {"ready": true, "claim": {"by": "pane 1"}}}),
+        json!(old),
+    );
+    until(&mut h, "edits claimed", |h| {
+        h.query_by_label("Your agent is editing").is_some()
+    });
+    assert!(h.query_by_label_contains("Tell it:").is_none());
+    assert!(h.query_by_label("Rendered").is_none());
+    h.get_by_label("Render");
+
     let mut jobs = prep_done.as_array().unwrap().clone();
     jobs.push(
         json!({"id": "r1", "kind": "render", "tool": "local", "state": "failed",
@@ -622,4 +637,7 @@ fn after_the_stream_rows_follow_the_jobs_and_steps() {
     snap(&mut h, "stream-after-review");
     press(&mut h, "Review the clips ›");
     assert_eq!(h.state().page, Page::Clips);
+    // On this stream's review, not the list.
+    h.run_steps(2);
+    h.get_by_label("← Clips");
 }

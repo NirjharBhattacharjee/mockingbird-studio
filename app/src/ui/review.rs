@@ -59,6 +59,13 @@ struct Clip {
     decision: String,
 }
 
+/// Opens the Clips page on `project`'s review rather than the list.
+pub fn open(ctx: &Context, project: &str) {
+    let page = page::<Review>(ctx);
+    let mut page = page.lock().unwrap();
+    page.state.open_on(project);
+}
+
 pub fn show(ui: &mut Ui) {
     let page = page::<Review>(ui.ctx());
     let mut page = page.lock().unwrap();
@@ -107,6 +114,13 @@ fn says(state: &str) -> &str {
 }
 
 impl Review {
+    fn open_on(&mut self, project: &str) {
+        self.open = Some(project.into());
+        self.status = Value::Null;
+        self.clip = 0;
+        self.asked = None;
+    }
+
     /// A refusal is already a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>) {
         if matches!(to, "status" | "projects") {
@@ -160,13 +174,12 @@ impl Review {
         ui.heading("Clips");
         ui.label(RichText::new("Streams with clips waiting for you.").color(theme::DIM));
         ui.add_space(8.0);
-        for (project, title) in &self.streams {
-            if ui.button(title).clicked() {
-                self.open = Some(project.clone());
-                self.status = Value::Null;
-                self.clip = 0;
-                self.asked = None;
-            }
+        // Every button is drawn, so `filter` rather than `find`.
+        let picked = (self.streams.iter())
+            .filter(|(_, title)| ui.button(title).clicked())
+            .last();
+        if let Some((project, _)) = picked.cloned() {
+            self.open_on(&project);
         }
     }
 
