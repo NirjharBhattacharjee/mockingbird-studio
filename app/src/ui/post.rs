@@ -99,6 +99,8 @@ pub fn show(ui: &mut Ui, project: &str, status: &Value, clip: &str) -> bool {
             ui,
             "Waiting for your agent to submit the clip and its sheet.",
         ),
+        // Once posted, the job's state says nothing more.
+        _ if mark(status, clip) == "posted" => {}
         _ => match job_of(status, id).map(|j| text(&j["state"])) {
             Some("queued") => dim(
                 ui,

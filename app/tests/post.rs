@@ -216,6 +216,7 @@ fn a_kept_clip_posts_with_its_thumbnail() {
     assert!(f.lock().unwrap().thumbnail.starts_with(b"\x89PNG"));
     until(&mut h, "posted", |h| shows(h, "Posted to main as public"));
     assert!(shows(&h, "01 ✓ posted"));
+    assert!(!shows(&h, "Queued to post"));
 }
 
 #[test]
