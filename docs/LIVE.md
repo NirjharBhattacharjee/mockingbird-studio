@@ -366,8 +366,9 @@ Tools, WebSocket Server Settings.
 ## The keys
 
 - The window registers three global shortcuts while a stream is live, with
-  Tauri's `global-shortcut` plugin, and drops them when it ends. Each calls
-  `mark`. They work while OBS or a game has the focus.
+  the `global-hotkey` crate, and drops them when it ends. Each calls
+  `mark`. They work while OBS or a game has the focus. A press that fails
+  shows as a toast and on the Stream page.
 - Defaults: Control-Option-1, Control-Option-3 and Control-Option-5.
   `[live] keys` in `config.toml` changes them. macOS 15 refuses shortcuts
   whose only modifiers are Option and Shift, so the window refuses a set
