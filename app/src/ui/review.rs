@@ -1,7 +1,8 @@
 //! Clips: the streams whose clips are waiting for you, and Review, where
 //! each clip is kept or dropped, noted, then approved or sent back (M7-5b).
 //! Calls `projects`, `status`, `short_decide`, `note_add`, `approve` and
-//! `redo`, as the old window did.
+//! `redo`, as the old window did. Once approved, a kept clip is posted from
+//! [`post`]'s panel.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use studio_core::project::Note;
 
 use super::backend::{self, Page, page};
+use super::post;
 use super::theme;
 use super::timeline::{self, Marks, Playhead};
 use crate::media::player;
@@ -25,8 +27,9 @@ const STEP: &str = "clips";
 
 #[derive(Default)]
 pub struct Review {
-    /// `(folder, title)` of each stream whose clips wait for you.
-    streams: Vec<(String, String)>,
+    /// `(folder, title, state)` of each stream whose clips wait for you or
+    /// are approved, to post.
+    streams: Vec<(String, String, String)>,
     /// The stream being reviewed, and its last `status`.
     open: Option<String>,
     status: Value,
@@ -133,14 +136,17 @@ impl Review {
         match to {
             "projects" => {
                 let list = v["projects"].as_array().cloned().unwrap_or_default();
+                // ponytail: every approved stream stays listed; hide the
+                // ones with every kept clip posted if the list grows long.
                 self.streams = list
                     .iter()
-                    .filter(|p| {
-                        p["steps"].as_array().is_some_and(|s| {
-                            s.iter().any(|s| s["id"] == STEP && s["state"] == "review")
-                        })
+                    .filter_map(|p| {
+                        let steps = p["steps"].as_array()?;
+                        let step = steps.iter().find(|s| s["id"] == STEP)?;
+                        let state = text(&step["state"]);
+                        matches!(state.as_str(), "review" | "approved")
+                            .then(|| (text(&p["project"]), text(&p["title"]), state))
                     })
-                    .map(|p| (text(&p["project"]), text(&p["title"])))
                     .collect();
             }
             "status" if self.asked_for == self.open => self.status = v,
@@ -172,13 +178,21 @@ impl Review {
             return;
         }
         ui.heading("Clips");
-        ui.label(RichText::new("Streams with clips waiting for you.").color(theme::DIM));
+        ui.label(
+            RichText::new("Streams with clips waiting for you, or approved to post.")
+                .color(theme::DIM),
+        );
         ui.add_space(8.0);
-        // Every button is drawn, so `filter` rather than `find`.
-        let picked = (self.streams.iter())
-            .filter(|(_, title)| ui.button(title).clicked())
-            .last();
-        if let Some((project, _)) = picked.cloned() {
+        let mut picked = None;
+        for (project, title, state) in &self.streams {
+            ui.horizontal(|ui| {
+                if ui.button(title).clicked() {
+                    picked = Some(project.clone());
+                }
+                ui.label(RichText::new(says(state)).color(theme::DIM));
+            });
+        }
+        if let Some(project) = picked {
             self.open_on(&project);
         }
     }
@@ -340,6 +354,12 @@ impl Review {
             });
             ui.vertical(|ui| {
                 ui.set_width(side);
+                if !in_review && clip.decision == "keep" {
+                    if post::show(ui, project, &self.status, &clip.path) {
+                        self.asked = None;
+                    }
+                    return;
+                }
                 let title = format!("Notes on clip {:02}", self.clip + 1);
                 let (seek, add) = self.marks.panel(ui, &title, &on_clip, self.playhead.now());
                 if let Some(t) = seek {
@@ -370,7 +390,10 @@ impl Review {
                         "drop" => " ✖",
                         _ => "",
                     };
-                    let label = format!("{:02}{mark}", i + 1);
+                    let label = match post::mark(&self.status, &c.path) {
+                        "" => format!("{:02}{mark}", i + 1),
+                        post => format!("{:02}{mark} {post}", i + 1),
+                    };
                     // Not cached until the file is there, so a clip still
                     // rendering gets its frame once it lands.
                     let thumb = if c.play.is_file() {

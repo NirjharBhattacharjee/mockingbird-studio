@@ -241,6 +241,16 @@ pub const OPS: &[Op] = &[
         run: short_upload,
     },
     Op {
+        name: "short_thumbnail",
+        help: "Put a thumbnail on a kept clip's upload step while it waits for you: the image is checked (1280x720 PNG or JPEG, under 2 MB), copied into the step's folder and listed in place of any thumbnail before it, in the same round.",
+        args: &[
+            PROJECT,
+            STEP,
+            req("file", Text, "The image's absolute path."),
+        ],
+        run: short_thumbnail,
+    },
+    Op {
         name: "job_start",
         help: "Queue a long job. It runs in a separate runner, two at a time, and keeps going after the chat or window that queued it closes. The kind tool runs a tool declared in config.toml with values for its placeholders, never a command line. The kind mockingbird makes one call to mockingbird's motion, render, look or transcribe with args, and waits however long it takes. The kind youtube posts a project whose upload step is approved, once; give step to post a short's upload step instead of the film's. The kind prep cuts and transcribes an ended stream's markers and submits cuts; stream_end queues it, so start it only to carry on after a failure. The kind render renders a stream's edits into clips/ through [render] backend in config.toml: local (this Mac) or command (the program set there, given a manifest; refused if an edit names a file outside cuts/). Refused while a stream is live. It doesn't submit clips: check them, then submit.",
         args: &[
@@ -1161,6 +1171,48 @@ fn short_upload(a: &Args, _: Via) -> Result<Value> {
     status_of(&dir)
 }
 
+/// Checks the image where it is, so a refused one copies nothing, then puts
+/// it in the step's folder and in place of the step's image, in the same
+/// round: the person adds it to what they're about to approve.
+fn short_thumbnail(a: &Args, _: Via) -> Result<Value> {
+    let dir = a.project()?;
+    let id = a.text("step");
+    let file = PathBuf::from(a.text("file"));
+    let (Some(from), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(format!("{} isn't a file", file.display()));
+    };
+    crate::thumbnail::check(from, &[name.to_string()])?;
+    let waiting = |p: &Project| -> Result<()> {
+        let step = p.step(&id)?;
+        if step.state != State::Review || step.after != ["clips"] {
+            return Err(format!(
+                "{id} isn't a clip's upload step waiting for you, so it takes no thumbnail here"
+            ));
+        }
+        Ok(())
+    };
+    waiting(&store::read(&dir.join(PROJECT_FILE))?)?;
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    let to = format!("{id}/thumbnail.{ext}");
+    fs::copy(&file, dir.join(&to)).map_err(|e| format!("can't copy {name}: {e}"))?;
+    store::update_project(&dir, |p| {
+        waiting(p)?;
+        let step = p.steps.iter_mut().find(|s| s.id == id).ok_or("no step")?;
+        step.outputs.retain(|o| o.kind != Kind::Image);
+        step.outputs.push(Output {
+            path: to.clone(),
+            kind: Kind::Image,
+            rest: Default::default(),
+        });
+        upload::check_short(&dir, p.step(&id)?)?;
+        Ok(json!(p.step(&id)?))
+    })
+}
+
 fn job_start(a: &Args, via: Via) -> Result<Value> {
     let kind = a.text("kind");
     if kind == "youtube" {
@@ -1345,6 +1397,7 @@ mod tests {
                 "redo",
                 "short_decide",
                 "short_upload",
+                "short_thumbnail",
                 "job_start",
                 "jobs",
                 "job",
