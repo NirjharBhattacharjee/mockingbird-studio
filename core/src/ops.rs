@@ -1178,6 +1178,9 @@ fn short_thumbnail(a: &Args, _: Via) -> Result<Value> {
     let dir = a.project()?;
     let id = a.text("step");
     let file = PathBuf::from(a.text("file"));
+    if !file.is_absolute() {
+        return Err(format!("{} isn't an absolute path", file.display()));
+    }
     let (Some(from), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
     else {
         return Err(format!("{} isn't a file", file.display()));
@@ -1192,23 +1195,42 @@ fn short_thumbnail(a: &Args, _: Via) -> Result<Value> {
         }
         Ok(())
     };
-    waiting(&store::read(&dir.join(PROJECT_FILE))?)?;
     let ext = name
         .rsplit_once('.')
         .map_or("", |(_, e)| e)
         .to_ascii_lowercase();
     let to = format!("{id}/thumbnail.{ext}");
-    fs::copy(&file, dir.join(&to)).map_err(|e| format!("can't copy {name}: {e}"))?;
+    let same = fs::canonicalize(&file).ok() == fs::canonicalize(dir.join(&to)).ok();
+    if same {
+        return Err(format!("{name} is already this step's thumbnail"));
+    }
+    // Copied under a temporary name and renamed into place only once the
+    // step takes it, so a refusal leaves the thumbnail before it as it was.
+    let tmp = format!("{id}/.thumbnail-new.{ext}");
     store::update_project(&dir, |p| {
         waiting(p)?;
-        let step = p.steps.iter_mut().find(|s| s.id == id).ok_or("no step")?;
-        step.outputs.retain(|o| o.kind != Kind::Image);
-        step.outputs.push(Output {
-            path: to.clone(),
-            kind: Kind::Image,
-            rest: Default::default(),
-        });
-        upload::check_short(&dir, p.step(&id)?)?;
+        fs::copy(&file, dir.join(&tmp)).map_err(|e| format!("can't copy {name}: {e}"))?;
+        let put = |p: &mut Project, path: &str| -> Result<()> {
+            let step = p.steps.iter_mut().find(|s| s.id == id).ok_or("no step")?;
+            step.outputs.retain(|o| o.kind != Kind::Image);
+            step.outputs.push(Output {
+                path: path.into(),
+                kind: Kind::Image,
+                rest: Default::default(),
+            });
+            Ok(())
+        };
+        let placed = put(p, &tmp)
+            .and_then(|()| upload::check_short(&dir, p.step(&id)?))
+            .and_then(|()| {
+                fs::rename(dir.join(&tmp), dir.join(&to))
+                    .map_err(|e| format!("can't put {name} in place: {e}"))
+            });
+        if let Err(e) = placed {
+            let _ = fs::remove_file(dir.join(&tmp));
+            return Err(e);
+        }
+        put(p, &to)?;
         Ok(json!(p.step(&id)?))
     })
 }

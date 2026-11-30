@@ -7,6 +7,7 @@
 //! its youtube job, from the `status` Review already polls.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     Button, ColorImage, Frame, RichText, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, vec2,
@@ -18,10 +19,16 @@ use super::theme;
 
 #[derive(Default)]
 pub struct Post {
-    /// `(step, round)` the sheet and fields are from.
-    from: Option<(String, u64)>,
+    /// `(project, step, round)` on screen, which the sheet and fields are
+    /// from.
+    from: Option<Key>,
     /// The sheet as submitted (`sheet`), once it's in.
     sheet: Option<Result<Value, String>>,
+    /// What the `sheet` call in flight is for. One at a time, so a reply is
+    /// matched to its ask.
+    sheet_asked: Option<Key>,
+    /// When the last `sheet` call failed: it's asked again after `RETRY`.
+    sheet_failed: Option<Instant>,
     title: String,
     description: String,
     tags: String,
@@ -35,6 +42,10 @@ pub struct Post {
     /// The thumbnail's picture and its file. Dropped when another is attached.
     thumb: Option<(String, Option<TextureHandle>)>,
 }
+
+type Key = (String, String, u64);
+
+const RETRY: Duration = Duration::from_secs(2);
 
 /// The upload step of `clip`, once Post has added it.
 fn step_of<'a>(status: &'a Value, clip: &str) -> Option<&'a Value> {
@@ -91,6 +102,17 @@ pub fn show(ui: &mut Ui, project: &str, status: &Value, clip: &str) -> bool {
         return refresh;
     };
     let id = text(&step["id"]);
+    let round = step["round"].as_u64().unwrap_or_default();
+    let key = Some((project.to_string(), id.to_string(), round));
+    if state.from != key {
+        state.from = key;
+        state.sheet = None;
+        state.sheet_failed = None;
+        state.note.clear();
+        state.not_posted = None;
+        state.refused = None;
+        state.thumb = None;
+    }
     state.progress(ui, step);
     match text(&step["state"]) {
         "review" => state.review(ui, project, step, &mut send),
@@ -134,6 +156,12 @@ impl Post {
     /// step changed.
     fn take(&mut self, to: &str, result: Result<Value, String>) -> bool {
         if to == "sheet" {
+            // An answer for a step no longer on screen is dropped; the one
+            // on screen is asked for next.
+            if self.sheet_asked.take() != self.from {
+                return false;
+            }
+            self.sheet_failed = result.is_err().then(Instant::now);
             let s = result.clone().unwrap_or_default();
             self.sheet = Some(result);
             self.title = text(&s["title"]).into();
@@ -157,6 +185,8 @@ impl Post {
         let u = &step["upload"];
         let channel = text(&u["channel"]);
         for p in u["posts"].as_array().into_iter().flatten() {
+            // Where it went, which is where it goes now only if unchanged.
+            let channel = p["channel"].as_str().unwrap_or(channel);
             if !p["state"].is_null() {
                 match p["live"] == true {
                     true => dim(ui, &format!("Uploading to {channel}…")),
@@ -217,14 +247,14 @@ impl Post {
         send: &mut dyn FnMut(&str, Value),
     ) {
         let id = text(&step["id"]);
-        let round = step["round"].as_u64().unwrap_or_default();
-        let from = Some((id.to_string(), round));
-        if self.from != from {
-            self.from = from;
-            self.sheet = None;
-            self.refused = None;
-            self.not_posted = None;
+        let retry = self.sheet_failed.is_some_and(|t| t.elapsed() >= RETRY);
+        if (self.sheet.is_none() || retry) && self.sheet_asked.is_none() {
+            self.sheet_asked = self.from.clone();
+            self.sheet_failed = None;
             send("sheet", json!({"project": project, "step": id}));
+        }
+        if self.sheet_failed.is_some() {
+            ui.ctx().request_repaint_after(RETRY);
         }
         let u = &step["upload"];
         if let (Some(c), Some(v)) = (u["channel"].as_str(), u["visibility"].as_str()) {
@@ -352,11 +382,12 @@ impl Post {
                 ui.image((t.id(), vec2(160.0, 90.0)));
             }
         }
-        let dropped = ui
-            .ctx()
-            .input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-        let mut file = dropped;
-        Frame::new()
+        let (dropped, at) = ui.ctx().input(|i| {
+            let file = i.raw.dropped_files.iter().find_map(|f| f.path.clone());
+            (file, i.pointer.latest_pos())
+        });
+        let mut file = None;
+        let zone = Frame::new()
             .stroke(Stroke::new(1.0, theme::BORDER))
             .corner_radius(8)
             .inner_margin(12)
@@ -375,6 +406,17 @@ impl Post {
                     ui.label(RichText::new(why).color(theme::LIVE));
                 }
             });
+        // Only a file dropped on the zone is a thumbnail.
+        if let Some(d) = dropped {
+            let on_zone = at.is_some_and(|p| zone.response.rect.contains(p));
+            match (on_zone, self.busy) {
+                (false, _) => self.refused = Some("Drop the thumbnail on this box.".into()),
+                (true, true) => {
+                    self.refused = Some("Still saving the last change. Drop it again.".into())
+                }
+                (true, false) => file = Some(d),
+            }
+        }
         if let Some(file) = file.filter(|_| !self.busy) {
             self.busy = true;
             send(

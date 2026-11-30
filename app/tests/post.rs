@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{DroppedFile, Key};
+use eframe::egui::{DroppedFile, Event, Key};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mockingbird_studio::ui::{App, PAGES, backend};
@@ -160,7 +160,11 @@ fn kept_and_posted(h: &mut Harness<App>, title: &str) {
     until(h, "the step", |h| shows(h, "Waiting for your agent"));
 }
 
+/// Drops `file` with the pointer over the drop zone.
 fn drop_file(h: &mut Harness<App>, file: PathBuf) {
+    let zone = h.get_by_label("Drop a thumbnail here, or").rect().center();
+    h.event(Event::PointerMoved(zone));
+    h.run_steps(1);
     h.input_mut().dropped_files.push(DroppedFile {
         path: Some(file),
         ..Default::default()
@@ -239,6 +243,45 @@ fn a_thumbnail_of_the_wrong_size_shows_the_rule_and_attaches_nothing() {
     let text = toml(&dir);
     assert!(!text.contains("thumbnail"), "{text}");
     assert!(!dir.join("upload-01/thumbnail.png").exists());
+}
+
+#[test]
+fn a_refused_thumbnail_leaves_the_one_before_it() {
+    let (_root, dir) = stream("Refused thumbnail stream");
+    let keep = json!({"project": dir, "path": "clips/01.mp4", "decision": "keep"});
+    run("short_decide", keep);
+    run("approve", json!({"project": dir, "step": "clips"}));
+    run(
+        "short_upload",
+        json!({"project": dir, "path": "clips/01.mp4"}),
+    );
+    agent_submits(&dir);
+    let thumb = |file: &Path| {
+        let args = json!({"project": dir, "step": "upload-01", "file": file});
+        ops::dispatch("short_thumbnail", &args, Via::Cli)
+    };
+    let first = png(1280, 720);
+    thumb(&first).unwrap();
+    let placed = dir.join("upload-01/thumbnail.png");
+    let before = (std::fs::read(&placed).unwrap(), toml(&dir));
+
+    // The sheet broke after it was submitted: the step refuses the new one.
+    std::fs::write(dir.join("upload-01/sheet.toml"), "title = 1\n").unwrap();
+    let second = png(1280, 720);
+    std::fs::write(
+        &second,
+        [std::fs::read(&second).unwrap(), b"new".to_vec()].concat(),
+    )
+    .unwrap();
+    assert!(thumb(&second).is_err());
+    assert_eq!((std::fs::read(&placed).unwrap(), toml(&dir)), before);
+    assert!(!dir.join("upload-01/.thumbnail-new.png").exists());
+
+    let err = thumb(&placed).unwrap_err();
+    assert!(err.contains("already this step's thumbnail"), "{err}");
+    let err = thumb(Path::new("thumb.png")).unwrap_err();
+    assert!(err.contains("isn't an absolute path"), "{err}");
+    assert_eq!((std::fs::read(&placed).unwrap(), toml(&dir)), before);
 }
 
 #[test]

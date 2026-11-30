@@ -354,7 +354,8 @@ impl Review {
             });
             ui.vertical(|ui| {
                 ui.set_width(side);
-                if !in_review && clip.decision == "keep" {
+                let approved = matches!(state.as_str(), "approved" | "done");
+                if approved && clip.decision == "keep" {
                     if post::show(ui, project, &self.status, &clip.path) {
                         self.asked = None;
                     }
