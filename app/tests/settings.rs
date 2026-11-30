@@ -138,7 +138,8 @@ fn stream_stays_once_setup_is_done_and_obs_goes_away() {
     );
     h.run_steps(2);
     h.get_by_label("No stream planned yet");
-    h.get_by_label_contains("not reachable");
+    // The footer and the plan's heading both say it.
+    assert_eq!(h.query_all_by_label_contains("not reachable").count(), 2);
 }
 
 #[test]

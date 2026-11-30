@@ -55,7 +55,7 @@ pub fn show(ui: &mut Ui) {
         state.asked = Some(Instant::now());
         state.waiting = 3;
         for op in ["niches", "topics", "projects"] {
-            backend.send(op, json!({}), op);
+            backend.quiet(op, json!({}), op);
         }
     }
     ui.ctx().request_repaint_after(REFRESH);

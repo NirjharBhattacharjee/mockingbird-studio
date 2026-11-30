@@ -8,7 +8,7 @@ mod activity;
 mod ideas;
 mod review;
 pub mod settings;
-mod stream;
+pub mod stream;
 mod timeline;
 mod videos;
 mod welcome;
@@ -234,6 +234,18 @@ impl App {
                     ui.label(RichText::new("mockingbird").text_style(theme::section()));
                 });
                 ui.add_space(16.0);
+                if let Some(secs) = stream::live_for(ctx) {
+                    let text = RichText::new(format!("● LIVE {}", stream::hms(secs)))
+                        .color(theme::TEXT)
+                        .strong();
+                    let pill = Button::new(text)
+                        .fill(theme::LIVE)
+                        .min_size(egui::vec2(ui.available_width(), 32.0));
+                    if ui.add(pill).on_hover_text("Back to the stream").clicked() {
+                        self.page = Page::Stream;
+                    }
+                    ui.add_space(8.0);
+                }
                 for &(page, _, _) in &PAGES[..2] {
                     self.entry(ui, page);
                 }

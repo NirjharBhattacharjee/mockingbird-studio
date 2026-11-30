@@ -40,7 +40,7 @@ pub fn show(ui: &mut Ui) {
         if r.to == "jobs"
             && let Some(id) = &state.selected
         {
-            backend.send("job", json!({"id": id}), "job");
+            backend.quiet("job", json!({"id": id}), "job");
         }
     }
     let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
@@ -48,7 +48,7 @@ pub fn show(ui: &mut Ui) {
     if due && !state.waiting && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = true;
-        backend.send("jobs", json!({}), "jobs");
+        backend.quiet("jobs", json!({}), "jobs");
     }
     ui.ctx().request_repaint_after(POLL);
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);

@@ -168,9 +168,9 @@ impl State {
         let now = ctx.cumulative_pass_nr();
         if seen.is_none_or(|s| s + 1 < now) {
             for op in ["live_settings", "youtube_status", "niches", "scan_time"] {
-                b.send(op, json!({}), op);
+                b.quiet(op, json!({}), op);
             }
-            b.send("obs_check", json!({}), "obs");
+            b.quiet("obs_check", json!({}), "obs");
             self.last_obs = Some(Instant::now());
         }
         *seen = Some(now);
@@ -202,7 +202,7 @@ pub fn footer(ctx: &Context) -> (&'static str, Color32) {
     with(ctx, |s, b| {
         if !minimised && s.last_obs.is_none_or(|t| t.elapsed() >= OBS_EVERY) {
             s.last_obs = Some(Instant::now());
-            b.send("obs_check", json!({}), "obs");
+            b.quiet("obs_check", json!({}), "obs");
         }
         ctx.request_repaint_after(OBS_EVERY);
         obs_word(&s.obs)

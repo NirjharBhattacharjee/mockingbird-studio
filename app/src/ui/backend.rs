@@ -60,6 +60,16 @@ impl Backend {
     /// Starts `op` and returns at once. The reply comes back through
     /// [`Self::replies`], and the window repaints to take it.
     pub fn send(&self, op: &str, args: Value, to: &'static str) {
+        self.start(op, args, to, true);
+    }
+
+    /// [`Self::send`] for a check the window makes by itself (the footer's
+    /// OBS check, a page's refresh): it doesn't show "Working…".
+    pub fn quiet(&self, op: &str, args: Value, to: &'static str) {
+        self.start(op, args, to, false);
+    }
+
+    fn start(&self, op: &str, args: Value, to: &'static str, counted: bool) {
         let (op, tx, ctx, dispatch, pages) = (
             op.to_string(),
             self.tx.clone(),
@@ -67,7 +77,9 @@ impl Backend {
             self.dispatch,
             self.pages.clone(),
         );
-        if let Some(p) = &pages {
+        if let Some(p) = &pages
+            && counted
+        {
             p.lock().unwrap().working += 1;
         }
         std::thread::spawn(move || {
@@ -76,7 +88,7 @@ impl Backend {
                 .unwrap_or_else(|_| Err(format!("{op} crashed")));
             if let Some(p) = &pages {
                 let mut p = p.lock().unwrap();
-                p.working -= 1;
+                p.working -= usize::from(counted);
                 if let Err(e) = &result {
                     p.errors.push(e.clone());
                 }
