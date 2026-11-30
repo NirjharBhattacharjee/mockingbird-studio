@@ -1,29 +1,33 @@
 #!/bin/zsh
 # Builds a release and writes an unsigned mockingbird-studio.app into
-# target/, or into the folder given as the first argument. Installs nothing.
+# the target folder (CARGO_TARGET_DIR or target/), or into the folder given
+# as the first argument. Installs nothing.
 set -euo pipefail
 REPO=${0:A:h:h}
-OUT=${1:-$REPO/target}
+TARGET=${CARGO_TARGET_DIR:-$REPO/target}
+OUT=${1:-$TARGET}
 APP=$OUT/mockingbird-studio.app
 
 cargo build --release --locked -p mockingbird-studio --manifest-path "$REPO/Cargo.toml"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$REPO/target/release/mockingbird-studio" "$APP/Contents/MacOS/"
+cp "$TARGET/release/mockingbird-studio" "$APP/Contents/MacOS/"
 # Welcome's "How?" opens this copy.
 cp "$REPO/docs/OBS.md" "$APP/Contents/Resources/"
 
-ICONSET=$(mktemp -d)/icon.iconset
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+ICONSET=$TMP/icon.iconset
 mkdir "$ICONSET"
 for s in 16 32 128 256 512; do
   sips -z $s $s "$REPO/app/icons/icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) "$REPO/app/icons/icon.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
-rm -rf "${ICONSET:h}"
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -1)
+VERSION=$(cargo metadata --no-deps --format-version 1 --manifest-path "$REPO/Cargo.toml" |
+  python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "mockingbird-studio"))')
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

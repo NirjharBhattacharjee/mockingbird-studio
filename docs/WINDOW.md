@@ -445,9 +445,8 @@ call later).
 
 ## Build order
 
-Each row is one issue and one PR. The window keeps working the whole way:
-until M7-9 the new window opens with `mockingbird-studio window` and no
-arguments still opens the Tauri one.
+Each row is one issue and one PR. Since M7-9, no arguments opens the egui
+window, and `window` is no longer a command.
 
 | # | Task | Difficulty | After | Files (about) |
 |---|---|---|---|---|

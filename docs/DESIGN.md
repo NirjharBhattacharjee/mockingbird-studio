@@ -508,7 +508,7 @@ without it the runner looks on its `PATH`.
 ### Preview copies and the timeline
 
 - On `submit`, `ffprobe` reads each audio and video output's codec and
-  length. A file WebKit can't play gets a `proxy` job that writes an H.264
+  length. A file the player can't play gets a `proxy` job that writes an H.264
   and AAC copy, 720p at most, to `.studio/proxies/`. The window plays the
   copy and says so. The original is never touched and the copy never goes
   into a film. The output records `duration` and, when there's a copy,

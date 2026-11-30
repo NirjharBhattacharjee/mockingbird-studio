@@ -1,5 +1,5 @@
 //! Preview copies: submit records each audio and video file's length, and a
-//! file WebKit can't play gets a `proxy` job that writes an H.264 copy.
+//! file the player can't play gets a `proxy` job that writes an H.264 copy.
 //! Needs ffmpeg: `cargo test -- --ignored`. The media is made here.
 
 use std::fs;

@@ -1,6 +1,6 @@
 [package]
 name = "studio-core"
-description = "Projects, operations, CLI and MCP server for mockingbird-studio. No Tauri."
+description = "Projects, operations, CLI and MCP server for mockingbird-studio."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
