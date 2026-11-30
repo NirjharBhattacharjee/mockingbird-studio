@@ -1,13 +1,14 @@
 //! The player's controls, the strip and the notes panel, shared by Review
 //! and (M7-7a) a video's step page. Nothing here calls an operation: the
-//! page writes what [`Marks::panel`] hands back with `note_add`.
+//! page writes what [`Marks::panel`] hands back with `note_add`, and the
+//! `redo` [`send_back`] hands back.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Button, Frame, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, TextEdit,
-    Ui, WidgetInfo, WidgetType, pos2, vec2,
+    self, Align, Button, Context, Frame, Id, Key, Layout, Modal, Modifiers, Rect, RichText, Sense,
+    Stroke, TextEdit, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use objc2::MainThreadMarker;
 use serde_json::Value;
@@ -264,6 +265,9 @@ pub struct Marks {
     /// "Press i first", until the next key.
     pub hint: Option<&'static str>,
     focus: bool,
+    /// A note handed back and not answered yet. The page clears it on the
+    /// `note_add` reply.
+    pub sending: bool,
 }
 
 impl Marks {
@@ -375,16 +379,17 @@ impl Marks {
                 .collect::<Vec<_>>()
                 .join(": ")
         };
+        let ready = !self.sending;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Start here").clicked() {
+            if ui.add_enabled(ready, Button::new("Start here")).clicked() {
                 add = Some((said("Start here"), Some(self.start.unwrap_or(now)), None));
             }
-            if ui.button("End here").clicked() {
+            if ui.add_enabled(ready, Button::new("End here")).clicked() {
                 add = Some((said("End here"), Some(self.end.unwrap_or(now)), None));
             }
             let stretch = self.stretch();
             let cut = ui
-                .add_enabled(stretch.is_some(), Button::new("Cut this out"))
+                .add_enabled(ready && stretch.is_some(), Button::new("Cut this out"))
                 .on_disabled_hover_text("Press i where the cut starts and o where it ends.");
             if let (true, Some((at, to))) = (cut.clicked(), stretch) {
                 add = Some((said("Cut this out"), Some(at), Some(to)));
@@ -392,16 +397,70 @@ impl Marks {
         });
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-            let button = ui.add_enabled(!typed.is_empty(), Button::new("Add a note"));
-            if (button.clicked() || enter) && !typed.is_empty() {
+            let button = ui.add_enabled(ready && !typed.is_empty(), Button::new("Add a note"));
+            if (button.clicked() || enter) && ready && !typed.is_empty() {
                 // A time only when it means something: marked, or played.
                 let at = self.start.or((now > 0.0).then_some(now));
                 add = Some((typed.clone(), at, self.stretch().map(|(_, to)| to)));
             }
         });
+        self.sending |= add.is_some();
         // Cleared by the page once the note is written, so a refusal keeps it.
         (seek, add.map(|(text, at, to)| NewNote { text, at, to }))
     }
+}
+
+/// The Send back sheet: the notes that go back, each after `place` and its
+/// times, and one optional overall note, else `fallback`. Returns the note
+/// to send once Send back is clicked, and whether the sheet closes.
+pub fn send_back(
+    ctx: &Context,
+    overall: &mut String,
+    notes: &[Note],
+    place: impl Fn(&Note) -> String,
+    fallback: &str,
+    busy: bool,
+) -> (Option<String>, bool) {
+    let (mut sent, mut close) = (None, false);
+    let modal = Modal::new(Id::new("send back")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(RichText::new("Send back with notes").text_style(theme::section()));
+        if notes.is_empty() {
+            ui.label(RichText::new("No notes yet. Say what to change below.").color(theme::DIM));
+        }
+        for n in notes {
+            let mut line = place(n);
+            if let Some(at) = n.at {
+                line += &format!(" {}", clock(at));
+            }
+            if let Some(to) = n.to {
+                line += &format!("–{}", clock(to));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(line.trim()).monospace().color(theme::DIM));
+                ui.label(&n.text);
+            });
+        }
+        ui.add(
+            TextEdit::multiline(overall)
+                .hint_text("Anything else (optional)")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            let note = match overall.trim() {
+                "" if notes.is_empty() => None,
+                "" => Some(fallback.to_string()),
+                t => Some(t.to_string()),
+            };
+            let send = ui.add_enabled(note.is_some() && !busy, Button::new("Send back"));
+            if send.clicked() {
+                sent = note;
+            }
+            close = ui.button("Cancel").clicked();
+        });
+    });
+    (sent, close || modal.should_close())
 }
 
 #[cfg(test)]

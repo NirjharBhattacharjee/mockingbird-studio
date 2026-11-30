@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Align, Button, Context, Id, Key, Layout, Modal, Modifiers, RichText, ScrollArea, TextEdit,
-    TextureHandle, TextureOptions, Ui, vec2,
+    Align, Button, Context, Key, Layout, Modifiers, RichText, ScrollArea, TextureHandle,
+    TextureOptions, Ui, vec2,
 };
 use serde_json::{Value, json};
 use studio_core::project::Note;
@@ -131,6 +131,9 @@ impl Review {
         }
         if matches!(to, "approve" | "redo") {
             self.deciding = false;
+        }
+        if to == "note_add" {
+            self.marks.sending = false;
         }
         let Ok(v) = result else { return };
         match to {
@@ -434,57 +437,21 @@ impl Review {
         let Some(overall) = &mut self.sheet else {
             return;
         };
-        let mut close = false;
-        let modal = Modal::new(Id::new("send back")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new("Send back with notes").text_style(theme::section()));
-            if notes.is_empty() {
-                ui.label(
-                    RichText::new("No notes yet. Say what to change below.").color(theme::DIM),
-                );
-            }
-            for n in notes {
-                let clip = clips.iter().position(|c| Some(&c.path) == n.path.as_ref());
-                let mut line = clip.map_or(String::new(), |i| format!("Clip {:02} ", i + 1));
-                if let Some(at) = n.at {
-                    line += &timeline::clock(at);
-                }
-                if let Some(to) = n.to {
-                    line += &format!("–{}", timeline::clock(to));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(line).monospace().color(theme::DIM));
-                    ui.label(&n.text);
-                });
-            }
-            ui.add(
-                TextEdit::multiline(overall)
-                    .hint_text("Anything else (optional)")
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
+        let place = |n: &Note| {
+            let clip = clips.iter().position(|c| Some(&c.path) == n.path.as_ref());
+            clip.map_or(String::new(), |i| format!("Clip {:02}", i + 1))
+        };
+        let fallback = "See the notes on the clips.";
+        let (note, close) =
+            timeline::send_back(ctx, overall, notes, place, fallback, self.deciding);
+        if let Some(note) = note {
+            self.deciding = true;
+            send(
+                "redo",
+                json!({"project": project, "step": STEP, "note": note}),
             );
-            ui.horizontal(|ui| {
-                let note = match overall.trim() {
-                    "" if notes.is_empty() => None,
-                    "" => Some("See the notes on the clips.".to_string()),
-                    t => Some(t.to_string()),
-                };
-                if ui
-                    .add_enabled(note.is_some() && !self.deciding, Button::new("Send back"))
-                    .clicked()
-                {
-                    self.deciding = true;
-                    send(
-                        "redo",
-                        json!({"project": project, "step": STEP, "note": note}),
-                    );
-                }
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-            });
-        });
-        if close || modal.should_close() {
+        }
+        if close {
             self.sheet = None;
         }
     }

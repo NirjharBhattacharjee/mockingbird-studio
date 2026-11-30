@@ -192,7 +192,7 @@ fn a_kept_clip_posts_with_its_thumbnail() {
     let mut h = open();
     kept_and_posted(&mut h, "Post stream");
     agent_submits(&dir);
-    until(&mut h, "the sheet", |h| shows(h, "15 / 100"));
+    until(&mut h, "the sheet", |h| shows(h, "15 / 100 characters"));
     assert!(shows(&h, "Goes to main as public."));
     drop_file(&mut h, png(1280, 720));
     until(&mut h, "the thumbnail on", |_| {
@@ -235,7 +235,7 @@ fn a_thumbnail_of_the_wrong_size_shows_the_rule_and_attaches_nothing() {
     let mut h = open();
     kept_and_posted(&mut h, "Wrong size stream");
     agent_submits(&dir);
-    until(&mut h, "the sheet", |h| shows(h, "15 / 100"));
+    until(&mut h, "the sheet", |h| shows(h, "15 / 100 characters"));
     drop_file(&mut h, png(1920, 1080));
     until(&mut h, "the rule", |h| {
         shows(h, "is 1920x1080 PNG; a thumbnail must be 1280x720")
@@ -290,7 +290,7 @@ fn a_changed_title_goes_back_as_a_note_and_posts_nothing() {
     let mut h = open();
     kept_and_posted(&mut h, "Changed stream");
     agent_submits(&dir);
-    until(&mut h, "the sheet", |h| shows(h, "15 / 100"));
+    until(&mut h, "the sheet", |h| shows(h, "15 / 100 characters"));
     h.get_by_role_and_label(Role::TextInput, "Title").focus();
     h.run_steps(1);
     h.key_press(Key::End);
@@ -360,7 +360,7 @@ fn snapshot() {
     h.state_mut().page = mockingbird_studio::ui::Page::Clips;
     until(&mut h, title, |h| shows(h, title));
     click(&mut h, title);
-    until(&mut h, "the sheet", |h| shows(h, "15 / 100"));
+    until(&mut h, "the sheet", |h| shows(h, "15 / 100 characters"));
     let out: PathBuf = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots").into();
     std::fs::create_dir_all(&out).unwrap();
     h.run_steps(5);

@@ -250,6 +250,132 @@ fn remove_asks_then_leaves_the_folder_on_disk() {
     assert!(Path::new(&p).join("script").is_dir());
 }
 
+/// A video through `previews`, then its `shorts` step with one short in
+/// review.
+fn shorts_in_review(title: &str) -> String {
+    let p = video(title);
+    for (step, file, gate) in [
+        ("research", "research/notes.md", true),
+        ("script", "script/script.md", true),
+        ("voice", "voice/voice.txt", true),
+        ("look", "look/look.txt", true),
+        ("sound", "sound/sound.txt", true),
+        ("assets", "assets/list.txt", false),
+        ("previews", "previews/ch1.txt", true),
+        ("shorts", "shorts/01.mp4", false),
+    ] {
+        pass(&p, step, file, "x", gate);
+    }
+    p
+}
+
+/// A PNG header that says 1280×720, which is all the check reads.
+fn png(project: &str, file: &str) {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend([0, 0, 5, 0, 0, 0, 2, 0xD0, 8, 2, 0, 0, 0]);
+    std::fs::write(Path::new(project).join(file), png).unwrap();
+}
+
+const SHEET: &str = "title = \"Inside a chip factory\"\ndescription = \"How a wafer becomes a chip.\"\ntags = [\"chips\", \"factory\"]\ncategory = 28\nmade_for_kids = false\naltered_content = false\n";
+
+/// A video with its shorts approved, at `step`, which is in review.
+fn at(title: &str, step: &str) -> String {
+    let p = shorts_in_review(title);
+    run("approve", json!({"project": p, "step": "shorts"}));
+    for (id, file, text) in [
+        ("film", "film/film.mp4", "x"),
+        ("thumbnail", "thumbnail/thumb.png", ""),
+        ("description", "description/sheet.toml", SHEET),
+        ("upload", "upload/film.mp4", "x"),
+    ] {
+        if id == "thumbnail" {
+            png(&p, file);
+            run("submit", json!({"project": p, "step": id, "files": [file]}));
+        } else {
+            pass(&p, id, file, text, false);
+        }
+        if id == step {
+            break;
+        }
+        run("approve", json!({"project": p, "step": id}));
+    }
+    p
+}
+
+/// Its upload step approved and posted, as the youtube job writes it, with
+/// the visibility Google changed and the thumbnail it refused.
+fn posted(title: &str) -> String {
+    let p = at(title, "upload");
+    run("approve", json!({"project": p, "step": "upload"}));
+    let post = "\n[[post]]\nstep = \"upload\"\nround = 1\nat = \"2026-12-01T10:00:00Z\"\nvideo = \"abc123\"\nurl = \"https://youtu.be/abc123\"\nchannel = \"main\"\nvisibility_asked = \"public\"\nvisibility_set = \"private\"\nthumbnail = \"refused\"\n";
+    let t = toml(&p) + post;
+    std::fs::write(Path::new(&p).join("project.toml"), t).unwrap();
+    p
+}
+
+#[test]
+fn a_kept_short_gets_its_upload_step() {
+    let p = shorts_in_review("Shorts video");
+    let mut h = open();
+    project(&mut h, "Shorts video");
+    until(&mut h, "the short", |h| shows(h, "Not decided"));
+    h.get_by_label("Keep").click();
+    until(&mut h, "kept", |h| shows(h, "Kept"));
+    h.get_by_label("Approve").click();
+    until(&mut h, "Post", |h| shows(h, "Post"));
+    h.get_by_label("Post").click();
+    until(&mut h, "its upload step", |h| shows(h, "Upload-01"));
+    assert_eq!(step(&p, "upload-01")["short"], "shorts/01.mp4");
+    assert!(shows(
+        &h,
+        "Waiting for your agent to submit the clip and its sheet."
+    ));
+}
+
+#[test]
+fn a_films_changed_title_sends_its_description_back() {
+    let p = at("Film sent back", "upload");
+    let mut h = open();
+    project(&mut h, "Film sent back");
+    // The upload step is the one waiting, so it's the one showing.
+    until(&mut h, "the sheet", |h| shows(h, "21 / 100 characters"));
+    h.get_by_role_and_label(Role::TextInput, "Title").focus();
+    h.run_steps(1);
+    h.key_press(eframe::egui::Key::End);
+    h.get_by_role_and_label(Role::TextInput, "Title")
+        .type_text(" again");
+    h.run_steps(2);
+    h.get_by_label("Send back").click();
+    until(&mut h, "sent back", |_| {
+        step(&p, "description")["state"] == "redo"
+    });
+    let d = &step(&p, "description")["last_decision"];
+    assert_eq!(d["note"], "Title: Inside a chip factory again", "{d}");
+    assert_eq!(step(&p, "upload")["state"], "redo");
+}
+
+#[test]
+fn a_posted_upload_step_shows_its_link() {
+    posted("Posted video");
+    let mut h = open();
+    project(&mut h, "Posted video");
+    until(&mut h, "the steps", |h| shows(h, "Upload"));
+    h.get_by_label("Upload").click();
+    until(&mut h, "the link", |h| shows(h, "https://youtu.be/abc123"));
+    assert!(shows(&h, "Copy link"));
+    assert!(shows(&h, "Posted to main as private"));
+    assert!(
+        h.query_by_label_contains("Google set it to private, not public")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label_contains("YouTube refused the thumbnail")
+            .is_some()
+    );
+    // Approved from the panel only, and nothing left to approve.
+    assert!(!shows(&h, "Approve and post"));
+}
+
 /// The images for the PR, at 2x, into `target/snapshots/`. Not run in CI.
 #[cfg(feature = "snapshots")]
 #[test]
@@ -290,6 +416,15 @@ fn snapshots() {
         "note_add",
         json!({"project": film, "step": "previews", "path": "previews/ch1.mp4", "at": 25, "text": "Hold on the wafer longer"}),
     );
+    at("Five habits of fast editors", "description");
+    let thumb = at("Why cities are loud", "thumbnail");
+    // A picture to show, in place of the header the check reads.
+    image::RgbImage::from_fn(1280, 720, |x, y| {
+        image::Rgb([(x / 5) as u8, 60, (y / 3) as u8])
+    })
+    .save(Path::new(&thumb).join("thumbnail/thumb.png"))
+    .unwrap();
+    posted("How a lens is ground");
     home();
     let mut h = Harness::builder()
         .with_size([1200.0, 780.0])
@@ -321,19 +456,43 @@ fn snapshots() {
         }
         h.run_steps(2);
     };
-    for (title, file, ready) in [
+    for (title, step, file, ready) in [
         (
             "Why the rupee fell this week",
+            None,
             "videos-script.png",
             "A line to say.",
         ),
         (
             "Inside a chip factory",
+            None,
             "videos-video.png",
             "Hold on the wafer longer",
         ),
+        (
+            "Five habits of fast editors",
+            None,
+            "videos-sheet.png",
+            "How a wafer becomes a chip.",
+        ),
+        (
+            "Why cities are loud",
+            None,
+            "videos-thumbnail.png",
+            "thumbnail/thumb.png",
+        ),
+        (
+            "How a lens is ground",
+            Some("Upload"),
+            "videos-posted.png",
+            "https://youtu.be/abc123",
+        ),
     ] {
         click(&mut h, title);
+        if let Some(step) = step {
+            until(&mut h, step, |h| shows(h, step));
+            click(&mut h, step);
+        }
         until(&mut h, ready, |h| {
             h.query_by_label_contains(ready).is_some()
         });
