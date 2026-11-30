@@ -15,8 +15,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_av_foundation::{
-    AVAssetImageGenerator, AVPlayer, AVPlayerItem, AVPlayerItemStatus, AVPlayerItemVideoOutput,
-    AVURLAsset,
+    AVAssetImageGenerator, AVAssetReferenceRestrictions, AVPlayer, AVPlayerItem,
+    AVPlayerItemStatus, AVPlayerItemVideoOutput, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
 };
 use objc2_core_graphics::CGContext;
 use objc2_core_media::{CMTime, CMTimeFlags, kCMTimeZero};
@@ -47,7 +47,7 @@ impl Player {
         if !path.is_file() {
             return Err(format!("no file at {}", path.display()));
         }
-        let url = file_url(path);
+        let asset = local_asset(path);
         // SAFETY: the dictionary's key is CoreVideo's pixel-format key, which
         // is toll-free bridged to NSString, and its value is an NSNumber.
         unsafe {
@@ -59,7 +59,7 @@ impl Player {
                 AVPlayerItemVideoOutput::alloc(),
                 Some(&settings),
             );
-            let item = AVPlayerItem::playerItemWithURL(&url, mtm);
+            let item = AVPlayerItem::playerItemWithAsset(&asset, mtm);
             item.addOutput(&output);
             let player = AVPlayer::playerWithPlayerItem(Some(&item), mtm);
             Ok(Self {
@@ -209,7 +209,7 @@ pub fn thumbnail(path: &Path, max: f64) -> Result<ColorImage, String> {
     // SAFETY: AVAssetImageGenerator may be used from any thread; a null
     // actual-time pointer is allowed.
     let image = unsafe {
-        let asset = AVURLAsset::URLAssetWithURL_options(&file_url(path), None);
+        let asset = local_asset(path);
         let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
         generator.setAppliesPreferredTrackTransform(true);
         generator.setMaximumSize(NSSize::new(max, max));
@@ -236,8 +236,18 @@ pub fn thumbnail(path: &Path, max: f64) -> Result<ColorImage, String> {
     .ok_or_else(|| format!("empty first frame in {}", path.display()))
 }
 
-fn file_url(path: &Path) -> Retained<NSURL> {
-    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+/// The file as an asset that may not follow a reference to any other file
+/// or URL, so a reference movie or playlist can't reach the network.
+fn local_asset(path: &Path) -> Retained<AVURLAsset> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let forbid = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
+    let value: &AnyObject = &forbid;
+    // SAFETY: the key is AVFoundation's constant and its documented value
+    // type is an NSNumber of AVAssetReferenceRestrictions.
+    unsafe {
+        let options = NSDictionary::from_slices(&[AVURLAssetReferenceRestrictionsKey], &[value]);
+        AVURLAsset::URLAssetWithURL_options(&url, Some(&options))
+    }
 }
 
 fn seconds(time: CMTime) -> Option<f64> {

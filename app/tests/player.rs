@@ -23,7 +23,8 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     plays_seeks_to_two_seconds_and_reads_a_frame(mtm);
     plays_audio_through_the_same_player(mtm);
-    println!("player: 2 passed");
+    reports_a_file_that_is_not_media(mtm);
+    println!("player: 3 passed");
 }
 
 fn plays_seeks_to_two_seconds_and_reads_a_frame(mtm: MainThreadMarker) {
@@ -69,6 +70,15 @@ fn plays_audio_through_the_same_player(mtm: MainThreadMarker) {
     assert!(player.frame().is_none());
     assert!(player.error().is_none());
     assert!(Player::open(Path::new("/nowhere/clip.mp4"), mtm).is_err());
+}
+
+fn reports_a_file_that_is_not_media(mtm: MainThreadMarker) {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    std::fs::write(&clip, "not a video, just text\n").unwrap();
+    let player = Player::open(&clip, mtm).unwrap();
+    let error = wait_for(|| player.error());
+    assert!(!error.is_empty());
 }
 
 fn ffmpeg(args: &str, out: &Path) {
