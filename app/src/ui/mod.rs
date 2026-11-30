@@ -2,6 +2,7 @@
 //! toasts. Pages call operations only through [`backend`].
 
 pub mod backend;
+pub mod keys;
 pub mod theme;
 
 mod activity;
@@ -71,6 +72,10 @@ pub struct App {
     pub sf_pro: bool,
     /// Opens a file on this Mac. Tests put their own in.
     pub open_file: fn(&Path) -> Result<(), String>,
+    /// Registers the clip keys with macOS: [`keys::register`] in the
+    /// window, [`keys::pretend`] until [`run`] puts it in, so tests never
+    /// take the keys.
+    pub register_keys: keys::Register,
 }
 
 impl App {
@@ -87,6 +92,7 @@ impl App {
             poll_failed: HashMap::new(),
             sf_pro: theme::apply(ctx),
             open_file,
+            register_keys: keys::pretend,
         }
     }
 
@@ -103,6 +109,7 @@ impl App {
         let errors = std::mem::take(&mut backend::pages(ctx).lock().unwrap().errors);
         errors.into_iter().for_each(|e| self.toast(e));
         self.poll(ctx);
+        keys::sync(ctx, self.register_keys);
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
             ctx.content_rect(),
             0.0,
@@ -357,7 +364,12 @@ pub fn run() -> ExitCode {
     let opened = eframe::run_native(
         "mockingbird-studio",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, backend::window)))),
+        Box::new(|cc| {
+            let mut app = App::new(&cc.egui_ctx, backend::window);
+            app.register_keys = keys::register;
+            keys::listen(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     );
     match opened {
         Ok(()) => ExitCode::SUCCESS,

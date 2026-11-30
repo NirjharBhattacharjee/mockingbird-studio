@@ -11,7 +11,7 @@ use eframe::egui::Key;
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use mockingbird_studio::ui::{App, PAGES, Page, backend, settings, stream};
+use mockingbird_studio::ui::{App, PAGES, Page, backend, keys, settings, stream};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
 
@@ -334,6 +334,89 @@ fn go_live_beside_an_upload_says_so_in_plain_words() {
         )
         .is_some()
     });
+}
+
+fn keys_on(h: &Harness<App>) -> bool {
+    keys::with(&h.ctx, |k| !k.on.is_empty())
+}
+
+fn keys_off(h: &Harness<App>) -> Option<String> {
+    keys::with(&h.ctx, |k| k.off.clone())
+}
+
+#[test]
+fn a_stale_live_file_registers_no_keys() {
+    let _one = setup();
+    // A live file that names no project.
+    fs::write(home().join("live"), "").unwrap();
+    let mut h = open(obs_check_up);
+    until(&mut h, "the keys off", |h| keys_off(h).is_some());
+    assert!(!keys_on(&h));
+    let off = keys_off(&h).unwrap();
+    assert!(
+        off.starts_with("the live file names no project. Remove "),
+        "{off}"
+    );
+    assert!(off.ends_with("/live."), "{off}");
+    h.get_by_label_contains("Clip keys off:");
+    fs::remove_file(home().join("live")).unwrap();
+    // A live stream's keys, then its folder gone.
+    let dir = planned(json!([]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    until(&mut h, "the keys on", keys_on);
+    h.get_by_label("Clip keys on: ⌃⌥1 ⌃⌥3 ⌃⌥5");
+    fs::remove_dir_all(&dir).unwrap();
+    until(&mut h, "the keys off", |h| !keys_on(h));
+    assert!(keys_off(&h).unwrap().contains("which has no project.toml"));
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+fn refused(_: &[global_hotkey::hotkey::HotKey]) -> Result<(), String> {
+    Err("macOS refused the clip keys: taken".into())
+}
+
+#[test]
+fn keys_macos_refuses_are_said_on_the_stream_page() {
+    let _one = setup();
+    let mut h = open(obs_check_up);
+    h.state_mut().register_keys = refused;
+    let dir = planned(json!([]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    until(&mut h, "the stream live", live);
+    until(&mut h, "the refusal", |h| {
+        h.query_by_label("Clip keys off: macOS refused the clip keys: taken")
+            .is_some()
+    });
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+fn mark_fails(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "mark" => Err("OBS fell over".into()),
+        _ => obs_check_up(name, args),
+    }
+}
+
+#[test]
+fn a_key_press_marks_via_the_window_and_a_failed_one_is_shown() {
+    let _one = setup();
+    let dir = planned(json!([]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(obs_check_up);
+    until(&mut h, "the keys on", keys_on);
+    keys::press(&h.ctx, 5);
+    until(&mut h, "the mark", |_| toml().contains("minutes = 5"));
+    assert!(toml().contains("via = \"window\""), "{}", toml());
+    drop(h);
+    let mut h = open(mark_fails);
+    until(&mut h, "the keys on", keys_on);
+    keys::press(&h.ctx, 3);
+    until(&mut h, "the failure on the page", |h| {
+        h.query_by_label("The 3 minute key didn't mark: OBS fell over")
+            .is_some()
+    });
+    assert!(h.state().toasts.iter().any(|(t, _)| t == "OBS fell over"));
+    fs::remove_file(home().join("live")).unwrap();
 }
 
 fn slow_obs(name: &str, args: &Value) -> Result<Value, String> {

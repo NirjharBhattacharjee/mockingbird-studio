@@ -13,6 +13,7 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use super::backend::{self, Backend, page};
+use super::keys;
 use super::settings::{self, MINUTES};
 use super::theme;
 
@@ -56,6 +57,8 @@ pub struct State {
     /// The live file names a folder with no project in it: the folder, and
     /// core's words for it.
     pub stale: Option<(String, String)>,
+    /// The live file names no project: core's words for it.
+    nameless: Option<String>,
     /// A `plan_set` is on its way. The next waits for it.
     saving: bool,
     /// The plan changed while a save was on its way: save again after.
@@ -109,6 +112,19 @@ impl State {
 
     pub fn live(&self) -> bool {
         self.view["live"]["state"] == "live"
+    }
+
+    /// Whether the clip keys go on: Ok while the stream found is live,
+    /// `Err(None)` when no stream is live, and why not when the live file
+    /// names a folder with no project, or no project at all.
+    pub fn keys(&self) -> Result<(), Option<String>> {
+        if let Some((_, why)) = &self.stale {
+            return Err(Some(why.clone()));
+        }
+        if let Some(why) = &self.nameless {
+            return Err(Some(why.clone()));
+        }
+        if self.live() { Ok(()) } else { Err(None) }
     }
 
     fn started(&self) -> i64 {
@@ -198,9 +214,10 @@ impl State {
     }
 
     /// `stream_status` every 2 seconds whatever page shows, for the pill.
+    /// It runs while the window is minimised too: the clip keys register
+    /// and drop through it.
     fn poll(&mut self, ctx: &Context, b: &Backend) {
-        let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
-        if !self.polling && !minimised && self.polled.is_none_or(|t| t.elapsed() >= POLL) {
+        if !self.polling && self.polled.is_none_or(|t| t.elapsed() >= POLL) {
             self.polled = Some(Instant::now());
             self.polling = true;
             b.quiet("stream_status", json!({}), "poll");
@@ -321,6 +338,17 @@ impl State {
         self.stale = v["stale"]
             .as_str()
             .map(|d| (d.into(), v["error"].as_str().unwrap_or_default().into()));
+        // Core's `held` says the live file's path, in words about jobs.
+        self.nameless = v["held"]
+            .as_str()
+            .filter(|_| v["project"].is_null() && self.stale.is_none())
+            .map(|held| {
+                let file = held
+                    .strip_prefix("jobs wait while ")
+                    .and_then(|r| r.split_once(" exists"))
+                    .map_or("the live file", |(f, _)| f);
+                format!("the live file names no project. Remove {file}.")
+            });
         if v["project"].is_string() {
             self.show(v);
         } else if let Some((dir, _)) = &self.stale {
@@ -522,6 +550,11 @@ fn plan(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         ))
         .color(theme::DIM),
     );
+    // The stale folder is said above already.
+    if let Some(why) = keys::with(ctx, |k| k.off.clone()).filter(|_| s.stale.is_none()) {
+        let text = RichText::new(format!("Clip keys off: {why}")).color(theme::WARN);
+        ui.add(Label::new(text).wrap());
+    }
     ui.add_space(16.0);
     ui.horizontal(|ui| {
         let ready = !s.going_live && (!new || !folder.is_empty());
@@ -593,6 +626,21 @@ fn live(s: &mut State, b: &Backend, ui: &mut Ui) {
     });
     if let Some(w) = warning {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
+    let (on, off, failed) = keys::with(ui.ctx(), |k| {
+        (k.on.clone(), k.off.clone(), k.failed.clone())
+    });
+    let line = match (on.is_empty(), off) {
+        (false, _) => {
+            let chips: Vec<String> = on.iter().map(|(_, t)| settings::chip(t)).collect();
+            RichText::new(format!("Clip keys on: {}", chips.join(" "))).color(theme::DIM)
+        }
+        (true, Some(why)) => RichText::new(format!("Clip keys off: {why}")).color(theme::WARN),
+        (true, None) => RichText::new("Clip keys off").color(theme::DIM),
+    };
+    ui.add(Label::new(line).wrap());
+    if let Some(e) = failed {
+        ui.add(Label::new(RichText::new(e).color(theme::WARN)).wrap());
     }
     ui.add_space(8.0);
     ui.columns(3, |c| {
