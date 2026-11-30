@@ -14,7 +14,7 @@ use eframe::egui::{
 use serde_json::{Value, json};
 use studio_core::project::Note;
 
-use super::backend::{Page, page};
+use super::backend::{self, Page, page};
 use super::theme;
 use super::timeline::{self, Marks, Playhead};
 use crate::media::player;
@@ -36,6 +36,8 @@ pub struct Review {
     /// The Send back sheet's overall note, while the sheet is open.
     sheet: Option<String>,
     asked: Option<Instant>,
+    /// The pass the page was last drawn on.
+    seen: Option<u64>,
     waiting: bool,
     /// The stream the `status` in flight is about, so a reply for a stream
     /// left meanwhile is dropped.
@@ -65,14 +67,15 @@ pub fn show(ui: &mut Ui) {
         state.take(r.to, r.result);
     }
     let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
-    let due = state.asked.is_none_or(|t| t.elapsed() >= REFRESH);
+    let opened = backend::opened(&mut state.seen, ui.ctx());
+    let due = opened || state.asked.is_none_or(|t| t.elapsed() >= REFRESH);
     if due && !state.waiting && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = true;
         state.asked_for = state.open.clone();
         match &state.open {
-            Some(p) => backend.send("status", json!({"project": p}), "status"),
-            None => backend.send("projects", json!({}), "projects"),
+            Some(p) => backend.load("status", json!({"project": p}), "status", opened),
+            None => backend.load("projects", json!({}), "projects", opened),
         }
     }
     ui.ctx().request_repaint_after(REFRESH);

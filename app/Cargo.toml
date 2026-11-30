@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 studio-core = { path = "../core" }
 serde_json = "1"
+jiff = "1"
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-global-shortcut = "2"
 # The egui window (M7). Tauri goes in M7-9.
