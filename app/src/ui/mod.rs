@@ -1,0 +1,283 @@
+//! The window: the sidebar, the page showing, the 2-second poll and the
+//! toasts. Pages call operations only through [`backend`].
+
+pub mod backend;
+pub mod theme;
+
+mod activity;
+mod ideas;
+mod review;
+mod settings;
+mod stream;
+mod videos;
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Button, CentralPanel, Context, Frame, Label, Layout, RichText, Sense,
+    SidePanel, Stroke, ViewportBuilder,
+};
+use serde_json::{Value, json};
+
+use backend::{Backend, Dispatch, Reply};
+
+const POLL: Duration = Duration::from_secs(2);
+const TOAST: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Stream,
+    Clips,
+    Videos,
+    Ideas,
+    Activity,
+    Settings,
+}
+
+/// The sidebar's entries: the page, its icon and its name. The button's
+/// label is `"{icon}  {name}"`, followed by the count when there is one.
+pub const PAGES: [(Page, &str, &str); 6] = [
+    (Page::Stream, "⏺", "Stream"),
+    (Page::Clips, "▣", "Clips"),
+    (Page::Videos, "▶", "Videos"),
+    (Page::Ideas, "💡", "Ideas"),
+    (Page::Activity, "≡", "Activity"),
+    (Page::Settings, "⚙", "Settings"),
+];
+
+pub struct App {
+    pub page: Page,
+    backend: Backend,
+    /// Streams whose `clips` step is waiting for you, from the poll.
+    pub clips: usize,
+    /// Running jobs, from the poll.
+    pub running: usize,
+    /// Errors on screen, each with when it came in.
+    pub toasts: Vec<(String, Instant)>,
+    /// Calls sent with [`Self::send`] that haven't answered yet.
+    pub working: usize,
+    last_poll: Option<Instant>,
+    /// Poll replies still to come.
+    polling: usize,
+    /// Whether SF Pro loaded, or egui's own font stands in.
+    pub sf_pro: bool,
+}
+
+impl App {
+    pub fn new(ctx: &Context, dispatch: Dispatch) -> Self {
+        Self {
+            page: Page::Stream,
+            backend: Backend::new(ctx.clone(), dispatch),
+            clips: 0,
+            running: 0,
+            toasts: Vec::new(),
+            working: 0,
+            last_poll: None,
+            polling: 0,
+            sf_pro: theme::apply(ctx),
+        }
+    }
+
+    /// Runs `op` off the UI thread. A refusal comes back as a toast.
+    pub fn send(&mut self, op: &str, args: Value) {
+        self.working += 1;
+        self.backend.send(op, args, "page");
+    }
+
+    pub fn ui(&mut self, ctx: &Context) {
+        for reply in self.backend.replies() {
+            self.take(reply);
+        }
+        self.poll(ctx);
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.content_rect(),
+            0.0,
+            theme::APP,
+        );
+        self.sidebar(ctx);
+        CentralPanel::default()
+            .frame(Frame::new().fill(theme::APP).inner_margin(24))
+            .show(ctx, |ui| match self.page {
+                Page::Stream => stream::show(ui),
+                Page::Clips => review::show(ui),
+                Page::Videos => videos::show(ui),
+                Page::Ideas => ideas::show(ui),
+                Page::Activity => activity::show(ui),
+                Page::Settings => settings::show(ui),
+            });
+        self.toasts(ctx);
+    }
+
+    fn take(&mut self, reply: Reply) {
+        match reply.to {
+            "projects" | "jobs" => self.polling -= 1,
+            _ => self.working -= 1,
+        }
+        let value = match reply.result {
+            Ok(v) => v,
+            Err(e) => return self.toast(e),
+        };
+        let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
+        match reply.to {
+            "projects" => {
+                self.clips = list("projects")
+                    .iter()
+                    .filter(|p| {
+                        p["steps"].as_array().is_some_and(|steps| {
+                            steps
+                                .iter()
+                                .any(|s| s["id"] == "clips" && s["state"] == "review")
+                        })
+                    })
+                    .count();
+            }
+            "jobs" => {
+                self.running = list("jobs")
+                    .iter()
+                    .filter(|j| j["state"] == "running")
+                    .count()
+            }
+            _ => {}
+        }
+    }
+
+    /// `projects` and `jobs` every 2 seconds while the window isn't
+    /// minimised. A poll waits for the last one to answer.
+    fn poll(&mut self, ctx: &Context) {
+        if self.polling > 0 || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            return;
+        }
+        if let Some(wait) = self.last_poll.and_then(|t| POLL.checked_sub(t.elapsed())) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        self.last_poll = Some(Instant::now());
+        self.polling = 2;
+        self.backend.send("projects", json!({}), "projects");
+        self.backend.send("jobs", json!({}), "jobs");
+        ctx.request_repaint_after(POLL);
+    }
+
+    fn toast(&mut self, text: String) {
+        // The poll can fail the same way every 2 seconds: show it once.
+        self.toasts.retain(|(t, _)| *t != text);
+        self.toasts.push((text, Instant::now()));
+    }
+
+    fn sidebar(&mut self, ctx: &Context) {
+        SidePanel::left("sidebar")
+            .exact_width(208.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(16)
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").color(theme::ACCENT));
+                    ui.label(RichText::new("mockingbird").text_style(theme::section()));
+                });
+                ui.add_space(16.0);
+                for &(page, _, _) in &PAGES[..2] {
+                    self.entry(ui, page);
+                }
+                ui.separator();
+                for &(page, _, _) in &PAGES[2..5] {
+                    self.entry(ui, page);
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    // M7-3b fills these in.
+                    ui.label(RichText::new("Agent  —").color(theme::DIM));
+                    ui.label(RichText::new("OBS  —").color(theme::DIM));
+                    if self.working > 0 {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Working…").color(theme::DIM));
+                        });
+                    }
+                    ui.add_space(8.0);
+                    self.entry(ui, Page::Settings);
+                });
+            });
+    }
+
+    fn entry(&mut self, ui: &mut egui::Ui, page: Page) {
+        let (_, icon, name) = PAGES.iter().find(|p| p.0 == page).unwrap();
+        let count = match page {
+            Page::Clips => self.clips,
+            Page::Activity => self.running,
+            _ => 0,
+        };
+        let mut button = Button::selectable(self.page == page, format!("{icon}  {name}"))
+            .min_size(egui::vec2(ui.available_width(), 32.0));
+        if count > 0 {
+            button = button.right_text(RichText::new(count.to_string()).color(theme::ACCENT));
+        }
+        if ui.add(button).clicked() {
+            self.page = page;
+        }
+    }
+
+    fn toasts(&mut self, ctx: &Context) {
+        self.toasts.retain(|(_, at)| at.elapsed() < TOAST);
+        let Some(oldest) = self.toasts.first().map(|t| t.1) else {
+            return;
+        };
+        ctx.request_repaint_after(TOAST.saturating_sub(oldest.elapsed()));
+        let mut gone = None;
+        egui::Area::new("toasts".into())
+            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .show(ctx, |ui| {
+                for (i, (text, _)) in self.toasts.iter().enumerate() {
+                    Frame::new()
+                        .fill(theme::RAISED)
+                        .stroke(Stroke::new(1.0, theme::LIVE))
+                        .corner_radius(8)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            let label = Label::new(text.as_str()).sense(Sense::click());
+                            if ui.add(label).on_hover_text("Click to close").clicked() {
+                                gone = Some(i);
+                            }
+                        });
+                }
+            });
+        if let Some(i) = gone {
+            self.toasts.remove(i);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+}
+
+/// Opens the window and returns when it's closed.
+pub fn run() -> ExitCode {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("mockingbird studio")
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    let opened = eframe::run_native(
+        "mockingbird-studio",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, backend::window)))),
+    );
+    match opened {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("can't open the window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

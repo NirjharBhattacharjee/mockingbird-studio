@@ -18,6 +18,8 @@ fn main() -> ExitCode {
         Some("prep") => return studio_core::prep::run(&args[1..]),
         Some("render") => return studio_core::render::run(&args[1..]),
         Some("youtube-upload") => return studio_core::upload::run(&args[1..]),
+        // The egui window. M7-9 makes it the default and removes Tauri.
+        Some("window") => return mockingbird_studio::ui::run(),
         Some(_) => return studio_core::cli::run(&args),
         None => {}
     }
