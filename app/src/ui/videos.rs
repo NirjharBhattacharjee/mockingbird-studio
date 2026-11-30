@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -30,7 +30,8 @@ const SIDE: f32 = 280.0;
 thread_local! {
     /// The PDF showing, kept off the page state because PDFKit's document
     /// isn't `Send`.
-    static PDF: RefCell<Option<(PathBuf, Result<Pdf, String>)>> = const { RefCell::new(None) };
+    /// Keyed `path|round`, like the images, so a new version reloads.
+    static PDF: RefCell<Option<(String, Result<Pdf, String>)>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -42,13 +43,17 @@ pub struct Videos {
     status: Value,
     step: Option<String>,
     file: Option<String>,
-    /// The last `round_text` reply, and the `(step, path, round)` asked for.
+    /// The last `round_text` reply, and the `(project, step, path, round)`
+    /// asked for. A failed ask waits until `text_failed` is `REFRESH` old.
     text: Value,
-    text_asked: Option<(String, String, u64)>,
+    text_asked: Option<(String, String, String, u64)>,
+    text_failed: Option<Instant>,
     playhead: Playhead,
     marks: Marks,
-    /// A note on a file with no timeline, being typed.
+    /// A note on a file with no timeline, being typed, and whether its
+    /// `note_add` is in flight.
     note: String,
+    noting: bool,
     /// The Send back sheet's overall note, while the sheet is open.
     sheet: Option<String>,
     add: Option<Add>,
@@ -156,6 +161,11 @@ impl Videos {
         match to {
             "status" | "projects" => self.waiting = false,
             "approve" | "redo" => self.deciding = false,
+            "note_add" => self.noting = false,
+            "round_text" if result.is_err() => {
+                self.text_asked = None;
+                self.text_failed = Some(Instant::now());
+            }
             "project_new" | "project_add" => {
                 if let Some(a) = &mut self.add {
                     a.sending = false;
@@ -168,7 +178,16 @@ impl Videos {
             "projects" => self.list = v["projects"].as_array().cloned().unwrap_or_default(),
             "status" if self.asked_for == self.open => self.status = v,
             "status" => self.asked = None,
-            "round_text" => self.text = v,
+            "round_text" => {
+                // ponytail: the reply doesn't name its project, so it's
+                // stamped with the newest ask. Two asks for the same step,
+                // path and round in two projects, answered out of order,
+                // would mix up; echo the project from core if that matters.
+                if let Some((project, ..)) = &self.text_asked {
+                    self.text = v;
+                    self.text["project"] = json!(project);
+                }
+            }
             "note_add" => {
                 if self.file.as_deref() == v["path"].as_str() {
                     self.marks.clear();
@@ -248,11 +267,7 @@ impl Videos {
                         let open = Button::new(RichText::new(&title).text_style(theme::section()))
                             .frame(false);
                         if ui.add(open).clicked() {
-                            self.open = Some(folder.clone());
-                            self.status = Value::Null;
-                            self.step = None;
-                            self.file = None;
-                            self.asked = None;
+                            self.open_project(Some(folder.clone()));
                         }
                         let steps = p["steps"].as_array().cloned().unwrap_or_default();
                         let waiting = steps.iter().find(|s| s["state"] == "review");
@@ -380,6 +395,25 @@ impl Videos {
         }
     }
 
+    /// Open a project's page, or go back to the list, forgetting the last
+    /// project's step, file, note and text.
+    fn open_project(&mut self, project: Option<String>) {
+        self.open = project;
+        self.status = Value::Null;
+        self.step = None;
+        self.file = None;
+        self.note.clear();
+        self.text = Value::Null;
+        self.text_asked = None;
+        self.asked = None;
+    }
+
+    /// Show another file; a half-typed note was about the old one.
+    fn pick_file(&mut self, file: Option<String>) {
+        self.file = file;
+        self.note.clear();
+    }
+
     fn steps(&self) -> Vec<Value> {
         self.status["steps"].as_array().cloned().unwrap_or_default()
     }
@@ -388,8 +422,7 @@ impl Videos {
         ui.horizontal(|ui| {
             if ui.button("← Videos").clicked() {
                 timeline::stop();
-                self.open = None;
-                self.asked = None;
+                self.open_project(None);
             }
             ui.heading(text(&self.status["title"]));
             ui.label(RichText::new(text(&self.status["workflow"])).color(theme::DIM));
@@ -421,7 +454,7 @@ impl Videos {
                         if ui.add(b).clicked() && sid != id {
                             timeline::stop();
                             self.step = Some(sid);
-                            self.file = None;
+                            self.pick_file(None);
                         }
                         ui.label(RichText::new(word(s)).small().color(theme::DIM));
                         ui.add_space(4.0);
@@ -488,7 +521,7 @@ impl Videos {
         }
         let paths: Vec<String> = outputs.iter().map(|o| text(&o["path"])).collect();
         if !self.file.as_ref().is_some_and(|f| paths.contains(f)) {
-            self.file = paths.first().cloned();
+            self.pick_file(paths.first().cloned());
         }
         let file = self.file.clone().unwrap_or_default();
         ui.add_space(8.0);
@@ -497,7 +530,7 @@ impl Videos {
             for p in &paths {
                 if ui.add(Button::selectable(*p == file, p)).clicked() && *p != file {
                     timeline::stop();
-                    self.file = Some(p.clone());
+                    self.pick_file(Some(p.clone()));
                 }
             }
         });
@@ -689,23 +722,13 @@ impl Videos {
             .inner_margin(12);
         match output["kind"].as_str().unwrap_or_default() {
             "text" => {
-                let want = (step.to_string(), path.clone(), round);
-                let got = self.text["step"] == step
-                    && self.text["path"] == path.as_str()
-                    && self.text["round"] == round;
-                if !got && self.text_asked.as_ref() != Some(&want) {
-                    self.text_asked = Some(want);
-                    send(
-                        "round_text",
-                        json!({"project": project, "step": step, "path": path}),
-                    );
-                }
+                let got = self.round_text(project, step, &path, round, send);
                 box_frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         match got {
-                            true => ui.label(RichText::new(text(&self.text["text"])).monospace()),
-                            false => ui.label(RichText::new("Loading…").color(theme::DIM)),
+                            Some(t) => ui.label(RichText::new(t).monospace()),
+                            None => ui.label(RichText::new("Loading…").color(theme::DIM)),
                         };
                     });
                 });
@@ -733,8 +756,9 @@ impl Videos {
                 }
             }
             "pdf" => PDF.with_borrow_mut(|p| {
-                if p.as_ref().is_none_or(|(at, _)| *at != full) {
-                    *p = Some((full.clone(), Pdf::open(&full)));
+                let key = format!("{}|{round}", full.display());
+                if p.as_ref().is_none_or(|(at, _)| *at != key) {
+                    *p = Some((key, Pdf::open(&full)));
                 }
                 match &mut p.as_mut().unwrap().1 {
                     Ok(pdf) => {
@@ -750,6 +774,39 @@ impl Videos {
                 ui.label(RichText::new(format!("No preview for {path}.")).color(theme::DIM));
             }
         }
+    }
+
+    /// The text of `path` as submitted in `round`, or `None` while it's
+    /// asked for.
+    fn round_text(
+        &mut self,
+        project: &str,
+        step: &str,
+        path: &str,
+        round: u64,
+        send: &mut dyn FnMut(&str, Value),
+    ) -> Option<String> {
+        let t = &self.text;
+        if t["project"] == project && t["step"] == step && t["path"] == path && t["round"] == round
+        {
+            return Some(text(&t["text"]));
+        }
+        let want = (
+            project.to_string(),
+            step.to_string(),
+            path.to_string(),
+            round,
+        );
+        let retry = self.text_failed.is_none_or(|f| f.elapsed() >= REFRESH);
+        if self.text_asked.as_ref() != Some(&want) && retry {
+            self.text_asked = Some(want);
+            self.text_failed = None;
+            send(
+                "round_text",
+                json!({"project": project, "step": step, "path": path}),
+            );
+        }
+        None
     }
 
     /// The step's notes, and a field to add one on the file showing.
@@ -785,9 +842,10 @@ impl Videos {
         .labelled_by(label.id);
         let typed = self.note.trim().to_string();
         if ui
-            .add_enabled(!typed.is_empty(), Button::new("Add a note"))
+            .add_enabled(!typed.is_empty() && !self.noting, Button::new("Add a note"))
             .clicked()
         {
+            self.noting = true;
             send(
                 "note_add",
                 json!({"project": project, "step": step, "text": typed, "path": file}),
@@ -864,4 +922,45 @@ impl Videos {
 
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(text: &str) -> Value {
+        json!({"step": "script", "path": "script.md", "round": 1, "text": text})
+    }
+
+    #[test]
+    fn round_text_is_asked_again_for_another_project() {
+        let mut v = Videos::default();
+        let mut sent = Vec::new();
+        let mut send = |_: &str, a: Value| sent.push(a["project"].clone());
+        v.open_project(Some("A".into()));
+        assert_eq!(v.round_text("A", "script", "script.md", 1, &mut send), None);
+        v.take("round_text", Ok(reply("A's script")));
+        let a = v.round_text("A", "script", "script.md", 1, &mut send);
+        assert_eq!(a.as_deref(), Some("A's script"));
+
+        v.open_project(Some("B".into()));
+        assert_eq!(v.round_text("B", "script", "script.md", 1, &mut send), None);
+        v.take("round_text", Ok(reply("B's script")));
+        let b = v.round_text("B", "script", "script.md", 1, &mut send);
+        assert_eq!(b.as_deref(), Some("B's script"));
+        assert_eq!(sent, [json!("A"), json!("B")]);
+    }
+
+    #[test]
+    fn a_failed_round_text_is_asked_again() {
+        let mut v = Videos::default();
+        let mut sent = 0;
+        let mut send = |_: &str, _: Value| sent += 1;
+        v.round_text("A", "script", "script.md", 1, &mut send);
+        v.take("round_text", Err("busy".into()));
+        assert!(v.text_asked.is_none());
+        v.text_failed = Some(Instant::now() - REFRESH);
+        v.round_text("A", "script", "script.md", 1, &mut send);
+        assert_eq!(sent, 2);
+    }
 }

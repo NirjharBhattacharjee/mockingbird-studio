@@ -285,7 +285,7 @@ The original pipeline, with the same features as the old Projects view.
 - Shorts: Keep / Drop per short, then Post, the same as stream clips.
 - Upload step: the same posting panel.
 - "Your agent is working on it (claimed 4 min ago)" with an Unclaim button
-  when a claim looks stale.
+  once the claim is 30 minutes old.
 
 ### Ideas (was Today)
 
