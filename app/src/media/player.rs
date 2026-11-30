@@ -44,6 +44,7 @@ impl Player {
     /// Opens a video or audio file, paused at the start. AVPlayer is a
     /// main-thread object, hence the marker.
     pub fn open(path: &Path, mtm: MainThreadMarker) -> Result<Self, String> {
+        not_a_playlist(path)?;
         if !path.is_file() {
             return Err(format!("no file at {}", path.display()));
         }
@@ -206,6 +207,7 @@ impl Player {
 
 /// The first frame of a video, at most `max` pixels on its longer side.
 pub fn thumbnail(path: &Path, max: f64) -> Result<ColorImage, String> {
+    not_a_playlist(path)?;
     // SAFETY: AVAssetImageGenerator may be used from any thread; a null
     // actual-time pointer is allowed.
     let image = unsafe {
@@ -236,8 +238,21 @@ pub fn thumbnail(path: &Path, max: f64) -> Result<ColorImage, String> {
     .ok_or_else(|| format!("empty first frame in {}", path.display()))
 }
 
+/// Refuses an HLS playlist: AVFoundation would fetch its segments from
+/// wherever it points, and reference restrictions don't stop that.
+fn not_a_playlist(path: &Path) -> Result<(), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("m3u") {
+        return Err(format!(
+            "{} is a playlist; open the video file itself",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The file as an asset that may not follow a reference to any other file
-/// or URL, so a reference movie or playlist can't reach the network.
+/// or URL, so a reference movie can't reach the network.
 fn local_asset(path: &Path) -> Retained<AVURLAsset> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let forbid = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
@@ -287,4 +302,19 @@ fn bgra_image(buffer: &CVPixelBuffer) -> Option<ColorImage> {
     // SAFETY: locked above.
     unsafe { CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_playlists() {
+        for name in ["live.m3u8", "LIVE.M3U8", "list.m3u", "list.M3u"] {
+            let err = thumbnail(Path::new(name), 160.0).unwrap_err();
+            assert!(err.contains("playlist"), "{name}: {err}");
+        }
+        assert!(not_a_playlist(Path::new("clip.mp4")).is_ok());
+        assert!(not_a_playlist(Path::new("m3u8")).is_ok());
+    }
 }
