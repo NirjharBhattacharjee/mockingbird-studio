@@ -97,6 +97,11 @@ pub struct Output {
     pub rest: toml::Table,
 }
 
+/// A TOML number as seconds, written whole (`10`) or not (`10.5`).
+pub fn seconds(v: &toml::Value) -> Option<f64> {
+    v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -652,7 +657,7 @@ impl Project {
                 .outputs
                 .iter()
                 .find(|o| Some(&o.path) == path.as_ref())
-                .and_then(|o| o.rest.get("duration")?.as_float());
+                .and_then(|o| seconds(o.rest.get("duration")?));
             if let Some(d) = length.filter(|d| to > *d) {
                 return Err(format!("to ({to} s) is past the file's end ({d} s)"));
             }
@@ -1105,6 +1110,32 @@ mod tests {
             assert!(err.contains(says), "{err}");
         }
         assert_eq!(p.next_note, 2);
+    }
+
+    #[test]
+    fn a_whole_number_duration_still_bounds_a_stretch() {
+        let mut p = project();
+        let clip = Output {
+            path: "script/clip.mp4".into(),
+            kind: Kind::Video,
+            rest: toml::Table::from_iter([("duration".to_string(), 10.into())]),
+        };
+        p.submit("script", vec![clip], None, Via::Cli, now())
+            .unwrap();
+        let mut add = |to| {
+            p.note_add(
+                "script",
+                "cut",
+                Some("script/clip.mp4".into()),
+                Some(2.0),
+                Some(to),
+                now(),
+            )
+            .map(|n| n.to)
+        };
+        let err = add(10.5).unwrap_err();
+        assert!(err.contains("past the file's end"), "{err}");
+        assert_eq!(add(10.0), Ok(Some(10.0)));
     }
 
     #[test]
