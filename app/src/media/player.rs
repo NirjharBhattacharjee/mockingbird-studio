@@ -238,8 +238,6 @@ pub fn thumbnail(path: &Path, max: f64) -> Result<ColorImage, String> {
     .ok_or_else(|| format!("empty first frame in {}", path.display()))
 }
 
-/// The file as an asset that may not follow a reference to any other file
-/// or URL, so a reference movie or playlist can't reach the network.
 /// Refuses an HLS playlist: AVFoundation would fetch its segments from
 /// wherever it points, and reference restrictions don't stop that.
 fn not_a_playlist(path: &Path) -> Result<(), String> {
@@ -253,6 +251,8 @@ fn not_a_playlist(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The file as an asset that may not follow a reference to any other file
+/// or URL, so a reference movie can't reach the network.
 fn local_asset(path: &Path) -> Retained<AVURLAsset> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let forbid = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
