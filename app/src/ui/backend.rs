@@ -2,6 +2,7 @@
 //! the browser) never freezes the window. Each call gets its own thread
 //! rather than one shared worker, so a slow call doesn't hold up the poll.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::Context;
@@ -50,7 +51,9 @@ impl Backend {
             self.dispatch,
         );
         std::thread::spawn(move || {
-            let result = dispatch(&op, &args);
+            // A panic still answers, so the window never waits forever.
+            let result = catch_unwind(AssertUnwindSafe(|| dispatch(&op, &args)))
+                .unwrap_or_else(|_| Err(format!("{op} crashed")));
             let _ = tx.send(Reply { to, result });
             ctx.request_repaint();
         });

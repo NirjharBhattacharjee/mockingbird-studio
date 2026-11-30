@@ -348,7 +348,7 @@ app/src/
   keys.rs        global clip keys, ported to the `global-hotkey` crate
   ui/
     mod.rs       App: sidebar, routing, the 2 s poll, toasts
-    backend.rs   one worker thread that runs ops::dispatch off the UI thread
+    backend.rs   a thread per operation, running ops::dispatch off the UI thread
     theme.rs     colours, fonts, spacing
     welcome.rs  stream.rs  review.rs  post.rs  videos.rs
     ideas.rs    activity.rs  settings.rs
@@ -358,15 +358,18 @@ app/src/
     pdf.rs       PDFKit pages rendered to images
 ```
 
-- **Backend.** The UI sends `(op, args, reply_to)` on a channel. A worker
-  thread calls `ops::dispatch(..., Via::Window)` and sends the result back,
-  then calls `ctx.request_repaint()`. A slow op (a sign-in waiting on the
-  browser) never freezes the window. Replies are `serde_json::Value`, read
+- **Backend.** The UI calls `send(op, args, reply_to)`. Each call gets its
+  own thread, which calls `ops::dispatch(..., Via::Window)`, sends the
+  result back on a channel and calls `ctx.request_repaint()`. A slow op (a
+  sign-in waiting on the browser) never freezes the window or holds up the
+  poll. An op that panics comes back as an error. Replies are `serde_json::Value`, read
   into small structs where a page needs them. No second copy of core's
   types.
-- **Polling.** Same as now: `status` (or `stream_status` on the live page)
-  every 2 s while the window is visible, and every 5 s on Activity. No
-  daemon and no file watching.
+- **Polling.** `projects` and `jobs`, for the sidebar's counts, every 2 s.
+  The poll is skipped only while the window is minimised, so it also runs
+  while the window is hidden or covered. Pages add their own: `status` (or
+  `stream_status` on the live page), and every 5 s on Activity. No daemon
+  and no file watching.
 - **Video and audio.** egui has no player, so `media/player.rs` drives
   `AVPlayer` through the `objc2-av-foundation` crates (MIT/Apache).
   `AVPlayerItemVideoOutput` hands BGRA frames to an egui texture each

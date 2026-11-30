@@ -1,6 +1,7 @@
 //! The egui window, driven headless with egui_kittest.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
@@ -121,6 +122,8 @@ fn slow(name: &str, _: &Value) -> Result<Value, String> {
 fn frames_are_drawn_while_a_slow_operation_runs() {
     let mut h = open(slow);
     h.state_mut().send("slow", json!({}));
+    // The first frames lay out fonts and the sidebar; time the ones after.
+    h.run_steps(2);
     for _ in 0..10 {
         let start = Instant::now();
         h.step();
@@ -154,4 +157,51 @@ fn the_counts_come_from_the_poll() {
     h.step();
     h.get_by_label(&format!("{} 1", label("Clips")));
     h.get_by_label(&format!("{} 2", label("Activity")));
+}
+
+fn crashes(name: &str, _: &Value) -> Result<Value, String> {
+    if name == "boom" {
+        panic!("a bug in an operation");
+    }
+    Ok(json!({}))
+}
+
+#[test]
+fn an_operation_that_panics_answers_with_an_error() {
+    let mut h = open(crashes);
+    h.state_mut().send("boom", json!({}));
+    until(&mut h, "the toast", |h| {
+        h.query_by_label("boom crashed").is_some()
+    });
+    assert_eq!(h.state().working, 0);
+}
+
+static JOBS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn jobs_broken(name: &str, _: &Value) -> Result<Value, String> {
+    match name {
+        "jobs" => {
+            JOBS_CALLS.fetch_add(1, Ordering::SeqCst);
+            Err("jobs folder unreadable".into())
+        }
+        _ => Ok(json!({"projects": []})),
+    }
+}
+
+#[test]
+fn a_poll_failing_the_same_way_is_shown_once() {
+    let mut h = open(jobs_broken);
+    until(&mut h, "the toast", |h| {
+        h.query_by_label("jobs folder unreadable").is_some()
+    });
+    // As if it expired or was closed.
+    h.state_mut().toasts.clear();
+    let seen = JOBS_CALLS.load(Ordering::SeqCst);
+    // A poll starts only once the last one's replies are taken, so the
+    // second poll after this means the first one's failure was handled.
+    until(&mut h, "two more polls", |_| {
+        JOBS_CALLS.load(Ordering::SeqCst) > seen + 1
+    });
+    assert!(h.state().toasts.is_empty(), "{:?}", h.state().toasts);
+    assert_eq!(h.state().running, 0);
 }

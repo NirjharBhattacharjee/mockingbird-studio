@@ -11,6 +11,7 @@ mod settings;
 mod stream;
 mod videos;
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,9 @@ pub struct App {
     last_poll: Option<Instant>,
     /// Poll replies still to come.
     polling: usize,
+    /// Each poll op's failure already shown, so the same one isn't shown
+    /// again every 2 seconds. A good reply clears it.
+    poll_failed: HashMap<&'static str, String>,
     /// Whether SF Pro loaded, or egui's own font stands in.
     pub sf_pro: bool,
 }
@@ -75,6 +79,7 @@ impl App {
             working: 0,
             last_poll: None,
             polling: 0,
+            poll_failed: HashMap::new(),
             sf_pro: theme::apply(ctx),
         }
     }
@@ -110,34 +115,50 @@ impl App {
     }
 
     fn take(&mut self, reply: Reply) {
-        match reply.to {
-            "projects" | "jobs" => self.polling -= 1,
-            _ => self.working -= 1,
+        let poll = matches!(reply.to, "projects" | "jobs");
+        if poll {
+            self.polling -= 1;
+        } else {
+            self.working -= 1;
         }
         let value = match reply.result {
             Ok(v) => v,
+            Err(e) if poll => {
+                self.count(reply.to, 0);
+                if self.poll_failed.get(reply.to) != Some(&e) {
+                    self.poll_failed.insert(reply.to, e.clone());
+                    self.toast(e);
+                }
+                return;
+            }
             Err(e) => return self.toast(e),
         };
+        self.poll_failed.remove(reply.to);
         let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
-        match reply.to {
-            "projects" => {
-                self.clips = list("projects")
-                    .iter()
-                    .filter(|p| {
-                        p["steps"].as_array().is_some_and(|steps| {
-                            steps
-                                .iter()
-                                .any(|s| s["id"] == "clips" && s["state"] == "review")
-                        })
+        let count = match reply.to {
+            "projects" => list("projects")
+                .iter()
+                .filter(|p| {
+                    p["steps"].as_array().is_some_and(|steps| {
+                        steps
+                            .iter()
+                            .any(|s| s["id"] == "clips" && s["state"] == "review")
                     })
-                    .count();
-            }
-            "jobs" => {
-                self.running = list("jobs")
-                    .iter()
-                    .filter(|j| j["state"] == "running")
-                    .count()
-            }
+                })
+                .count(),
+            "jobs" => list("jobs")
+                .iter()
+                .filter(|j| j["state"] == "running")
+                .count(),
+            _ => return,
+        };
+        self.count(reply.to, count);
+    }
+
+    fn count(&mut self, op: &str, n: usize) {
+        match op {
+            "projects" => self.clips = n,
+            "jobs" => self.running = n,
             _ => {}
         }
     }
@@ -159,10 +180,11 @@ impl App {
         ctx.request_repaint_after(POLL);
     }
 
+    /// Shows `text`, unless it's showing already: then it keeps its time.
     fn toast(&mut self, text: String) {
-        // The poll can fail the same way every 2 seconds: show it once.
-        self.toasts.retain(|(t, _)| *t != text);
-        self.toasts.push((text, Instant::now()));
+        if !self.toasts.iter().any(|(t, _)| *t == text) {
+            self.toasts.push((text, Instant::now()));
+        }
     }
 
     fn sidebar(&mut self, ctx: &Context) {
