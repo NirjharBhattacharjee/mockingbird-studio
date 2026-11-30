@@ -29,7 +29,6 @@ pub struct Activity {
     stop: Option<Job>,
     /// Jobs asked to stop that haven't yet.
     stopping: HashSet<String>,
-    said: Option<String>,
 }
 
 pub fn show(ui: &mut Ui) {
@@ -44,8 +43,9 @@ pub fn show(ui: &mut Ui) {
             backend.send("job", json!({"id": id}), "job");
         }
     }
+    let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
     let due = state.asked.is_none_or(|t| t.elapsed() >= POLL);
-    if due && !state.waiting {
+    if due && !state.waiting && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = true;
         backend.send("jobs", json!({}), "jobs");
@@ -60,10 +60,8 @@ impl Activity {
         if to == "jobs" {
             self.waiting = false;
         }
-        let v = match result {
-            Ok(v) => v,
-            Err(e) => return self.said = Some(e),
-        };
+        // A refusal is already a toast (see [`page`]).
+        let Ok(v) = result else { return };
         match to {
             "jobs" => {
                 let mut jobs: Vec<Job> = v["jobs"]
@@ -115,9 +113,6 @@ impl Activity {
         }
         ui.heading("Activity");
         self.banner(ui);
-        if let Some(said) = &self.said {
-            ui.label(RichText::new(said).color(theme::WARN));
-        }
         ui.columns(2, |c| {
             ScrollArea::vertical()
                 .id_salt("jobs")

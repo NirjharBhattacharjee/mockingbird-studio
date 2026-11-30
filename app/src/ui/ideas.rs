@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, Frame, Id, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui};
+use eframe::egui::{Button, Context, Frame, Id, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui};
 use serde_json::{Value, json};
 use studio_core::scan::Scan;
 
-use super::backend::{Page, page};
+use super::backend::{Page, page, pages};
 use super::theme;
 
 /// The scheduled scan or the agent can change a shortlist while it's open.
@@ -27,8 +27,8 @@ pub struct Ideas {
     /// Replies to the last refresh still to come.
     waiting: usize,
     scanning: bool,
-    /// What the last action said: an error, or what it made.
-    said: Option<String>,
+    /// The folder the last "Make a video" made.
+    made: Option<String>,
     pick: Option<Pick>,
 }
 
@@ -47,10 +47,11 @@ pub fn show(ui: &mut Ui) {
     let mut page = page.lock().unwrap();
     let Page { backend, state } = &mut *page;
     for r in backend.replies() {
-        state.take(r.to, r.result);
+        state.take(r.to, r.result, ui.ctx());
     }
+    let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
     let due = state.asked.is_none_or(|t| t.elapsed() >= REFRESH);
-    if due && state.waiting == 0 {
+    if due && state.waiting == 0 && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = 3;
         for op in ["niches", "topics", "projects"] {
@@ -63,20 +64,17 @@ pub fn show(ui: &mut Ui) {
 }
 
 impl Ideas {
-    fn take(&mut self, to: &str, result: Result<Value, String>) {
+    /// A refusal is already a toast (see [`page`]).
+    fn take(&mut self, to: &str, result: Result<Value, String>, ctx: &Context) {
         if matches!(to, "niches" | "topics" | "projects") {
             self.waiting -= 1;
         }
-        let v = match result {
-            Ok(v) => v,
-            Err(e) => {
-                if to == "topic_pick" {
-                    self.pick = None;
-                }
-                self.scanning &= to != "scan";
-                self.said = Some(e);
-                return;
+        let Ok(v) = result else {
+            if to == "topic_pick" {
+                self.pick = None;
             }
+            self.scanning &= to != "scan";
+            return;
         };
         let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
         match to {
@@ -103,16 +101,17 @@ impl Ideas {
             }
             "scan" => {
                 self.scanning = false;
-                let errors: Vec<_> = list("errors")
+                // A niche that couldn't be scanned: the others still were.
+                let errors = list("errors")
                     .iter()
                     .map(|e| format!("{}: {}", text(&e["niche"]), text(&e["error"])))
-                    .collect();
-                self.said = (!errors.is_empty()).then(|| errors.join("\n"));
+                    .collect::<Vec<_>>();
+                pages(ctx).lock().unwrap().errors.extend(errors);
                 self.asked = None;
             }
             "topic_pick" => {
                 self.pick = None;
-                self.said = Some(format!(
+                self.made = Some(format!(
                     "Made the video in {}. It's under Videos.",
                     text(&v["project"])
                 ));
@@ -141,7 +140,7 @@ impl Ideas {
             };
             if ui.add_enabled(!self.scanning, Button::new(label)).clicked() {
                 self.scanning = true;
-                self.said = None;
+                self.made = None;
                 send("scan", json!({}), "scan");
             }
             ui.label(
@@ -149,8 +148,8 @@ impl Ideas {
                     .color(theme::DIM),
             );
         });
-        if let Some(said) = &self.said {
-            ui.label(RichText::new(said).color(theme::WARN));
+        if let Some(made) = &self.made {
+            ui.label(RichText::new(made).color(theme::READY));
         }
         ui.add_space(8.0);
         ScrollArea::vertical().show(ui, |ui| {
@@ -277,6 +276,7 @@ impl Ideas {
                     .clicked()
                 {
                     p.sending = true;
+                    self.made = None;
                     let args = json!({"niche": p.niche, "day": p.day, "topic": p.topic, "dir": p.dir.trim()});
                     send("topic_pick", args, "topic_pick");
                 }

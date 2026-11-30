@@ -232,6 +232,23 @@ fn ideas_with_no_niche_says_to_add_one() {
     assert!(h.query_by_label("Scan now").is_none());
 }
 
+fn niches_broken(name: &str, _: &Value) -> Result<Value, String> {
+    match name {
+        "niches" => Err("config.toml can't be read".into()),
+        _ => Ok(json!({"scans": [], "errors": [], "projects": [], "jobs": []})),
+    }
+}
+
+#[test]
+fn a_page_refusal_is_a_toast_even_on_the_empty_state() {
+    let mut h = open(niches_broken);
+    h.get_by_label(&label("Ideas")).click();
+    until(&mut h, "the toast", |h| {
+        h.query_by_label("config.toml can't be read").is_some()
+    });
+    h.get_by_label("Add a niche and its feeds in Settings to get ideas here.");
+}
+
 static PICKED: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 
 fn shortlist(name: &str, args: &Value) -> Result<Value, String> {
