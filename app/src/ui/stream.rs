@@ -214,9 +214,10 @@ impl State {
     }
 
     /// `stream_status` every 2 seconds whatever page shows, for the pill.
+    /// It runs while the window is minimised too: the clip keys register
+    /// and drop through it.
     fn poll(&mut self, ctx: &Context, b: &Backend) {
-        let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
-        if !self.polling && !minimised && self.polled.is_none_or(|t| t.elapsed() >= POLL) {
+        if !self.polling && self.polled.is_none_or(|t| t.elapsed() >= POLL) {
             self.polled = Some(Instant::now());
             self.polling = true;
             b.quiet("stream_status", json!({}), "poll");
@@ -337,10 +338,17 @@ impl State {
         self.stale = v["stale"]
             .as_str()
             .map(|d| (d.into(), v["error"].as_str().unwrap_or_default().into()));
+        // Core's `held` says the live file's path, in words about jobs.
         self.nameless = v["held"]
             .as_str()
             .filter(|_| v["project"].is_null() && self.stale.is_none())
-            .map(str::to_string);
+            .map(|held| {
+                let file = held
+                    .strip_prefix("jobs wait while ")
+                    .and_then(|r| r.split_once(" exists"))
+                    .map_or("the live file", |(f, _)| f);
+                format!("the live file names no project. Remove {file}.")
+            });
         if v["project"].is_string() {
             self.show(v);
         } else if let Some((dir, _)) = &self.stale {

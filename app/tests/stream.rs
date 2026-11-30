@@ -352,7 +352,12 @@ fn a_stale_live_file_registers_no_keys() {
     let mut h = open(obs_check_up);
     until(&mut h, "the keys off", |h| keys_off(h).is_some());
     assert!(!keys_on(&h));
-    assert!(keys_off(&h).unwrap().contains("names no project"));
+    let off = keys_off(&h).unwrap();
+    assert!(
+        off.starts_with("the live file names no project. Remove "),
+        "{off}"
+    );
+    assert!(off.ends_with("/live."), "{off}");
     h.get_by_label_contains("Clip keys off:");
     fs::remove_file(home().join("live")).unwrap();
     // A live stream's keys, then its folder gone.

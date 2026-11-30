@@ -368,8 +368,9 @@ app/src/
 - **Polling.** `projects` and `jobs`, for the sidebar's counts, every 2 s.
   The poll is skipped only while the window is minimised, so it also runs
   while the window is hidden or covered. Pages add their own: `status` (or
-  `stream_status` on the live page), and every 5 s on Activity. No daemon
-  and no file watching.
+  `stream_status` on the live page), and every 5 s on Activity.
+  `stream_status` keeps running while the window is minimised, because the
+  clip keys register and drop through it. No daemon and no file watching.
 - **Video and audio.** egui has no player, so `media/player.rs` drives
   `AVPlayer` through the `objc2-av-foundation` crates (MIT/Apache).
   `AVPlayerItemVideoOutput` hands BGRA frames to an egui texture each
