@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{DroppedFile, Key};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use mockingbird_studio::ui::{App, PAGES, backend};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
@@ -193,6 +193,12 @@ fn a_kept_clip_posts_with_its_thumbnail() {
     drop_file(&mut h, png(1280, 720));
     until(&mut h, "the thumbnail on", |_| {
         toml(&dir).contains("upload-01/thumbnail.png")
+    });
+    // The button is off until the thumbnail's reply is in.
+    until(&mut h, "Approve and post on", |h| {
+        !h.get_by_label("Approve and post")
+            .accesskit_node()
+            .is_disabled()
     });
     h.get_by_label("Approve and post").click();
     until(&mut h, "approved", |_| {
