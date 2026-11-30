@@ -217,6 +217,125 @@ fn live_tick_relabel_remove_and_the_pill() {
     fs::remove_file(home().join("live")).unwrap();
 }
 
+#[test]
+fn a_live_stream_whose_folder_is_gone_is_said_once_and_ended() {
+    let _one = setup();
+    let dir = planned(json!([]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(obs_check_up);
+    until(&mut h, "the stream live", live);
+    fs::remove_dir_all(&dir).unwrap();
+    until(&mut h, "the stale stream said", |h| {
+        h.query_by_label_contains("The live stream's folder is gone")
+            .is_some()
+    });
+    assert!(!live(&h));
+    // Polls keep coming, and nothing more is shown for them.
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    assert!(h.state().toasts.is_empty(), "{:?}", h.state().toasts);
+    press(&mut h, "End that stream");
+    until(&mut h, "the live file cleared", |h| {
+        !home().join("live").exists()
+            && h.query_by_label_contains("The live stream's folder is gone")
+                .is_none()
+    });
+    h.get_by_label("No stream planned yet");
+}
+
+#[test]
+fn a_second_stream_with_the_same_title_that_day_goes_live() {
+    let _one = setup();
+    let date = jiff::tz::TimeZone::system()
+        .to_datetime(jiff::Timestamp::now())
+        .date();
+    let first = streams().join(format!("{date} Building live"));
+    fs::create_dir_all(&first).unwrap();
+    let mut h = open(obs_check_up);
+    h.get_by_label("No stream planned yet");
+    type_in(&mut h, "Title", "Building live");
+    press(&mut h, "● Go live");
+    until(&mut h, "the stream live", live);
+    let second = streams().join(format!("{date} Building live 2"));
+    assert!(second.join("project.toml").is_file());
+    assert_eq!(fs::read_dir(&first).unwrap().count(), 0);
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+static SAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The first `plan_set` answers late.
+fn slow_first_save(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "plan_set" && SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    obs_check_up(name, args)
+}
+
+#[test]
+fn a_late_plan_reply_after_a_move_puts_no_id_on_the_wrong_item() {
+    let _one = setup();
+    let dir = planned(json!([]));
+    let mut h = open(slow_first_save);
+    until(&mut h, "the planned stream", |h| {
+        stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    press(&mut h, "+ Add an item");
+    type_in(&mut h, "1", "A");
+    // Adding the next item saves [A], which answers late.
+    press(&mut h, "+ Add an item");
+    type_in(&mut h, "2", "B");
+    h.get_all_by_label("↓").next().unwrap().click();
+    h.run_steps(2);
+    let plan = || {
+        let v = ops::dispatch("stream_status", &json!({"project": dir}), Via::Mcp).unwrap();
+        v["plan"].as_array().cloned().unwrap_or_default()
+    };
+    until(&mut h, "the plan saved as moved", |_| {
+        let p = plan();
+        p.len() == 2 && p[0]["title"] == "B" && p[1]["title"] == "A"
+    });
+    // A third save sends the ids the page holds now.
+    type_in(&mut h, "1", "!");
+    press(&mut h, "+ Add an item");
+    until(&mut h, "the third save", |_| plan()[0]["title"] == "B!");
+    let p = plan();
+    assert_eq!(p[1]["title"], "A");
+    // A's first id, from the late reply, never went onto B.
+    assert_ne!(p[0]["id"], 1, "{p:?}");
+}
+
+/// Core's refusal to go live while an upload runs.
+fn uploading(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "stream_start" => Err(
+            "the youtube job 20261130-1 is running; wait for it or job_cancel it before going live"
+                .into(),
+        ),
+        _ => obs_check_up(name, args),
+    }
+}
+
+#[test]
+fn go_live_beside_an_upload_says_so_in_plain_words() {
+    let _one = setup();
+    planned(json!([]));
+    let mut h = open(uploading);
+    until(&mut h, "the planned stream", |h| {
+        stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    press(&mut h, "● Go live");
+    until(&mut h, "the refusal", |h| {
+        h.query_by_label(
+            "Can't go live: An upload is running. Wait for it, or cancel it on Activity, then go live.",
+        )
+        .is_some()
+    });
+}
+
 fn slow_obs(name: &str, args: &Value) -> Result<Value, String> {
     if name == "obs_check" {
         std::thread::sleep(Duration::from_secs(1));

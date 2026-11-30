@@ -137,7 +137,7 @@ impl App {
                     Page::Settings => settings::show(ui),
                 };
                 if let Some(page) = go {
-                    self.page = page;
+                    self.go(page);
                 }
             });
         self.toasts(ctx);
@@ -242,7 +242,7 @@ impl App {
                         .fill(theme::LIVE)
                         .min_size(egui::vec2(ui.available_width(), 32.0));
                     if ui.add(pill).on_hover_text("Back to the stream").clicked() {
-                        self.page = Page::Stream;
+                        self.go(Page::Stream);
                     }
                     ui.add_space(8.0);
                 }
@@ -286,7 +286,14 @@ impl App {
         if count > 0 {
             button = button.right_text(RichText::new(count.to_string()).color(theme::ACCENT));
         }
-        if ui.add(button).clicked() && self.page != page {
+        if ui.add(button).clicked() {
+            self.go(page);
+        }
+    }
+
+    /// Shows `page`. Leaving a page stops its player.
+    fn go(&mut self, page: Page) {
+        if self.page != page {
             self.page = page;
             timeline::stop();
         }

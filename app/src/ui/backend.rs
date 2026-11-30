@@ -69,6 +69,12 @@ impl Backend {
         self.start(op, args, to, false);
     }
 
+    /// [`Self::send`] when the page has just opened, so its first load
+    /// shows "Working…"; [`Self::quiet`] for a timed refresh.
+    pub fn load(&self, op: &str, args: Value, to: &'static str, opened: bool) {
+        self.start(op, args, to, opened);
+    }
+
     fn start(&self, op: &str, args: Value, to: &'static str, counted: bool) {
         let (op, tx, ctx, dispatch, pages) = (
             op.to_string(),
@@ -102,6 +108,15 @@ impl Backend {
     pub fn replies(&self) -> Vec<Reply> {
         self.rx.try_iter().collect()
     }
+}
+
+/// Whether a page opens this pass: it wasn't drawn the pass before.
+/// `seen` is the pass it was last drawn on.
+pub fn opened(seen: &mut Option<u64>, ctx: &Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    let opened = seen.is_none_or(|s| s + 1 < now);
+    *seen = Some(now);
+    opened
 }
 
 fn dispatch_id() -> Id {

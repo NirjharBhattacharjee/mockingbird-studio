@@ -8,7 +8,7 @@ use eframe::egui::{Button, Context, Frame, Id, Modal, RichText, ScrollArea, Stro
 use serde_json::{Value, json};
 use studio_core::scan::Scan;
 
-use super::backend::{Page, page, pages};
+use super::backend::{self, Page, page, pages};
 use super::theme;
 
 /// The scheduled scan or the agent can change a shortlist while it's open.
@@ -24,6 +24,8 @@ pub struct Ideas {
     /// The folder of the newest listed project, where a new one goes.
     near: Option<PathBuf>,
     asked: Option<Instant>,
+    /// The pass the page was last drawn on.
+    seen: Option<u64>,
     /// Replies to the last refresh still to come.
     waiting: usize,
     scanning: bool,
@@ -50,12 +52,13 @@ pub fn show(ui: &mut Ui) {
         state.take(r.to, r.result, ui.ctx());
     }
     let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
-    let due = state.asked.is_none_or(|t| t.elapsed() >= REFRESH);
+    let opened = backend::opened(&mut state.seen, ui.ctx());
+    let due = opened || state.asked.is_none_or(|t| t.elapsed() >= REFRESH);
     if due && state.waiting == 0 && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = 3;
         for op in ["niches", "topics", "projects"] {
-            backend.quiet(op, json!({}), op);
+            backend.load(op, json!({}), op, opened);
         }
     }
     ui.ctx().request_repaint_after(REFRESH);

@@ -51,6 +51,19 @@ pub struct State {
     polling: bool,
     /// The newest stream not started yet has been looked for.
     looked: bool,
+    /// Streams not started yet, newest first, still to be looked at.
+    candidates: Vec<Value>,
+    /// The live file names a folder with no project in it: the folder, and
+    /// core's words for it.
+    pub stale: Option<(String, String)>,
+    /// A `plan_set` is on its way. The next waits for it.
+    saving: bool,
+    /// The plan changed while a save was on its way: save again after.
+    resave: bool,
+    /// Go live waits for the save on its way.
+    start_after: bool,
+    /// The arguments of the save on its way.
+    sent: Value,
 }
 
 #[derive(Default)]
@@ -58,6 +71,20 @@ struct Item {
     id: Option<u64>,
     title: String,
     minutes: String,
+}
+
+/// Core's refusal to go live while an upload or a render runs, in plain
+/// words. Anything else as core said it.
+fn plain(e: &str) -> String {
+    if !e.contains("before going live") {
+        e.to_string()
+    } else if e.contains("the youtube job") {
+        "An upload is running. Wait for it, or cancel it on Activity, then go live.".into()
+    } else if e.contains("the render job") {
+        "A render is running. Wait for it, or cancel it on Activity, then go live.".into()
+    } else {
+        e.to_string()
+    }
 }
 
 /// Unix seconds of one of core's times.
@@ -89,7 +116,7 @@ impl State {
     }
 
     /// Shows `v`, a stream's view. A new stream brings its plan in.
-    fn show(&mut self, v: Value) {
+    fn show(&mut self, mut v: Value) {
         if v["project"] != self.view["project"] {
             self.items = v["plan"]
                 .as_array()
@@ -104,7 +131,19 @@ impl State {
                 })
                 .collect();
             self.labels.clear();
+        } else if v.get("obs").is_none()
+            && let Some(obs) = self.view.get("obs")
+        {
+            v["obs"] = obs.clone();
         }
+        // A label typed here goes once core has it, or its mark is gone.
+        let markers = v["markers"].as_array().cloned().unwrap_or_default();
+        self.labels.retain(|id, typed| {
+            markers
+                .iter()
+                .find(|m| m["id"] == *id)
+                .is_some_and(|m| m["label"].as_str().unwrap_or_default() != typed.trim())
+        });
         if v["obs"]["recording"] == true {
             self.warning = None;
         }
@@ -130,11 +169,32 @@ impl State {
         json!({"project": self.project(), "items": items})
     }
 
-    fn save(&mut self, b: &Backend) {
+    /// Saves the plan, one save at a time, so a late reply never lands on
+    /// a plan that has moved since. `to` is "plan_start" for Go live.
+    fn save(&mut self, b: &Backend, to: &'static str) {
         self.dirty = false;
-        if self.project().is_string() {
-            b.send("plan_set", self.plan_args(), "plan");
+        if !self.project().is_string() {
+            return;
         }
+        if self.saving {
+            self.resave = true;
+            self.start_after |= to == "plan_start";
+            return;
+        }
+        self.saving = true;
+        self.sent = self.plan_args();
+        b.send("plan_set", self.sent.clone(), to);
+    }
+
+    /// Back to no stream shown, keeping the poll going.
+    fn reset(&mut self) {
+        *self = State {
+            polled: self.polled,
+            polling: self.polling,
+            looked: true,
+            stale: self.stale.take(),
+            ..State::default()
+        };
     }
 
     /// `stream_status` every 2 seconds whatever page shows, for the pill.
@@ -155,8 +215,10 @@ impl State {
 
     /// Takes a reply. A refusal is already a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
-        if to == "poll" {
-            self.polling = false;
+        match to {
+            "poll" => self.polling = false,
+            "plan" | "plan_start" => self.saving = false,
+            _ => {}
         }
         let v = match result {
             Ok(v) => v,
@@ -164,24 +226,29 @@ impl State {
                 match to {
                     "made" | "plan_start" | "start" => {
                         self.going_live = false;
-                        self.start_error = Some(format!("Can't go live: {e}"));
+                        self.start_after = false;
+                        self.start_error = Some(format!("Can't go live: {}", plain(&e)));
                     }
                     "end" => self.end_refused(e),
                     _ => {}
                 }
+                if to == "plan" && self.resave {
+                    self.resave = false;
+                    let next = if self.start_after {
+                        "plan_start"
+                    } else {
+                        "plan"
+                    };
+                    self.start_after = false;
+                    self.save(b, next);
+                }
                 return;
             }
         };
+        // A reply about another stream than the one shown is old news.
+        let other = v["project"].is_string() && v["project"] != self.project();
         match to {
-            // The live stream; else, once, the newest one not started yet.
-            "poll" if v["project"].is_string() => self.show(v),
-            "poll" if self.live() => {
-                b.quiet("stream_status", json!({"project": self.project()}), "view")
-            }
-            "poll" if self.view.is_null() && !self.looked => {
-                self.looked = true;
-                b.quiet("projects", json!({}), "projects");
-            }
+            "poll" => self.polled(v, b),
             "projects" => {
                 let todo = |p: &&Value| {
                     p["steps"].as_array().is_some_and(|s| {
@@ -189,24 +256,39 @@ impl State {
                     })
                 };
                 let list = v["projects"].as_array().cloned().unwrap_or_default();
-                if let Some(p) = list.iter().rev().find(todo) {
-                    let args = json!({"project": p["project"]});
-                    b.quiet("stream_status", args, "found");
-                }
+                self.candidates = list.iter().filter(todo).cloned().collect();
+                self.next_candidate(b);
             }
-            "found" if v["live"].is_null() && self.view.is_null() => self.show(v),
+            // Started already: the next newest, then.
+            "found" if !v["live"].is_null() => self.next_candidate(b),
+            "found" if self.view.is_null() => self.show(v),
             "made" => {
                 self.view = json!({"project": v["project"], "live": null, "plan": []});
                 self.start(b);
             }
+            "cleared" => {
+                self.stale = None;
+                self.reset();
+            }
+            _ if other => {}
             "plan" | "plan_start" => {
-                let plan = v["plan"].as_array().cloned().unwrap_or_default();
-                let typed = self.items.iter_mut().filter(|i| !i.title.trim().is_empty());
-                for (item, p) in typed.zip(&plan) {
-                    item.id = p["id"].as_u64();
+                // The ids go onto the items only if the plan hasn't changed
+                // since this save was sent.
+                if self.plan_args() == self.sent {
+                    let plan = v["plan"].as_array().cloned().unwrap_or_default();
+                    let typed = self.items.iter_mut().filter(|i| !i.title.trim().is_empty());
+                    for (item, p) in typed.zip(&plan) {
+                        item.id = p["id"].as_u64();
+                    }
                 }
-                self.view = v;
-                if to == "plan_start" {
+                self.show(v);
+                let start = to == "plan_start" || self.start_after;
+                if self.resave {
+                    self.resave = false;
+                    self.start_after = false;
+                    self.save(b, if start { "plan_start" } else { "plan" });
+                } else if start {
+                    self.start_after = false;
                     b.send("stream_start", json!({"project": self.project()}), "start");
                 }
             }
@@ -224,17 +306,41 @@ impl State {
                     list.push(v["marker"].clone());
                 }
             }
-            "marker" => {
-                self.labels.clear();
-                self.show(v);
-            }
             "end" => {
                 self.end_error = None;
                 self.pick_recording = false;
                 self.show(v);
             }
-            "view" | "tick" => self.show(v),
+            "marker" | "view" | "tick" => self.show(v),
             _ => {}
+        }
+    }
+
+    /// The poll's reply: the live stream, a stale live file, or neither.
+    fn polled(&mut self, v: Value, b: &Backend) {
+        self.stale = v["stale"]
+            .as_str()
+            .map(|d| (d.into(), v["error"].as_str().unwrap_or_default().into()));
+        if v["project"].is_string() {
+            self.show(v);
+        } else if let Some((dir, _)) = &self.stale {
+            // The live stream's folder is gone: say so once, on the plan
+            // page, rather than polling a project that isn't there.
+            if self.live() || self.view["project"].as_str() == Some(dir) {
+                self.reset();
+            }
+        } else if self.live() {
+            b.quiet("stream_status", json!({"project": self.project()}), "view");
+        } else if self.view.is_null() && !self.looked {
+            self.looked = true;
+            b.quiet("projects", json!({}), "projects");
+        }
+    }
+
+    /// Looks at the newest stream not started yet that's left.
+    fn next_candidate(&mut self, b: &Backend) {
+        if let Some(p) = self.candidates.pop() {
+            b.quiet("stream_status", json!({"project": p["project"]}), "found");
         }
     }
 
@@ -243,7 +349,7 @@ impl State {
         self.going_live = true;
         self.start_error = None;
         if self.items.iter().any(|i| !i.title.trim().is_empty()) {
-            b.send("plan_set", self.plan_args(), "plan_start");
+            self.save(b, "plan_start");
         } else {
             b.send("stream_start", json!({"project": self.project()}), "start");
         }
@@ -305,6 +411,18 @@ fn plan(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         .unwrap_or_default()
         .trim_end_matches('/');
     let new = s.view.is_null();
+    if let Some((dir, why)) = s.stale.clone() {
+        ui.add(
+            Label::new(
+                RichText::new(format!("The live stream's folder is gone: {why}"))
+                    .color(theme::WARN),
+            )
+            .wrap(),
+        );
+        if ui.button("End that stream").clicked() {
+            b.send("stream_end", json!({"project": dir}), "cleared");
+        }
+    }
     settings::group(ui, "Stream", |ui| {
         if new {
             ui.label(RichText::new("No stream planned yet").color(theme::DIM));
@@ -390,7 +508,7 @@ fn plan(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         s.items.push(Item::default());
     }
     if save && s.dirty {
-        s.save(b);
+        s.save(b, "plan");
     }
     ui.add_space(16.0);
     let keys: Vec<String> = MINUTES
@@ -417,7 +535,15 @@ fn plan(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                     t => t,
                 };
                 let date = TimeZone::system().to_datetime(Timestamp::now()).date();
-                let dir = format!("{folder}/{date} {}", title.replace('/', "-"));
+                let base = format!("{folder}/{date} {}", title.replace('/', "-"));
+                // A second stream that day with the same title gets " 2".
+                let dir = (1..)
+                    .map(|n| match n {
+                        1 => base.clone(),
+                        n => format!("{base} {n}"),
+                    })
+                    .find(|d| !std::path::Path::new(d).exists())
+                    .unwrap();
                 s.going_live = true;
                 s.start_error = None;
                 let args = json!({"dir": dir, "title": title, "workflow": "live"});
@@ -525,8 +651,8 @@ fn plan_ticks(s: &mut State, b: &Backend, ui: &mut Ui) {
     for i in &plan {
         let done = secs(&i["done"]);
         let spent = match done {
-            Some(d) => Some(d - since),
-            None if current => Some(now() - since),
+            Some(d) => Some((d - since).max(0)),
+            None if current => Some((now() - since).max(0)),
             None => None,
         };
         current &= done.is_some();
