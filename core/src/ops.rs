@@ -611,7 +611,7 @@ pub const OPS: &[Op] = &[
             opt(
                 "keys",
                 Text,
-                "JSON from minutes to key, such as {\"1\": \"Control+Alt+1\", \"5\": \"Command+Shift+5\"}. Each needs Control or Command.",
+                "JSON from minutes to key, such as {\"1\": \"Control+Alt+1\", \"5\": \"Command+Shift+5\"}. Each needs Control or Command. An empty key goes back to its default.",
             ),
             opt(
                 "pad_seconds",

@@ -7,11 +7,13 @@ pub mod theme;
 mod activity;
 mod ideas;
 mod review;
-mod settings;
+pub mod settings;
 mod stream;
 mod videos;
+mod welcome;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,8 @@ pub struct App {
     poll_failed: HashMap<&'static str, String>,
     /// Whether SF Pro loaded, or egui's own font stands in.
     pub sf_pro: bool,
+    /// Opens a file on this Mac. Tests put their own in.
+    pub open_file: fn(&Path) -> Result<(), String>,
 }
 
 impl App {
@@ -81,6 +85,7 @@ impl App {
             polling: 0,
             poll_failed: HashMap::new(),
             sf_pro: theme::apply(ctx),
+            open_file,
         }
     }
 
@@ -105,13 +110,34 @@ impl App {
         self.sidebar(ctx);
         CentralPanel::default()
             .frame(Frame::new().fill(theme::APP).inner_margin(24))
-            .show(ctx, |ui| match self.page {
-                Page::Stream => stream::show(ui),
-                Page::Clips => review::show(ui),
-                Page::Videos => videos::show(ui),
-                Page::Ideas => ideas::show(ui),
-                Page::Activity => activity::show(ui),
-                Page::Settings => settings::show(ui),
+            .show(ctx, |ui| {
+                let go = match self.page {
+                    Page::Stream if welcome::shown(ctx) => welcome::show(ui, self.open_file),
+                    Page::Stream => {
+                        stream::show(ui);
+                        None
+                    }
+                    Page::Clips => {
+                        review::show(ui);
+                        None
+                    }
+                    Page::Videos => {
+                        videos::show(ui);
+                        None
+                    }
+                    Page::Ideas => {
+                        ideas::show(ui);
+                        None
+                    }
+                    Page::Activity => {
+                        activity::show(ui);
+                        None
+                    }
+                    Page::Settings => settings::show(ui),
+                };
+                if let Some(page) = go {
+                    self.page = page;
+                }
             });
         self.toasts(ctx);
     }
@@ -215,9 +241,14 @@ impl App {
                     self.entry(ui, page);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    // M7-3b fills these in.
+                    // ponytail: `status` is per project, so the agent's last
+                    // call isn't cheap to find; add an op for it if wanted.
                     ui.label(RichText::new("Agent  —").color(theme::DIM));
-                    ui.label(RichText::new("OBS  —").color(theme::DIM));
+                    let (word, colour) = settings::footer(ctx);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("OBS").color(theme::DIM));
+                        ui.label(RichText::new(format!("● {word}")).color(colour));
+                    });
                     if working > 0 {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -282,6 +313,15 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.ui(ctx);
     }
+}
+
+/// Opens `path` with the app macOS picks for it. A path, never an address.
+fn open_file(path: &Path) -> Result<(), String> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("can't open {}: {e}", path.display()))
 }
 
 /// Opens the window and returns when it's closed.

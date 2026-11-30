@@ -176,8 +176,14 @@ pub(crate) fn update_json<T: Serialize + DeserializeOwned, R>(
 /// everything in it alone. Refused for the stream that's live.
 pub(crate) fn project_remove(a: &Args, _: Via) -> Result<Value> {
     let arg = a.text("project");
-    // A folder whose project.toml has gone still comes off the list.
-    let dir = crate::ops::project_dir(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
+    // A folder whose project.toml has gone still comes off the list, under
+    // the path given or, while the folder is there, its real path. A bare
+    // name keeps its refusal, such as two projects with that name.
+    let dir = match crate::ops::project_dir(&arg) {
+        Ok(dir) => dir,
+        Err(e) if !arg.contains('/') => return Err(e),
+        Err(_) => fs::canonicalize(&arg).unwrap_or_else(|_| PathBuf::from(&arg)),
+    };
     if crate::live::live_path().is_some_and(|l| l == dir) {
         return Err(format!(
             "{} is the stream that's live: stream_end first",
@@ -186,7 +192,8 @@ pub(crate) fn project_remove(a: &Args, _: Via) -> Result<Value> {
     }
     update_config(|c| {
         let before = c.projects.len();
-        c.projects.retain(|p| p != &dir);
+        c.projects
+            .retain(|p| p != &dir && p.as_os_str() != arg.as_str());
         if c.projects.len() == before {
             return Err(format!("{} isn't on the list", dir.display()));
         }

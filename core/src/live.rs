@@ -787,6 +787,10 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
             return Err(format!("keys: {m:?} isn't 1, 3 or 5"));
         }
         let text = v.as_str().ok_or(format!("keys \"{m}\" isn't text"))?;
+        // Empty puts the key back to its default.
+        if text.is_empty() {
+            continue;
+        }
         key(text).map_err(|e| format!("keys \"{m}\" = {text:?}: {e}"))?;
     }
     let pad = a.number("pad_seconds");
@@ -825,7 +829,10 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
                     .as_table_mut()
                     .ok_or_else(|| not_table("[live] keys"))?;
                 for (m, v) in keys {
-                    table.insert(m, v.as_str().unwrap_or_default().into());
+                    match v.as_str().unwrap_or_default() {
+                        "" => drop(table.remove(&m)),
+                        text => drop(table.insert(m, text.into())),
+                    }
                 }
             }
             Ok(())
