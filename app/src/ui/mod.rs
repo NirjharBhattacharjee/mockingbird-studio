@@ -9,6 +9,7 @@ mod ideas;
 mod review;
 pub mod settings;
 mod stream;
+mod timeline;
 mod videos;
 mod welcome;
 
@@ -275,6 +276,7 @@ impl App {
         }
         if ui.add(button).clicked() {
             self.page = page;
+            timeline::stop();
         }
     }
 
