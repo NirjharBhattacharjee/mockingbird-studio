@@ -20,7 +20,10 @@ fn home() {
         let home = tempfile::tempdir().unwrap().keep();
         // SAFETY: every test calls this first, and `Once` makes the others
         // wait until it's set.
-        unsafe { std::env::set_var("MOCKINGBIRD_STUDIO_HOME", home) };
+        unsafe {
+            std::env::set_var("MOCKINGBIRD_STUDIO_OBS", home.join("no-obs.json"));
+            std::env::set_var("MOCKINGBIRD_STUDIO_HOME", home);
+        }
     });
 }
 
@@ -70,19 +73,29 @@ fn snapshots() {
             .save(format!("{dir}/{name}.png"))
             .unwrap();
     };
-    snap(&mut h, "shell");
+    until(&mut h, "the checklist", |h| {
+        mockingbird_studio::ui::settings::with(&h.ctx, |s, _| !s.obs.is_null())
+    });
+    snap(&mut h, "welcome");
     eprintln!("SF Pro loaded: {}", h.state().sf_pro);
     h.state_mut()
         .send("status", json!({"project": "/no/such/project"}));
     until(&mut h, "the toast", |h| !h.state().toasts.is_empty());
     snap(&mut h, "toast");
+    h.state_mut().toasts.clear();
+    h.state_mut().page = mockingbird_studio::ui::Page::Settings;
+    snap(&mut h, "settings");
 }
 
 #[test]
 fn every_page_shows_its_empty_state_on_an_empty_home() {
     let mut h = open(backend::window);
     let empty = [
-        ("Stream", "No stream planned yet"),
+        // A fresh home has no clips folder, so Welcome stands in for Stream.
+        (
+            "Stream",
+            "Clip your live streams without leaving the stream.",
+        ),
         ("Clips", "No clips waiting for you"),
         ("Videos", "No videos yet"),
         (
@@ -90,7 +103,7 @@ fn every_page_shows_its_empty_state_on_an_empty_home() {
             "Add a niche and its feeds in Settings to get ideas here.",
         ),
         ("Activity", "Nothing running"),
-        ("Settings", "Nothing to set here yet"),
+        ("Settings", "Open the setup checklist"),
     ];
     assert_eq!(empty.len(), PAGES.len());
     h.step();

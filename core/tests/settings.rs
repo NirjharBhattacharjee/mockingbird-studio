@@ -149,3 +149,45 @@ fn the_live_stream_is_not_removed() {
     .ok();
     let _ = fs::remove_file(root().join("home/live"));
 }
+
+#[test]
+fn a_bare_name_two_projects_share_is_refused() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n").unwrap();
+    for side in ["left", "right"] {
+        let dir = root().join(side).join("twin");
+        run("project_new", json!({"dir": dir, "title": "T"})).unwrap();
+    }
+    let e = run("project_remove", json!({"project": "twin"})).unwrap_err();
+    assert!(e.contains("2 projects are named"), "{e}");
+    let text = fs::read_to_string(config()).unwrap();
+    assert_eq!(text.matches("twin").count(), 2, "{text}");
+}
+
+#[test]
+fn an_empty_key_goes_back_to_its_default() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n").unwrap();
+    let keys = "{\"3\": \"Command+Shift+3\"}";
+    run("live_settings", json!({"keys": keys})).unwrap();
+    let v = run("live_settings", json!({"keys": "{\"3\": \"\"}"})).unwrap();
+    assert_eq!(v["keys"]["3"], "Control+Alt+3", "{v}");
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(!text.contains("Command+Shift+3"), "{text}");
+}
+
+#[test]
+fn a_gone_folder_comes_off_the_list_under_its_real_path() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n").unwrap();
+    let real = fs::canonicalize(root()).unwrap().join("gone");
+    run("project_new", json!({"dir": real, "title": "G"})).unwrap();
+    fs::remove_file(real.join("project.toml")).unwrap();
+    // The same folder through a symlink, as /tmp is to /private/tmp.
+    let link = root().join("link");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    run("project_remove", json!({"project": link})).unwrap();
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(!text.contains("gone"), "{text}");
+}

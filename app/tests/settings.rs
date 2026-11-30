@@ -1,0 +1,285 @@
+//! Settings and Welcome, driven headless on a home of their own.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use eframe::egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use mockingbird_studio::ui::settings::{self, State};
+use mockingbird_studio::ui::{App, PAGES, backend};
+use serde_json::{Value, json};
+
+fn root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| tempfile::tempdir().unwrap().keep())
+}
+
+fn config() -> PathBuf {
+    root().join("home/config.toml")
+}
+
+/// One test at a time, each on a fresh config.toml: they share the home.
+fn setup() -> MutexGuard<'static, ()> {
+    static ENV: Once = Once::new();
+    static ONE: Mutex<()> = Mutex::new(());
+    ENV.call_once(|| {
+        fs::create_dir_all(root().join("home")).unwrap();
+        // SAFETY: set once, before any test reads the environment.
+        unsafe {
+            std::env::set_var("MOCKINGBIRD_STUDIO_HOME", root().join("home"));
+            std::env::set_var("MOCKINGBIRD_STUDIO_OBS", root().join("no-obs.json"));
+        }
+    });
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    fs::write(config(), "projects = []\n").unwrap();
+    one
+}
+
+/// The settings Settings, Welcome and the footer share.
+fn st<R>(h: &Harness<App>, f: impl FnOnce(&mut State) -> R) -> R {
+    settings::with(&h.ctx, |s, _| f(s))
+}
+
+fn open(dispatch: backend::Dispatch) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size([1200.0, 2000.0])
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch))
+}
+
+fn until(h: &mut Harness<App>, what: &str, done: impl Fn(&Harness<App>) -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    h.step();
+    while !done(h) {
+        assert!(Instant::now() < end, "never saw {what}");
+        std::thread::sleep(Duration::from_millis(10));
+        h.step();
+    }
+    h.run_steps(2);
+}
+
+fn go(h: &mut Harness<App>, name: &str) {
+    let (_, icon, _) = PAGES.iter().find(|p| p.2 == name).unwrap();
+    h.get_by_label(&format!("{icon}  {name}")).click();
+    h.run_steps(2);
+}
+
+/// Replaces what's in the field named `label` with `text`.
+fn type_in(h: &mut Harness<App>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.run_steps(1);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::A);
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    h.run_steps(1);
+}
+
+fn press(h: &mut Harness<App>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(2);
+}
+
+/// Saves the Stream group and waits for the reply.
+fn save(h: &mut Harness<App>) {
+    press(h, "Save");
+    until(h, "the save's reply", |h| {
+        backend::pages(&h.ctx).lock().unwrap().working == 0
+    });
+}
+
+/// The real operations, with an OBS that answers.
+fn obs_up(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "obs_check" => Ok(json!({"reachable": true, "port": 4455, "version": "31.0.0",
+            "recording": false, "streaming": false})),
+        _ => backend::window(name, args),
+    }
+}
+
+#[test]
+fn welcome_shows_until_the_three_rows_are_done() {
+    let _one = setup();
+    let mut h = open(obs_up);
+    until(&mut h, "OBS ready", |h| st(h, |s| s.obs_up()));
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    h.get_by_label("Clip your live streams without leaving the stream.");
+    assert!(
+        h.get_by_label("Plan my first stream →")
+            .accesskit_node()
+            .is_disabled()
+    );
+    go(&mut h, "Settings");
+    type_in(&mut h, "Clips folder", "/Users/me/Movies/VOD");
+    save(&mut h);
+    go(&mut h, "Stream");
+    h.get_by_label("No stream planned yet");
+    // Reopened from Settings, Welcome shows again until it's dismissed.
+    go(&mut h, "Settings");
+    press(&mut h, "Open the setup checklist");
+    h.run_steps(2);
+    press(&mut h, "Plan my first stream →");
+    h.run_steps(2);
+    h.get_by_label("No stream planned yet");
+}
+
+#[test]
+fn stream_stays_once_setup_is_done_and_obs_goes_away() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n[live]\nfolder = \"/v\"\n").unwrap();
+    let mut h = open(obs_up);
+    until(&mut h, "ready", |h| st(h, |s| s.ready()));
+    h.get_by_label("No stream planned yet");
+    st(
+        &h,
+        |s| s.obs = json!({"reachable": false, "port": 4455, "error": "refused"}),
+    );
+    h.run_steps(2);
+    h.get_by_label("No stream planned yet");
+    h.get_by_label_contains("not reachable");
+}
+
+#[test]
+fn an_empty_padding_saves_the_rest() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    type_in(&mut h, "Padding (seconds)", "");
+    type_in(&mut h, "Language", "bn");
+    save(&mut h);
+    assert!(
+        st(&h, |s| s.error.is_none()),
+        "{:?}",
+        st(&h, |s| s.error.clone())
+    );
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(text.contains("language = \"bn\""), "{text}");
+    assert!(!text.contains("pad_seconds"), "{text}");
+}
+
+#[test]
+fn welcome_waits_for_obs() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n[live]\nfolder = \"/v\"\n").unwrap();
+    let mut h = open(backend::window);
+    until(&mut h, "OBS checked", |h| !st(h, |s| s.obs.is_null()));
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    h.get_by_label("Clip your live streams without leaving the stream.");
+    h.get_by_label_contains("Not reachable on 127.0.0.1");
+    assert!(
+        h.get_by_label("Plan my first stream →")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.get_by_label_contains("not reachable");
+}
+
+#[test]
+fn folder_and_padding_are_written_to_config_toml() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    type_in(&mut h, "Clips folder", "/Users/me/Movies/VOD");
+    type_in(&mut h, "Padding (seconds)", "4.5");
+    save(&mut h);
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(text.contains("folder = \"/Users/me/Movies/VOD\""), "{text}");
+    assert!(text.contains("pad_seconds = 4.5"), "{text}");
+    assert!(st(&h, |s| s.error.is_none()));
+}
+
+#[test]
+fn a_refused_key_shows_the_rule_and_writes_nothing() {
+    let _one = setup();
+    let before = fs::read_to_string(config()).unwrap();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    type_in(&mut h, "Clip 1 min key", "Alt+Shift+1");
+    save(&mut h);
+    // In amber under Save, and as a toast.
+    let rule = "macOS refuses a shortcut whose only modifiers are Option and Shift";
+    assert_eq!(h.query_all_by_label_contains(rule).count(), 2);
+    assert!(st(&h, |s| s.error.clone()).unwrap().contains(rule));
+    assert_eq!(fs::read_to_string(config()).unwrap(), before);
+}
+
+#[test]
+fn a_niche_and_a_feed_are_added_and_removed() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    type_in(&mut h, "New niche", "AI news");
+    press(&mut h, "Add niche");
+    until(&mut h, "the niche", |h| st(h, |s| s.niches.len()) == 1);
+    // A refused add keeps what was typed.
+    type_in(&mut h, "New niche", "AI news");
+    press(&mut h, "Add niche");
+    until(&mut h, "the refusal", |h| !h.state().toasts.is_empty());
+    let typed = h
+        .get_by_role_and_label(Role::TextInput, "New niche")
+        .value();
+    assert_eq!(typed.as_deref(), Some("AI news"));
+    h.state_mut().toasts.clear();
+    type_in(&mut h, "New feed for AI news", "https://a.example/feed.xml");
+    press(&mut h, "Add feed");
+    until(&mut h, "the feed", |h| {
+        h.query_by_label("https://a.example/feed.xml").is_some()
+    });
+    assert!(
+        fs::read_to_string(config())
+            .unwrap()
+            .contains("https://a.example/feed.xml")
+    );
+    press(&mut h, "✕");
+    until(&mut h, "no feed", |h| {
+        h.query_by_label("https://a.example/feed.xml").is_none()
+    });
+    press(&mut h, "Remove niche…");
+    press(&mut h, "Remove");
+    until(&mut h, "no niche", |h| st(h, |s| s.niches.is_empty()));
+    assert!(!fs::read_to_string(config()).unwrap().contains("ai-news"));
+}
+
+static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn opened(path: &Path) -> Result<(), String> {
+    OPENED.lock().unwrap().push(path.to_path_buf());
+    Ok(())
+}
+
+#[test]
+fn how_opens_obs_md_as_a_file() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    h.state_mut().open_file = opened;
+    // The checklist re-measures itself when a reply changes its rows.
+    until(&mut h, "the checklist filled in", |h| {
+        !st(h, |s| s.obs.is_null()) && st(h, |s| s.live.is_object())
+    });
+    press(&mut h, "How?");
+    let opened = OPENED.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(opened[0].is_absolute() && opened[0].is_file(), "{opened:?}");
+    assert!(opened[0].ends_with("docs/OBS.md"), "{opened:?}");
+    assert!(h.state().toasts.is_empty(), "{:?}", h.state().toasts);
+}
+
+#[test]
+fn settings_reads_config_toml_again_when_it_opens() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    go(&mut h, "Settings");
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    fs::write(config(), "projects = []\n[live]\nfolder = \"/elsewhere\"\n").unwrap();
+    go(&mut h, "Videos");
+    go(&mut h, "Settings");
+    until(&mut h, "the new folder", |h| {
+        st(h, |s| s.live["folder"] == "/elsewhere")
+    });
+}
