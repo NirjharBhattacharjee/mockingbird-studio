@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+#[cfg(feature = "snapshots")]
+use mockingbird_studio::ui::Page;
 use mockingbird_studio::ui::{App, PAGES, backend};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
@@ -204,4 +206,203 @@ fn a_poll_failing_the_same_way_is_shown_once() {
     });
     assert!(h.state().toasts.is_empty(), "{:?}", h.state().toasts);
     assert_eq!(h.state().running, 0);
+}
+
+// Ideas and Activity (M7-8). Each test answers the ops with its own fake and
+// writes down what the page sent.
+
+static NO_NICHES: AtomicUsize = AtomicUsize::new(0);
+
+fn no_niches(name: &str, _: &Value) -> Result<Value, String> {
+    if name == "niches" {
+        NO_NICHES.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(json!({"niches": [], "scans": [], "errors": [], "projects": [], "jobs": []}))
+}
+
+#[test]
+fn ideas_with_no_niche_says_to_add_one() {
+    let mut h = open(no_niches);
+    h.get_by_label(&label("Ideas")).click();
+    until(&mut h, "the niches asked for", |_| {
+        NO_NICHES.load(Ordering::SeqCst) > 0
+    });
+    h.run_steps(2);
+    h.get_by_label("Add a niche and its feeds in Settings to get ideas here.");
+    assert!(h.query_by_label("Scan now").is_none());
+}
+
+static PICKED: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+fn shortlist(name: &str, args: &Value) -> Result<Value, String> {
+    let picked = PICKED.lock().unwrap().clone();
+    let project = picked.as_ref().map(|a| a["dir"].clone());
+    Ok(match name {
+        "niches" => json!({"niches": [{"id": "ai", "name": "AI news"}]}),
+        "projects" => json!({"projects": [{"project": "/videos/older"}]}),
+        "topics" => json!({"errors": [], "scans": [{
+            "niche": "ai", "day": "2026-11-30", "at": "2026-11-30T08:00:00Z",
+            "feeds": [{"url": "https://example.com/feed", "entries": 1}],
+            "items": [{"link": "https://example.com/a", "feed": "https://example.com/feed", "title": "A new model"}],
+            "topics": [{"id": "1", "title": "A new model is out", "why": "Everyone asks about it",
+                        "items": ["https://example.com/a"], "project": project}],
+            "shortlist_by": "agent",
+        }]}),
+        "topic_pick" => {
+            *PICKED.lock().unwrap() = Some(args.clone());
+            json!({"project": args["dir"]})
+        }
+        _ => json!({"jobs": []}),
+    })
+}
+
+#[test]
+fn a_shortlist_item_is_made_into_a_video() {
+    let mut h = open(shortlist);
+    h.get_by_label(&label("Ideas")).click();
+    until(&mut h, "the shortlist", |h| {
+        h.query_by_label("A new model is out").is_some()
+    });
+    h.get_by_label("Everyone asks about it");
+    h.get_by_label_contains("From: A new model");
+    h.get_by_label("Make a video…").click();
+    h.run_steps(2);
+    // The suggested folder sits next to the newest project.
+    let dir = h.query_all_by_value("/videos/a-new-model-is-out");
+    assert!(dir.count() > 0, "no suggested folder");
+    h.get_by_label("Make the video").click();
+    until(&mut h, "the topic picked", |h| {
+        h.query_by_label_contains("Made into a video").is_some()
+    });
+    let args = PICKED.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        args,
+        json!({"niche": "ai", "day": "2026-11-30", "topic": "1", "dir": "/videos/a-new-model-is-out"})
+    );
+    h.get_by_label("Made the video in /videos/a-new-model-is-out. It's under Videos.");
+}
+
+fn job(id: &str, state: &str) -> Value {
+    json!({"id": id, "kind": "tool", "tool": "prep", "command": ["prep"],
+           "project": "/streams/Friday", "step": "cuts", "state": state,
+           "created": "2026-11-30T08:00:00Z", "started": "2026-11-30T08:00:01Z"})
+}
+
+static CANCELLED: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+fn running(name: &str, args: &Value) -> Result<Value, String> {
+    Ok(match name {
+        "jobs" => json!({"jobs": [job("j1", "running")], "held": null}),
+        "job" => {
+            let mut j = job("j1", "running");
+            j["log"] = "cutting 1 of 6\ncutting 2 of 6".into();
+            j
+        }
+        "job_cancel" => {
+            *CANCELLED.lock().unwrap() = Some(args.clone());
+            json!({"id": args["id"], "cancel": "asked"})
+        }
+        _ => json!({"projects": []}),
+    })
+}
+
+#[test]
+fn a_running_jobs_log_is_shown_and_cancel_asks_first() {
+    let mut h = open(running);
+    // Its count may already follow the name.
+    h.get_by_label_contains(&label("Activity")).click();
+    until(&mut h, "the log", |h| {
+        h.query_by_label("cutting 1 of 6\ncutting 2 of 6").is_some()
+    });
+    h.get_by_label("Log · j1");
+    h.get_by_label_contains("prep · Friday · cuts");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    h.get_by_label("Stop prep · Friday · cuts? It can't be resumed.");
+    assert!(
+        CANCELLED.lock().unwrap().is_none(),
+        "nothing stops before the yes"
+    );
+    h.get_by_label("Stop it").click();
+    until(&mut h, "stopping", |h| {
+        h.query_by_label("Stopping…").is_some()
+    });
+    assert_eq!(*CANCELLED.lock().unwrap(), Some(json!({"id": "j1"})));
+}
+
+fn live(name: &str, _: &Value) -> Result<Value, String> {
+    Ok(match name {
+        // What `jobs` says while the live file exists (app/tests/live.rs).
+        "jobs" => json!({
+            "jobs": [job("j1", "queued")],
+            "held": "jobs wait while the stream in /streams/Friday is live; stream_end starts them",
+        }),
+        "job" => job("j1", "queued"),
+        _ => json!({"projects": []}),
+    })
+}
+
+#[test]
+fn while_live_the_banner_lists_waiting_jobs() {
+    let mut h = open(live);
+    h.get_by_label(&label("Activity")).click();
+    until(&mut h, "the banner", |h| {
+        h.query_by_label("Heavy jobs wait until the stream ends.")
+            .is_some()
+    });
+    h.get_by_label("Waiting: prep · Friday · cuts");
+}
+
+#[cfg(feature = "snapshots")]
+fn showcase(name: &str, args: &Value) -> Result<Value, String> {
+    let mut done = job("j0", "done");
+    done["tool"] = "render".into();
+    done["ended"] = "2026-11-30T08:20:00Z".into();
+    let mut failed = job("j3", "failed");
+    failed["tool"] = "transcribe".into();
+    failed["ended"] = "2026-11-30T07:00:00Z".into();
+    failed["error"] = "mockingbird exited with status 1".into();
+    let mut queued = job("j2", "queued");
+    queued["tool"] = "render".into();
+    Ok(match name {
+        "jobs" => json!({"jobs": [failed, done, job("j1", "running"), queued], "held": "live"}),
+        "job" => {
+            let mut j = job("j1", "running");
+            j["log"] = (1..=40)
+                .map(|i| format!("[prep] cut {i} of 40: 00:{i:02}:00 to 00:{i:02}:45"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into();
+            j
+        }
+        _ => shortlist(name, args)?,
+    })
+}
+
+/// Ideas and Activity with data, for the M7-8 PR.
+#[cfg(feature = "snapshots")]
+#[test]
+fn snapshots_ideas_and_activity() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots");
+    std::fs::create_dir_all(dir).unwrap();
+    let mut h = open_at(showcase, 2.0);
+    // A click at 2x misses the sidebar, so the page is set directly.
+    h.state_mut().page = Page::Ideas;
+    until(&mut h, "the shortlist", |h| {
+        h.query_by_label("A new model is out").is_some()
+    });
+    h.run_steps(2);
+    h.render()
+        .unwrap()
+        .save(format!("{dir}/ideas.png"))
+        .unwrap();
+    h.state_mut().page = Page::Activity;
+    until(&mut h, "the log", |h| {
+        h.query_by_label_contains("cut 40 of 40").is_some()
+    });
+    h.run_steps(3);
+    h.render()
+        .unwrap()
+        .save(format!("{dir}/activity.png"))
+        .unwrap();
 }
