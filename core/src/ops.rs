@@ -109,7 +109,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "projects",
-        help: "Every listed project with each step's state, whether it can be worked on now, and who has claimed it.",
+        help: "Every listed project with its workflow, when its project.toml last changed, each step's state, whether it can be worked on now, and who has claimed it.",
         args: &[],
         run: projects,
     },
@@ -852,6 +852,9 @@ fn projects(_: &Args, _: Via) -> Result<Value> {
             Ok(p) => json!({
                 "project": dir,
                 "title": p.title,
+                "workflow": p.workflow,
+                // Every change writes project.toml, so its time is the last change.
+                "changed": fs::metadata(dir.join(PROJECT_FILE)).and_then(|m| m.modified()).ok().and_then(|t| Timestamp::try_from(t).ok()),
                 "steps": p.steps.iter().map(|s| json!({"id": s.id, "state": s.state, "ready": p.ready(&s.id), "claim": s.claim})).collect::<Vec<_>>(),
             }),
             Err(e) => json!({"project": dir, "error": e}),
@@ -1948,6 +1951,12 @@ mod tests {
                 mine["steps"][0]["claim"]["by"].clone()
             ),
             (json!(true), json!("pane 3"))
+        );
+        assert_eq!(mine["workflow"], "explainer");
+        let changed: Timestamp = mine["changed"].as_str().unwrap().parse().unwrap();
+        assert!(
+            Timestamp::now().duration_since(changed).as_secs() < 60,
+            "{mine}"
         );
         run("unclaim", json!({"project": dir, "step": "research"})).unwrap();
         assert_eq!(ready(), json!(["research"]));
