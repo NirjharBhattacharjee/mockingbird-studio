@@ -1,6 +1,6 @@
-//! Stream, the home page: its plan and live states (M7-4a), and the LIVE
-//! pill the sidebar shows on every page. After the stream and review come
-//! with M7-5a.
+//! Stream, the home page: its plan and live states (M7-4a), what happens
+//! after the stream (M7-5a), and the LIVE pill the sidebar shows on every
+//! page. Review itself is on the Clips page.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
+use super::Page;
 use super::backend::{self, Backend, page};
 use super::keys;
 use super::settings::{self, MINUTES};
@@ -67,6 +68,13 @@ pub struct State {
     start_after: bool,
     /// The arguments of the save on its way.
     sent: Value,
+    /// The ended stream's last `status`, for the stages after it.
+    status: Value,
+    /// When `status` was last asked for, and whether it's on its way.
+    asked: Option<Instant>,
+    asking: bool,
+    /// The pass the ended stream was last drawn on.
+    seen: Option<u64>,
 }
 
 #[derive(Default)]
@@ -147,6 +155,7 @@ impl State {
                 })
                 .collect();
             self.labels.clear();
+            self.status = Value::Null;
         } else if v.get("obs").is_none()
             && let Some(obs) = self.view.get("obs")
         {
@@ -235,6 +244,7 @@ impl State {
         match to {
             "poll" => self.polling = false,
             "plan" | "plan_start" => self.saving = false,
+            "status" => self.asking = false,
             _ => {}
         }
         let v = match result {
@@ -267,17 +277,25 @@ impl State {
         match to {
             "poll" => self.polled(v, b),
             "projects" => {
-                let todo = |p: &&Value| {
-                    p["steps"].as_array().is_some_and(|s| {
-                        s.iter().any(|s| s["id"] == "cuts" && s["state"] == "todo")
-                    })
+                // Streams whose clips aren't approved yet: not started, or
+                // ended with their clips on the way.
+                let open = |p: &&Value| {
+                    let steps = p["steps"].as_array().cloned().unwrap_or_default();
+                    let state = |id: &str| {
+                        steps
+                            .iter()
+                            .find(|s| s["id"] == id)
+                            .map(|s| s["state"].clone())
+                    };
+                    state("cuts").is_some()
+                        && !matches!(state("clips"), Some(c) if c == "approved" || c == "done")
                 };
                 let list = v["projects"].as_array().cloned().unwrap_or_default();
-                self.candidates = list.iter().filter(todo).cloned().collect();
+                self.candidates = list.iter().filter(open).cloned().collect();
                 self.next_candidate(b);
             }
-            // Started already: the next newest, then.
-            "found" if !v["live"].is_null() => self.next_candidate(b),
+            // Live meanwhile: the poll shows it. The next newest, then.
+            "found" if v["live"]["state"] == "live" => self.next_candidate(b),
             "found" if self.view.is_null() => self.show(v),
             "made" => {
                 self.view = json!({"project": v["project"], "live": null, "plan": []});
@@ -329,6 +347,7 @@ impl State {
                 self.show(v);
             }
             "marker" | "view" | "tick" => self.show(v),
+            "status" => self.status = v,
             _ => {}
         }
     }
@@ -413,15 +432,24 @@ pub fn live_for(ctx: &Context) -> Option<i64> {
     with(ctx, |s, _| s.live().then(|| now() - s.started()))
 }
 
-pub fn show(ui: &mut Ui) {
+/// The page, and the page a link on it asks for.
+pub fn show(ui: &mut Ui) -> Option<Page> {
     let ctx = ui.ctx().clone();
     with(&ctx, |s, b| {
-        ScrollArea::vertical().show(ui, |ui| match s.view["live"]["state"].as_str() {
-            Some("live") => live(s, b, ui),
-            Some(_) => ended(s, ui),
-            None => plan(s, b, ui, &ctx),
-        });
-    });
+        ScrollArea::vertical()
+            .show(ui, |ui| match s.view["live"]["state"].as_str() {
+                Some("live") => {
+                    live(s, b, ui);
+                    None
+                }
+                Some(_) => ended(s, b, ui),
+                None => {
+                    plan(s, b, ui, &ctx);
+                    None
+                }
+            })
+            .inner
+    })
 }
 
 fn plan(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
@@ -825,14 +853,183 @@ fn agent(s: &State, ui: &mut Ui) {
     }
 }
 
-/// Until M7-5a shows the clips on their way.
-fn ended(s: &mut State, ui: &mut Ui) {
-    ui.heading("The stream has ended");
-    ui.label(
-        RichText::new("Its clips are being cut. Activity shows how far along they are.")
-            .color(theme::DIM),
-    );
-    if ui.button("Plan the next stream").clicked() {
-        *s = State::default();
+/// What the page tells the user to say to their agent once the clips are
+/// cut. The app never calls an LLM.
+pub const SENTENCE: &str = "Edit my stream clips";
+
+/// How far one stage after the stream has got.
+#[derive(Clone, Copy)]
+enum Mark {
+    Done,
+    Doing,
+    Failed,
+    Waiting,
+}
+
+fn mark(ui: &mut Ui, m: Mark, text: &str) {
+    let (glyph, colour) = match m {
+        Mark::Done => ("✓", theme::READY),
+        Mark::Doing => ("●", theme::ACCENT),
+        Mark::Failed => ("×", theme::LIVE),
+        Mark::Waiting => ("○", theme::DIM),
+    };
+    ui.label(RichText::new(glyph).color(colour));
+    let text = RichText::new(text);
+    ui.label(match m {
+        Mark::Waiting => text.color(theme::DIM),
+        _ => text,
+    });
+}
+
+/// A stage that a job runs: `words` says it waiting, running and done. A
+/// failed job shows the end of its log, which core puts in its error.
+fn job_row(ui: &mut Ui, job: &Value, words: [&str; 3], go: &mut Option<Page>) {
+    let state = job["state"].as_str().unwrap_or_default();
+    let (m, text) = match state {
+        "queued" | "running" => (Mark::Doing, words[1].to_string()),
+        "done" => (Mark::Done, words[2].to_string()),
+        "failed" => (Mark::Failed, format!("{} failed", words[0])),
+        "cancelled" => (Mark::Failed, format!("{} was cancelled", words[0])),
+        _ => (Mark::Waiting, words[0].to_string()),
+    };
+    ui.horizontal(|ui| {
+        mark(ui, m, &text);
+        if !matches!(m, Mark::Waiting | Mark::Done) && ui.link("Activity ›").clicked() {
+            *go = Some(Page::Activity);
+        }
+    });
+    if let Some(e) = job["error"].as_str().filter(|_| state == "failed") {
+        ui.indent(("failed", words[0]), |ui| {
+            ui.add(Label::new(RichText::new(e).color(theme::WARN)).wrap());
+        });
     }
+}
+
+/// After the stream: one row per stage, from the stream's `status`.
+fn ended(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
+    let ctx = ui.ctx().clone();
+    let opened = backend::opened(&mut s.seen, &ctx);
+    let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
+    if !s.asking && !minimised && (opened || s.asked.is_none_or(|t| t.elapsed() >= POLL)) {
+        s.asked = Some(Instant::now());
+        s.asking = true;
+        b.load("status", json!({"project": s.project()}), "status", opened);
+    }
+    let st = &s.status;
+    let step = |id: &str| {
+        st["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| x["id"] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let past = |id: &str| {
+        matches!(
+            step(id)["state"].as_str(),
+            Some("review" | "approved" | "done")
+        )
+    };
+    // The newest job of a kind: `jobs` lists them oldest first.
+    let job = |kind: &str| {
+        st["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rfind(|j| j["kind"] == kind)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut go = None;
+    ui.horizontal(|ui| {
+        ui.heading(match step("clips")["state"].as_str() {
+            Some("review") => "Your clips are ready",
+            _ => "Your clips are on their way",
+        });
+        ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
+            let at = s.view["live"]["ended"]
+                .as_str()
+                .and_then(|t| t.parse::<Timestamp>().ok())
+                .map(|t| {
+                    TimeZone::system()
+                        .to_datetime(t)
+                        .strftime("%H:%M")
+                        .to_string()
+                });
+            let long = s.view["seconds"].as_i64().map(hms);
+            let text = [at.map(|a| format!("ended {a}")), long]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ui.label(RichText::new(text).color(theme::DIM));
+        });
+    });
+    ui.add_space(8.0);
+    if past("cuts") {
+        let n = step("cuts")["output"].as_array().map_or(0, Vec::len);
+        ui.horizontal(|ui| {
+            mark(
+                ui,
+                Mark::Done,
+                &format!("Cut {n} stretches from the recording"),
+            )
+        });
+    } else {
+        let words = [
+            "Cut and transcribe",
+            "Cutting and transcribing",
+            "Cut and transcribed",
+        ];
+        job_row(ui, &job("prep"), words, &mut go);
+    }
+    let edit = "Your agent edits each clip";
+    if past("edits") {
+        ui.horizontal(|ui| mark(ui, Mark::Done, "Your agent edited the clips"));
+    } else if step("edits")["ready"] == true {
+        ui.horizontal(|ui| mark(ui, Mark::Doing, edit));
+        ui.indent("tell", |ui| {
+            ui.label(RichText::new("Waiting for your agent.").color(theme::DIM));
+            ui.horizontal(|ui| {
+                ui.label(format!("Tell it: \"{SENTENCE}\""));
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(SENTENCE.into());
+                }
+            });
+        });
+    } else {
+        ui.horizontal(|ui| mark(ui, Mark::Waiting, edit));
+    }
+    if past("clips") {
+        ui.horizontal(|ui| mark(ui, Mark::Done, "Rendered"));
+    } else {
+        let render = job("render");
+        let doing = match render["tool"].as_str() {
+            Some("local") => "Rendering on this Mac",
+            _ => "Rendering on your render backend",
+        };
+        job_row(ui, &render, ["Render", doing, "Rendered"], &mut go);
+    }
+    match step("clips")["state"].as_str() {
+        Some("review") => {
+            ui.horizontal(|ui| {
+                mark(ui, Mark::Doing, "Ready for you");
+                if ui.button("Review the clips ›").clicked() {
+                    go = Some(Page::Clips);
+                }
+            });
+        }
+        Some("approved" | "done") => {
+            ui.horizontal(|ui| mark(ui, Mark::Done, "Approved"));
+        }
+        _ => {
+            ui.horizontal(|ui| mark(ui, Mark::Waiting, "Ready for you"));
+        }
+    }
+    ui.add_space(16.0);
+    if ui.button("Plan the next stream").clicked() {
+        s.reset();
+    }
+    go
 }
