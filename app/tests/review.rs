@@ -31,8 +31,13 @@ fn run(op: &str, args: Value) -> Value {
 /// The first has two segments. The files aren't video, so `duration` is
 /// written into project.toml by hand, as ffprobe would have.
 fn stream(title: &str) -> String {
+    stream_in(title, "stream")
+}
+
+/// [`stream`], in a folder called `folder`.
+fn stream_in(title: &str, folder: &str) -> String {
     home();
-    let dir = tempfile::tempdir().unwrap().keep().join("stream");
+    let dir = tempfile::tempdir().unwrap().keep().join(folder);
     run(
         "project_new",
         json!({"dir": dir, "title": title, "workflow": "live"}),
@@ -218,6 +223,74 @@ fn the_keys_do_nothing_with_another_page_showing() {
     let step = clips_step(&project);
     assert!(step["output"][0].get("decision").is_none(), "{step}");
     assert_eq!(step["state"], "review");
+}
+
+#[test]
+fn o_at_or_before_i_marks_no_stretch() {
+    let project = stream("Backwards stream");
+    let mut h = open();
+    review(&mut h, "Backwards stream");
+    seek(&mut h, 0.75);
+    press(&mut h, Key::I);
+    seek(&mut h, 0.25);
+    press(&mut h, Key::O);
+    h.get_by_label("Press o after the start");
+    assert!(
+        h.get_by_label("Cut this out")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.run_steps(5);
+    assert!(notes(&project).is_empty());
+}
+
+/// `status` for a stream in a `slow-` folder answers after 300 ms.
+fn slow(op: &str, args: &Value) -> Result<Value, String> {
+    let project = args["project"].as_str().unwrap_or_default();
+    if op == "status" && project.contains("slow-") {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    backend::window(op, args)
+}
+
+#[test]
+fn a_late_status_for_the_stream_left_is_dropped() {
+    stream_in("First stream", "slow-stream");
+    stream("Second stream");
+    home();
+    let mut h = Harness::builder()
+        .with_size([1200.0, 780.0])
+        .build_eframe(|cc| App::new(&cc.egui_ctx, slow));
+    page(&mut h, "Clips");
+    until(&mut h, "both streams", |h| {
+        shows(h, "First stream") && shows(h, "Second stream")
+    });
+    // Leave the slow one before its status answers, and open the other.
+    h.get_by_label("First stream").click();
+    h.run_steps(2);
+    h.get_by_label("← Clips").click();
+    h.run_steps(2);
+    h.get_by_label("Second stream").click();
+    // The click's own frame still draws the list.
+    h.step();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.step();
+        assert!(
+            !shows(&h, "First stream"),
+            "the slow stream's status showed"
+        );
+        if shows(&h, "Second stream") && h.query_by_label_contains("3 clips ·").is_some() {
+            break;
+        }
+        assert!(Instant::now() < end, "never saw the second stream");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Past the slow reply: still the second stream.
+    std::thread::sleep(Duration::from_millis(400));
+    h.run_steps(3);
+    assert!(!shows(&h, "First stream"));
+    assert!(shows(&h, "Second stream"));
 }
 
 fn seek_free_keys(h: &mut Harness<App>) {

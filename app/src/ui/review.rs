@@ -37,6 +37,11 @@ pub struct Review {
     sheet: Option<String>,
     asked: Option<Instant>,
     waiting: bool,
+    /// The stream the `status` in flight is about, so a reply for a stream
+    /// left meanwhile is dropped.
+    asked_for: Option<String>,
+    /// An Approve or Send back sent and not answered yet.
+    deciding: bool,
     /// Each clip's first frame, or `None` when it has none.
     thumbs: HashMap<PathBuf, Option<TextureHandle>>,
 }
@@ -64,6 +69,7 @@ pub fn show(ui: &mut Ui) {
     if due && !state.waiting && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = true;
+        state.asked_for = state.open.clone();
         match &state.open {
             Some(p) => backend.send("status", json!({"project": p}), "status"),
             None => backend.send("projects", json!({}), "projects"),
@@ -103,6 +109,9 @@ impl Review {
         if matches!(to, "status" | "projects") {
             self.waiting = false;
         }
+        if matches!(to, "approve" | "redo") {
+            self.deciding = false;
+        }
         let Ok(v) = result else { return };
         match to {
             "projects" => {
@@ -117,9 +126,14 @@ impl Review {
                     .map(|p| (text(&p["project"]), text(&p["title"])))
                     .collect();
             }
-            "status" => self.status = v,
+            "status" if self.asked_for == self.open => self.status = v,
+            "status" => self.asked = None,
             "note_add" => {
-                self.marks.clear();
+                let open = self.open.clone().unwrap_or_default();
+                let clips = self.clips(&open);
+                if clips.get(self.clip).map(|c| c.path.as_str()) == v["path"].as_str() {
+                    self.marks.clear();
+                }
                 self.asked = None;
             }
             "redo" => {
@@ -234,7 +248,7 @@ impl Review {
                 self.clip = (self.clip + 1).min(clips.len() - 1);
             }
             for (key, decision) in [(Key::K, "keep"), (Key::D, "drop")] {
-                if pressed(key) {
+                if pressed(key) && in_review {
                     let path = &clips[self.clip].path;
                     send(
                         "short_decide",
@@ -264,9 +278,13 @@ impl Review {
             ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let approve = ui
-                    .add_enabled(in_review && undecided == 0, Button::new("Approve"))
+                    .add_enabled(
+                        in_review && undecided == 0 && !self.deciding,
+                        Button::new("Approve"),
+                    )
                     .on_disabled_hover_text("Keep or drop every clip first.");
                 if approve.clicked() {
+                    self.deciding = true;
                     send("approve", json!({"project": project, "step": STEP}));
                 }
                 if ui
@@ -337,18 +355,21 @@ impl Review {
                         _ => "",
                     };
                     let label = format!("{:02}{mark}", i + 1);
-                    let thumb = self.thumbs.entry(c.play.clone()).or_insert_with(|| {
-                        // ponytail: drawn on the UI thread, once per clip; a worker if rounds get long.
-                        let image = c
-                            .play
-                            .is_file()
-                            .then(|| player::thumbnail(&c.play, 160.0).ok())
-                            .flatten()?;
-                        Some(
-                            ui.ctx()
-                                .load_texture(c.path.clone(), image, TextureOptions::LINEAR),
-                        )
-                    });
+                    // Not cached until the file is there, so a clip still
+                    // rendering gets its frame once it lands.
+                    let thumb = if c.play.is_file() {
+                        self.thumbs.entry(c.play.clone()).or_insert_with(|| {
+                            // ponytail: drawn on the UI thread, once per clip; a worker if rounds get long.
+                            let image = player::thumbnail(&c.play, 160.0).ok()?;
+                            Some(ui.ctx().load_texture(
+                                c.path.clone(),
+                                image,
+                                TextureOptions::LINEAR,
+                            ))
+                        })
+                    } else {
+                        &None
+                    };
                     let button = match thumb {
                         Some(t) => Button::image_and_text((t.id(), vec2(96.0, 54.0)), label),
                         None => Button::new(label).min_size(vec2(96.0, 54.0)),
@@ -409,9 +430,10 @@ impl Review {
                     t => Some(t.to_string()),
                 };
                 if ui
-                    .add_enabled(note.is_some(), Button::new("Send back"))
+                    .add_enabled(note.is_some() && !self.deciding, Button::new("Send back"))
                     .clicked()
                 {
+                    self.deciding = true;
                     send(
                         "redo",
                         json!({"project": project, "step": STEP, "note": note}),

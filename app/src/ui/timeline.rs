@@ -20,13 +20,16 @@ thread_local! {
     /// The one player, kept off the page state because AVPlayer lives on the
     /// main thread. Closed by [`stop`] when the page changes.
     static PLAYER: RefCell<Option<(PathBuf, Player)>> = const { RefCell::new(None) };
+    /// The file [`stop`] closed and where it was, so it opens there again.
+    static STOPPED: RefCell<Option<(PathBuf, f64)>> = const { RefCell::new(None) };
 }
 
 /// Stops and closes the player, so nothing plays behind another page.
 pub fn stop() {
     PLAYER.with_borrow_mut(|p| {
-        if let Some((_, player)) = p.take() {
+        if let Some((path, player)) = p.take() {
             player.pause();
+            STOPPED.set(Some((path, player.current_time())));
         }
     });
 }
@@ -56,6 +59,9 @@ impl Playhead {
         };
         if open || self.error.is_some() {
             return;
+        }
+        if let Some((_, at)) = STOPPED.take().filter(|(p, _)| p == path) {
+            self.at = at;
         }
         stop();
         match Player::open(path, mtm) {
@@ -266,6 +272,11 @@ impl Marks {
         *self = Self::default();
     }
 
+    /// The stretch marked, only when it ends after it starts.
+    fn stretch(&self) -> Option<(f64, f64)> {
+        self.start.zip(self.end).filter(|(at, to)| to > at)
+    }
+
     /// Space, i, o and n. A key typed into a text field isn't one of these.
     pub fn keys(&mut self, ui: &mut Ui, playhead: &mut Playhead, length: f64) {
         if ui.ctx().wants_keyboard_input() {
@@ -285,10 +296,15 @@ impl Marks {
             // can pass by a hair.
             match self.start {
                 None => self.hint = Some("Press i first"),
-                Some(_) => {
-                    self.hint = None;
+                Some(start) => {
                     let now = playhead.now();
-                    self.end = Some(if length > 0.0 { now.min(length) } else { now });
+                    let end = if length > 0.0 { now.min(length) } else { now };
+                    if end > start {
+                        self.hint = None;
+                        self.end = Some(end);
+                    } else {
+                        self.hint = Some("Press o after the start");
+                    }
                 }
             }
         }
@@ -366,7 +382,7 @@ impl Marks {
             if ui.button("End here").clicked() {
                 add = Some((said("End here"), Some(self.end.unwrap_or(now)), None));
             }
-            let stretch = self.start.zip(self.end);
+            let stretch = self.stretch();
             let cut = ui
                 .add_enabled(stretch.is_some(), Button::new("Cut this out"))
                 .on_disabled_hover_text("Press i where the cut starts and o where it ends.");
@@ -380,7 +396,7 @@ impl Marks {
             if (button.clicked() || enter) && !typed.is_empty() {
                 // A time only when it means something: marked, or played.
                 let at = self.start.or((now > 0.0).then_some(now));
-                add = Some((typed.clone(), at, self.end));
+                add = Some((typed.clone(), at, self.stretch().map(|(_, to)| to)));
             }
         });
         // Cleared by the page once the note is written, so a refusal keeps it.
