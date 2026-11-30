@@ -9,7 +9,7 @@ use eframe::egui::{Button, Frame, Id, Modal, RichText, ScrollArea, Stroke, Ui};
 use serde_json::{Value, json};
 use studio_core::jobs::{Job, JobState};
 
-use super::backend::{Page, page};
+use super::backend::{self, Page, page};
 use super::theme;
 
 const POLL: Duration = Duration::from_secs(5);
@@ -24,6 +24,8 @@ pub struct Activity {
     /// The selected job's id and the end of its log.
     log: Option<(String, String)>,
     asked: Option<Instant>,
+    /// The pass the page was last drawn on.
+    seen: Option<u64>,
     waiting: bool,
     /// The job the "Stop it?" sheet is about.
     stop: Option<Job>,
@@ -40,15 +42,16 @@ pub fn show(ui: &mut Ui) {
         if r.to == "jobs"
             && let Some(id) = &state.selected
         {
-            backend.send("job", json!({"id": id}), "job");
+            backend.quiet("job", json!({"id": id}), "job");
         }
     }
     let minimised = ui.ctx().input(|i| i.viewport().minimized == Some(true));
-    let due = state.asked.is_none_or(|t| t.elapsed() >= POLL);
+    let opened = backend::opened(&mut state.seen, ui.ctx());
+    let due = opened || state.asked.is_none_or(|t| t.elapsed() >= POLL);
     if due && !state.waiting && !minimised {
         state.asked = Some(Instant::now());
         state.waiting = true;
-        backend.send("jobs", json!({}), "jobs");
+        backend.load("jobs", json!({}), "jobs", opened);
     }
     ui.ctx().request_repaint_after(POLL);
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);

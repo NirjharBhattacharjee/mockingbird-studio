@@ -158,22 +158,21 @@ impl State {
         }
     }
 
-    /// Reads everything again when a page that shows it opens: true when
-    /// `seen` (that page's last pass) isn't the pass before this one.
+    /// Reads everything again when a page that shows it opens. Settings
+    /// shows "Working…" while it loads. Welcome, shown at launch, loads
+    /// quietly, like the window's other checks.
     pub fn refresh(&mut self, which: Which, ctx: &Context, b: &Backend) {
-        let seen = match which {
-            Which::Settings => &mut self.seen_settings,
-            Which::Welcome => &mut self.seen_welcome,
+        let (seen, counted) = match which {
+            Which::Settings => (&mut self.seen_settings, true),
+            Which::Welcome => (&mut self.seen_welcome, false),
         };
-        let now = ctx.cumulative_pass_nr();
-        if seen.is_none_or(|s| s + 1 < now) {
+        if backend::opened(seen, ctx) {
             for op in ["live_settings", "youtube_status", "niches", "scan_time"] {
-                b.send(op, json!({}), op);
+                b.load(op, json!({}), op, counted);
             }
-            b.send("obs_check", json!({}), "obs");
+            b.load("obs_check", json!({}), "obs", counted);
             self.last_obs = Some(Instant::now());
         }
-        *seen = Some(now);
     }
 }
 
@@ -202,7 +201,7 @@ pub fn footer(ctx: &Context) -> (&'static str, Color32) {
     with(ctx, |s, b| {
         if !minimised && s.last_obs.is_none_or(|t| t.elapsed() >= OBS_EVERY) {
             s.last_obs = Some(Instant::now());
-            b.send("obs_check", json!({}), "obs");
+            b.quiet("obs_check", json!({}), "obs");
         }
         ctx.request_repaint_after(OBS_EVERY);
         obs_word(&s.obs)
