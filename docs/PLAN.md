@@ -7,10 +7,11 @@ The tasks for [PRD.md](./PRD.md), built the way [DESIGN.md](./DESIGN.md)
 says. Each task is one issue and one PR under 30 files. The rating says which
 coder takes it: hard, medium or easy.
 
-There are 36 tasks in six milestones: M1 the first slice, M2 jobs and
-previews, M3 publishing, M4 the scan, M5 workflows, M6 live streams. M6 was
-added on 29 November 2026. Its requirements and design are in
-[LIVE.md](./LIVE.md).
+There are 51 tasks in seven milestones: M1 the first slice, M2 jobs and
+previews, M3 publishing, M4 the scan, M5 workflows, M6 live streams, M7 the
+window rebuilt in Rust. M6 was added on 29 November 2026. Its requirements
+and design are in [LIVE.md](./LIVE.md). M7 was added on 30 November 2026.
+Its pages and design are in [WINDOW.md](./WINDOW.md).
 
 ## Rules for every task
 
@@ -402,6 +403,312 @@ Two things N2 needs that aren't money, and belong to mockingbird's repo:
   Bangla. A clip with captions has to carry the Mac's transcript with it.
   The live-clips style has no captions, so this can wait.
 
+## M7. The window, rebuilt in Rust
+
+Added 30 November 2026. Read [WINDOW.md](./WINDOW.md) before any of these:
+it has the owner's decisions (W1 to W4), every page, the words, the look,
+the architecture and the tests.
+
+The numbers are WINDOW.md's. Four of its rows are split in two here (3, 4,
+5 and 7), and M7-10 is a fix the rewrite doesn't make by itself. Until M7-9
+merges, `mockingbird-studio window` opens the new window and no arguments
+still opens the old one.
+
+Two things were decided here because WINDOW.md didn't say, and are the
+owner's to confirm: `project_remove`, the operation behind the Videos
+page's Remove button (M7-3a), and what a changed title does in the posting
+panel (M7-6).
+
+Order: 10, 1, 3a, 2, 3b, 4a, 4b, 5b, 5a, 6, 7a, 7b, 8, 9.
+
+These can overlap, because they touch separate files:
+
+- M7-10 and M7-3a (`core/`, and for M7-3a one line of `app/src/keys.rs`)
+  with M7-1 (the rest of `app/`). If M7-3a adds a crate to core,
+  `Cargo.lock` is the one file they share, and the second to merge resolves
+  it again when it rebases.
+- M7-2 (`app/src/media/`) with M7-3a, M7-3b and M7-4a.
+- M7-5b (`review.rs`, `timeline.rs`) with M7-3b, M7-4a and M7-4b.
+- M7-6 (`post.rs`, `review.rs`) with M7-7a (`videos.rs`).
+- M7-8 (`ideas.rs`, `activity.rs`) with anything after M7-1.
+
+Everything else runs in order: M7-3b and M7-4a both change `ui/mod.rs`, and
+M7-4a, M7-4b and M7-5a all change `stream.rs`.
+
+Rules for these tasks:
+
+- The window calls `ops::dispatch(name, args, Via::Window)` through
+  `backend.rs` and nothing else in core. If a page needs something no
+  operation gives, add the operation to core's table, so the CLI and MCP
+  get it too, and say so in the PR.
+- Until M7-9, leave `ui/`, `tauri.conf.json`, `capabilities/` and the Tauri
+  code in `main.rs` and `keys.rs` alone. The old window has to keep
+  working. The one exception is M7-3a's line in `keys.rs`.
+- Each page stays in its own file. Colours, sizes and fonts come from
+  `theme.rs`, and the words on screen from WINDOW.md's Words table.
+- Each page task adds one `egui_kittest` test that walks the page's main
+  path on a temp `MOCKINGBIRD_STUDIO_HOME`, and puts snapshot images in the
+  PR. Tests need no real video, no real OBS and no network.
+- No task here spends money, signs up for anything or signs the app.
+
+| # | Task | Rating | After | Files |
+|---|---|---|---|---|
+| M7-0 | The plan: this section, WINDOW.md, the rule changes | easy | | 4 |
+| M7-10 | A whole-number `duration` still checks a stretch's end | easy | | about 4 |
+| M7-1 | Shell: eframe behind `window`, theme, sidebar, backend thread, poll, toasts, empty pages, test harness | hard | M7-0 | about 16 |
+| M7-3a | Core: `obs_check`, `live_settings` and `project_remove` | medium | M7-10 | about 8 |
+| M7-2 | Player and PDF | hard | M7-1 | about 5 |
+| M7-3b | Settings and Welcome | medium | M7-1, M7-3a | about 5 |
+| M7-4a | Stream page: plan, live and the LIVE pill | medium | M7-3b | about 4 |
+| M7-4b | The global keys on `global-hotkey` | medium | M7-4a | about 4 |
+| M7-5b | Review, Clips and the shared timeline | medium | M7-2 | about 5 |
+| M7-5a | Stream page: after the stream | easy | M7-4b, M7-5b | about 2 |
+| M7-6 | Posting panel | medium | M7-5b | about 4 |
+| M7-7a | Videos: the list and a project's page | medium | M7-3a, M7-5b | about 4 |
+| M7-7b | Videos: the steps with a view of their own | medium | M7-6, M7-7a | about 4 |
+| M7-8 | Ideas and Activity | medium | M7-1 | about 4 |
+| M7-9 | Make the new window the default and delete the old one | easy | all | about 20 |
+
+**M7-0 The plan.** This section, WINDOW.md, the two rule changes in
+AGENTS.md, and DESIGN.md's window and code-layout sections pointed at
+WINDOW.md.
+Done when: it's merged.
+
+**M7-10 A whole-number `duration`.** `core/src/project.rs` (`note_add`'s
+check that a stretch ends inside the file) and `core/src/ops.rs` (the same
+read, near `duration`) take a file's length with `as_float()`. That's
+nothing for a TOML integer, so a hand-written `duration = 10` skips the
+check. `core/src/prep.rs` already reads `pad_seconds` as an integer or a
+float. Make that read one helper and use it at all three places.
+Done when: a test adds a note with `to` past the end of an output whose
+`duration` is a whole number and is refused, and the same note inside the
+length is taken. The tests for `pad_seconds` still pass.
+
+**M7-1 Shell.** `mockingbird-studio window` opens an eframe window. No
+arguments still opens the Tauri one. In `app/src/ui/`: `theme.rs` with
+WINDOW.md's Look, and SF Pro read from `/System/Library/Fonts/` with egui's
+own font when it's missing. The sidebar with its six entries and the
+footer. The Activity count is the running jobs, and the Clips count is the
+streams whose `clips` step is waiting for you; both come from the poll.
+`backend.rs`, the worker thread that runs each operation off the UI thread
+and asks for a repaint. The poll, every 2 seconds while the window is
+visible. Toasts for an operation's error. One file per page, each showing
+its empty state and nothing else. The test harness, and the `snapshots`
+feature that renders images locally.
+
+Declare every dependency M7 needs now (WINDOW.md lists them), on an egui
+release that builds with the workspace's Rust, so later PRs leave
+`Cargo.toml` and `Cargo.lock` alone. Tauri and eframe have to share one
+binary until M7-9. If they can't, make the new window a second binary
+target in `app/` until then, and say so in the PR.
+Done when: a test opens the shell on an empty home, clicks every sidebar
+entry and finds that page's empty state. A test shows a refused operation
+as a toast. A test shows a frame still drawn while a slow operation runs.
+`app/tests/modes.rs` passes unchanged: `mcp` opens no window. The PR has a
+snapshot of the shell, and says whether SF Pro loaded.
+
+**M7-3a Core operations.** Three rows in the table, with their code beside
+what it touches (`obs.rs`, `live.rs`, the project list), not in `ops.rs`.
+`obs_check` connects once to OBS on `127.0.0.1` and says whether it's
+reachable, the port it tried, OBS's version, and whether it's recording or
+broadcasting. It never returns the password. `live_settings` reads `[live]`
+from `config.toml`, or writes the fields it's given after the checks the
+keys get today in `app/src/keys.rs`. Its reply also names the render
+backend, read only (W4). The key check moves to core with it, so there's
+one check: this operation uses it, M7-4b's registration will, and the old
+window does too, through a one-line change that makes `keys.rs` call it.
+That line is the only change to `keys.rs`. Leave the rest of it, and the
+Tauri `keys::live_settings` command, for M7-9 to delete. `project_remove`
+takes a folder off the list in `config.toml` and touches nothing in the
+folder. It's refused for the stream that's live. WINDOW.md's Videos page
+has a Remove button and no operation behind it, so this one is new.
+Done when: tests against the fake OBS in `core/tests/obs.rs` cover OBS
+reachable with its version and both states, not reachable, a wrong
+password said in plain words, and a reply with no password in it.
+`live_settings` round-trips every field and keeps the rest of
+`config.toml`. A key set of Option and Shift alone, and one it can't read,
+are refused with the file unchanged. The tests in `keys.rs` still pass.
+`project_remove` leaves the folder's files as they were. The test that
+every operation is a CLI command and an MCP tool still passes.
+
+**M7-2 Player and PDF.** `app/src/media/`. `player.rs` drives `AVPlayer`
+through the `objc2` crates: frames from `AVPlayerItemVideoOutput` into an
+egui texture, with play, pause, exact seek, the current time, the length,
+and a first-frame thumbnail. An audio file plays through the same player.
+`pdf.rs` renders PDFKit pages into textures. macOS only. Nothing here calls
+an operation.
+Done when: an `#[ignore]` test makes a 3-second clip with `ffmpeg`, plays
+it, seeks to 2.0 seconds and reads a frame. A test renders the first page
+of a PDF made in the test. The PR gives the CPU use of 1080p30 playback
+against the target, under 25% of one core on Apple Silicon, and says so
+plainly if it misses.
+
+**M7-3b Settings and Welcome.** `settings.rs`: the five groups in
+WINDOW.md. Folders and the Google client file come from native pickers. A
+refused key set shows the macOS rule and writes nothing. "Test connection"
+calls `obs_check`. The render backend is shown, not edited. `welcome.rs`:
+the checklist, shown instead of Stream until the clips folder is set, OBS
+is reachable and the keys are valid. The other rows say they're optional.
+The agent row shows the command and copies it; the app doesn't edit the
+agent's settings. "How?" opens `docs/OBS.md` as a file on this Mac: the
+copy in the app's Resources, which M7-9's `bundle.sh` puts there, or the
+repo's when the app runs from a checkout. It opens no web address. This
+task also fills the footer: OBS from `obs_check`, and the agent's last call
+if `status` gives it cheaply, else "—".
+Done when: tests show Welcome on a fresh home and Stream once the three
+required rows are done, a clips folder and padding changed in Settings and
+read back from `config.toml`, a refused key set with its rule on screen
+and the file unchanged, a niche and a feed added and removed, and "How?"
+asking for a file path, not a web address. The PR has snapshots of Welcome
+and of Settings.
+
+**M7-4a Stream page: plan and live.** `stream.rs`, the first two states in
+WINDOW.md. Plan: the title and Go live make the stream's project under
+`[live] folder`; plan rows are edited in place, reordered and deleted, and
+saved with `plan_set`; a refused `stream_start` is said in plain words by
+the button. When OBS doesn't start recording, `stream_start` isn't
+refused: the stream starts and the reply carries `obs.error`, which the
+page shows as the amber warning. Live: the timer, OBS's line, the three
+large Clip buttons,
+plan ticks with time spent against time planned, clip marks with a label
+and a length edited in place and a remove that asks first, the agent's
+suggestions with the line about 10 quiet minutes, and End stream with its
+two refusals. The red LIVE pill shows on every page and goes back to the
+stream.
+Done when: one test walks plan, Go live, Clip 3 min and finds the mark's
+row, with `via = "window"` in `project.toml`. Tests cover a Go live
+refused beside a stream that's already live and said by the button, a Go
+live with OBS down that starts the stream and shows the amber warning, a
+tick, a mark relabelled and removed, and the pill on another page. The PR
+has snapshots of the plan, of the page while live with marks and a
+suggestion, and of the warning when OBS isn't recording.
+
+**M7-4b The global keys.** Port `app/src/keys.rs` to the `global-hotkey`
+crate for the new window: registered while a stream is live, dropped when
+it ends, with `[live] keys` checked by M7-3a's check. Port it, don't
+rewrite it. The Tauri window keeps its own keys until M7-9. Two faults in
+the old keys are fixed on the way. A press that fails is shown in the
+window, as a toast and on the stream page, not only on stderr. And the keys
+register only when the live file names a project that exists, so a stale
+live file registers none. The stream page says whether the keys are on,
+and why not.
+Done when: `a_key_marks_via_the_window` still passes. Tests cover a stale
+live file registering nothing, and a failed mark reaching the window. The
+PR says whether a key fired with another app in front and whether macOS
+asked for a permission. If that needs a person, the PR lists it as a hand
+check for the owner.
+
+**M7-5b Review, Clips and the timeline.** `review.rs` and `timeline.rs`.
+Clips lists the streams with clips waiting and opens Review. Review is
+WINDOW.md's fourth state: the counts, the thumbnails with kept and dropped
+marks, the player, the strip with segments as ticks, notes as pins and
+stretches as bars, a click that seeks, and the notes panel. The keys (← →
+K D Space i o n) act only while this page is showing. `o` before `i` says
+"Press i first" and asks the server nothing. Approve stays off until every
+clip is kept or dropped. Send back opens the sheet of notes that will go
+back. The player's controls, the strip and the notes panel are written so
+M7-7a can use them again.
+Done when: a test on a stream with three clips keeps one with K, drops one
+with D, finds Approve off, decides the third and approves, with the
+approval in `project.toml` as `via = "window"`. A stretch set with `i` and
+`o` is written with `at` and `to`. `o` before `i` shows the line and
+writes nothing. With another page showing, the keys do nothing. Send back
+lists the open notes and sends them. The PR has a snapshot of a clip with
+a point note and a stretch on its strip.
+
+**M7-5a Stream page: after the stream.** `stream.rs`, the third state: one
+row per stage, each taking its state from the `prep` job and the `cuts`
+step, the `edits` step, then the `render` job and the `clips` step. A
+failed job shows its last log line and a way to Activity. While `edits`
+waits on the agent, the page shows the sentence to paste and a Copy
+button. Once `clips` is waiting for you, the Stream page shows M7-5b's
+Review.
+Done when: a test on an ended stream made in the test finds the right rows
+while `prep` runs, while `edits` waits on the agent (and Copy puts the
+sentence on the clipboard), after a `render` that failed, and with `clips`
+in review. The PR has a snapshot.
+
+**M7-6 Posting panel.** `post.rs`: the side panel for one kept clip.
+`short_upload` adds the clip's upload step. The title, description and
+tags come from the sheet. The old window showed the sheet and didn't edit
+it. Here a changed field is a note for the agent, sent with Send back, and
+"Approve and post" posts the sheet as it stands, so the panel says so
+while a field differs from the sheet. A thumbnail picked here is checked
+(1280×720, PNG or JPEG, under 2 MB) and attached through an operation, not
+copied in by the window. If no operation can attach one to a step that's
+waiting for you, add a small one. Visibility shows the niche's setting.
+Progress comes from the upload job, and a clip's posted or failed state
+shows on its thumbnail in Review. A channel that isn't signed in is said
+so, with the way to Settings.
+Done when: a test against the stand-in YouTube server the upload tests use
+keeps a clip, opens the panel, attaches a thumbnail, approves and finds
+one `post` row. A thumbnail of the wrong size shows the rule and attaches
+nothing. A changed title goes back as a note and posts nothing. The PR has
+snapshots of the panel before and after the post.
+
+**M7-7a Videos: the list and a project's page.** `videos.rs`. The list:
+one card per project with its title, workflow, the step waiting for you
+and when it last changed; "New video" and "Add existing folder" with
+native pickers; Remove asks first and calls `project_remove`. A project's
+page: the steps down the left with WINDOW.md's words, and the selected
+step on the right with its version and state, Approve and Send back, the
+claim line with Unclaim, the files, a preview by kind (text, image, PDF,
+audio, video, with the preview copy when macOS can't play the file), and
+notes, using M7-5b's player controls, strip and notes panel.
+Done when: a test adds a folder made in the test, opens its script step in
+review, adds a note, sends it back and finds `redo` in `project.toml`.
+Tests cover Approve with `via = "window"`, Unclaim on a stale claim, and
+Remove leaving the folder on disk. The PR has snapshots of the list, a
+script in review and a video with a note on its strip.
+
+**M7-7b Videos: the steps with a view of their own.** What the old window
+drew specially, in the new one: the description sheet laid out as YouTube
+shows it with counts and copy buttons, the thumbnail at full and feed size
+beside the title, what changed between two versions of a text, Keep, Drop
+and Post on a film's shorts, and the upload step with M7-6's panel, the
+post's link, and the lines for a visibility Google changed or a thumbnail
+it refused.
+Done when: tests cover a sheet with a field over its limit shown with its
+count, a short kept and its upload step added, and an upload step that's
+posted showing its link. The PR has snapshots of a sheet in review, a
+thumbnail step, and a posted upload step.
+
+**M7-8 Ideas and Activity.** `ideas.rs`: a card per niche with its last
+scan and shortlist, "Scan now" (it fetches the feeds only, and says so),
+and "Make a video" with a suggested folder, a picker and `topic_pick`.
+`activity.rs`: running jobs then finished ones, a job's log in a pane that
+follows new lines, Cancel that asks first, a 5-second poll, and the banner
+with waiting jobs while a stream is live. Rated medium, not WINDOW.md's
+easy: it's two new pages, not a mechanical change.
+Done when: tests cover the empty state with no niche, a shortlist item
+made into a project, a running job's log shown, a cancel confirmed, and
+the banner while a live file exists. The PR has a snapshot of each page.
+
+**M7-9 Make the new window the default.** No arguments opens the egui
+window, and `window` goes. Delete `tauri`, `tauri-plugin-global-shortcut`
+and `tauri-build` from the manifests, and `ui/`, `tauri.conf.json`,
+`capabilities/`, `app/gen/` with its line in `.gitignore`, `build.rs` and
+the Tauri code in `main.rs` and `keys.rs`. Add `scripts/bundle.sh`, which
+builds a release and writes an unsigned `mockingbird-studio.app` with an
+`Info.plist`, an icon made from `app/icons/icon.png`, and `docs/OBS.md` in
+its Resources for Welcome's "How?". Bring the README,
+`docs/CLAUDE_DESKTOP.md` and LIVE.md's lines about the keys up to date, and
+take the "until M7-9" sentences out of AGENTS.md and DESIGN.md. The PR
+lists every control the old window had beside the control that replaces
+it. A control with no replacement stops the task: report it instead of
+deleting.
+Done when: there's no HTML, CSS or JavaScript in the repo and no `tauri`
+in `Cargo.lock`. The three checks pass. The app `bundle.sh` writes opens
+the window, its binary still answers `mcp`, and "How?" opens the bundled
+`docs/OBS.md`. The PR has the table of old and new controls.
+
+### Needs money
+
+Nothing in M7. N1 and N2 above stay as they are (W4). The one thing near
+M7 that would cost money is signing and notarising the `.app`, which needs
+Apple's Developer Program at $99 a year. WINDOW.md leaves it out, so it
+isn't a task: `bundle.sh` writes an unsigned app, as the Tauri build did.
+
 ## What changed in this revision
 
 | Before | Now |
@@ -414,3 +721,4 @@ Two things N2 needs that aren't money, and belong to mockingbird's repo:
 | M4-1 to M4-3, workflows | M5-1 to M5-3 |
 | | New: M5-4, posting a film's shorts |
 | M1-2 | The built-in workflow has twelve steps, not ten |
+| The window: Tauri, with HTML, CSS and JavaScript in `ui/` | M7, added 30 November 2026: rebuilt in Rust with egui in 15 tasks. Tauri and `ui/` go in M7-9 |

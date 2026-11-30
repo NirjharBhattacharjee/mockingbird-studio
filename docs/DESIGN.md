@@ -6,6 +6,7 @@ and revised the same day after the owner's decisions.
 [PRD.md](./PRD.md) says what gets built and why. This says how. M1 is
 designed in full. M2 to M5 are designed far enough that M1's files don't have
 to change shape later. M6, live streams, is designed in [LIVE.md](./LIVE.md).
+M7, the window rebuilt in Rust, is designed in [WINDOW.md](./WINDOW.md).
 
 ## The shape
 
@@ -16,7 +17,7 @@ ever opens is on 127.0.0.1, for the minutes a Google sign-in takes.
 ```
 Claude Desktop ──stdio──▶ mockingbird-studio mcp ───┐
 a terminal ─────────────▶ mockingbird-studio <op> ──┤
-the window (Tauri) ─────▶ invoke("op", …) ──────────┼─▶ core ─▶ project.toml
+the window ─────────────▶ ops::dispatch(…) ─────────┼─▶ core ─▶ project.toml
 launchd, at scan time ──▶ mockingbird-studio scan ──┤           ~/.mockingbird-studio/
                           mockingbird-studio runner ┘
                             │  (detached, lives while there are jobs)
@@ -417,7 +418,7 @@ does. Each operation is a tool with a JSON schema. It's built on `rmcp`, the
 Rust MCP SDK (3.x on crates.io today), which also has the client M2 needs.
 
 - Nothing but protocol messages goes to stdout. Logs go to stderr.
-- In `mcp` mode the binary returns before any Tauri code runs, so no window
+- In `mcp` mode the binary returns before any window code runs, so no window
   or dock icon appears.
 - Every tool reply ends with one line: how many notes are open and which
   steps are waiting on the agent.
@@ -437,38 +438,13 @@ full path to the binary:
 
 ### The window
 
-Plain HTML, CSS and JavaScript in `ui/`, with no framework, no build step
-and nothing loaded from the network. It calls one Tauri command,
-`op(name, args)`.
+Rebuilt in M7 as native Rust with egui, in `app/src/ui/`. Its pages, words,
+look, architecture and tests are in [WINDOW.md](./WINDOW.md). It calls
+`ops::dispatch(name, args, Via::Window)` and nothing else in core.
 
-```
-┌─────────────┬────────────────────────────────────────┬──────────────────┐
-│ Projects    │ script · round 2 · waiting for you     │ Notes            │
-│             │ ┌────────────────────────────────────┐ │                  │
-│ Example     │ │                                    │ │ ● line 12: say   │
-│  research ✓ │ │   the file: text, PDF, image,      │ │   where the      │
-│  script   ● │ │   audio or video                   │ │   number comes   │
-│  voice    · │ │                                    │ │   from           │
-│  look     · │ └────────────────────────────────────┘ │ ✓ 0:04 this card │
-│  …          │ files: script.md   script.pdf          │   stays too long │
-│             │                                        │                  │
-│             │ [ Approve ]  [ Redo with a note… ]     │ [ Add a note ]   │
-└─────────────┴────────────────────────────────────────┴──────────────────┘
-```
-
-- A file is shown with the element WebKit already has for it: `<pre>`,
-  `<img>`, `<audio>`, `<video>`, and `<embed>` for a PDF. Markdown is shown
-  as text until someone asks for more.
-- "Add a note" on an audio or video file takes the player's current time.
-  Clicking a timed note seeks to it.
-- Local files reach the page through Tauri's asset protocol. Its scope is
-  the project folders in the list, nothing wider.
-- Text from notes, agents and feeds is set with `textContent`, never as
-  HTML.
-- The page asks for `status` every 2 seconds while it's visible. If that
-  feels slow, watch the files and emit an event instead.
-- Controls are real buttons with labels. Space plays and pauses, `n` adds a
-  note at the current time.
+Until M7-9 merges, the window this section used to describe still opens
+when the binary gets no arguments: plain HTML, CSS and JavaScript in `ui/`,
+calling one Tauri command, `op(name, args)`. Don't add to it.
 
 ## Jobs (M2)
 
@@ -803,9 +779,10 @@ feeds = ["https://example.com/feed.xml"]
   logs it.
 - Nothing is posted before the upload step's approval is in `project.toml`.
   An approval that came through MCP posts private.
-- The window loads nothing remote. Its content security policy allows the
-  app's own files and the asset protocol.
-- The window can read files only inside the listed project folders.
+- The window loads nothing remote. It's native, with no web view, and
+  text from an agent or a feed is shown as plain text, never as a link.
+- The window can read files only inside the listed project folders, or a
+  file the user just picked.
 - Operations refuse paths outside the project folder.
 - Jobs run only mockingbird, ffmpeg, the tools you declared and the upload.
   M6 adds a second use of ffmpeg and the render command you set: D11 and
@@ -829,24 +806,27 @@ feeds = ["https://example.com/feed.xml"]
   `MOCKINGBIRD_STUDIO_BROWSER` replaces `open`, and
   `MOCKINGBIRD_STUDIO_KEYCHAIN_DIR` keeps Keychain items in a folder. Only
   debug builds read them.
-- The window holds almost no logic. Its evidence is screenshots in the PR.
+- The window's pages are driven headless with `egui_kittest`, and PRs
+  carry snapshot images. See [WINDOW.md](./WINDOW.md#testing).
 
 ## Code layout
 
 ```
 Cargo.toml      a workspace
 core/           the studio-core library: files, operations, CLI, MCP server,
-                runner. No Tauri.
+                runner. No window code.
 app/            the binary: arguments go to core, no arguments opens the window
-ui/             index.html, app.js, style.css
 ```
 
-Two crates, so `cargo test -p studio-core` never builds WebKit. The library
-isn't named `core`, which is the name of Rust's own.
+`app/src/` and the window's dependencies are laid out in
+[WINDOW.md](./WINDOW.md#architecture). Until M7-9 merges, `ui/` and the
+`tauri` crates are still there for the old window.
 
-Dependencies for M1: `tauri` (the stable 2.x line, not the 3.0 alpha
-crates.io also lists), `serde`, `toml`, `serde_json`, `clap`, `rmcp`, and
-one time crate. M3 adds an HTTP client and Keychain access. M4 adds
+Two crates, so `cargo test -p studio-core` never builds the window. The
+library isn't named `core`, which is the name of Rust's own.
+
+Core's dependencies for M1: `serde`, `toml`, `serde_json`, `clap`, `rmcp`,
+and one time crate. M3 adds an HTTP client and Keychain access. M4 adds
 `feed-rs`.
 
 ## Left out on purpose
@@ -855,7 +835,7 @@ one time crate. M3 adds an HTTP client and Keychain access. M4 adds
 |---|---|
 | A daemon | polling files is too slow, or writes contend |
 | A database | a query over scans or jobs is slow on files |
-| A UI framework or a bundler | never, by AGENTS.md |
+| A web view, a second toolkit or a bundler | never, by AGENTS.md |
 | A Markdown renderer | reading scripts as plain text gets in the way |
 | Pushing notes into a chat | never. `wait` is the nearest thing (PRD F3) |
 | Editing on the timeline | never. That's the agent and mockingbird |

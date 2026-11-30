@@ -5,9 +5,10 @@ first: it says what the app is and why it exists.
 
 ## What lives here
 
-The app is a Rust Tauri app: an MCP server, a job runner and one window.
-The window's UI is plain HTML, CSS and JavaScript, with no framework and no
-build step.
+The app is a Rust app: an MCP server, a job runner and one window. The
+window is Rust in `app/src/ui/`, built with egui (eframe).
+[docs/WINDOW.md](./docs/WINDOW.md) says how. Until M7-9 merges, the old
+Tauri window in `ui/` is still here. Don't add to it.
 
 Not here:
 
@@ -55,7 +56,9 @@ and say so. Don't implement it quietly.
   `project.toml`. A video goes up private unless the niche says otherwise.
 - The Google token stays in the macOS Keychain. It never goes into a project
   folder, a config file, a log or a tool's reply.
-- Tauri is the only GUI. No Electron, no bundled browser, no other toolkit.
+- The window is native Rust, built with egui (eframe). No webview, no
+  Electron, no bundled browser, no other toolkit. The old Tauri window is
+  the one exception, until M7-9 deletes it.
 - Never open mockingbird's `data.db`. Talk to mockingbird through its MCP
   server or CLI.
 - Every step works with the window closed. The MCP tools and the CLI must do
