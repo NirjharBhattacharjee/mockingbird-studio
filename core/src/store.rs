@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::project::{Project, Result, SCHEMA};
+use serde_json::{Value, json};
+
+use crate::ops::Args;
+use crate::project::{Project, Result, SCHEMA, Via};
 
 pub const PROJECT_FILE: &str = "project.toml";
 
@@ -167,6 +170,29 @@ pub(crate) fn update_json<T: Serialize + DeserializeOwned, R>(
         write_json(path, &value)?;
         Ok(r)
     })
+}
+
+/// `project_remove`: takes a folder off the list in config.toml and leaves
+/// everything in it alone. Refused for the stream that's live.
+pub(crate) fn project_remove(a: &Args, _: Via) -> Result<Value> {
+    let arg = a.text("project");
+    // A folder whose project.toml has gone still comes off the list.
+    let dir = crate::ops::project_dir(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
+    if crate::live::live_path().is_some_and(|l| l == dir) {
+        return Err(format!(
+            "{} is the stream that's live: stream_end first",
+            dir.display()
+        ));
+    }
+    update_config(|c| {
+        let before = c.projects.len();
+        c.projects.retain(|p| p != &dir);
+        if c.projects.len() == before {
+            return Err(format!("{} isn't on the list", dir.display()));
+        }
+        Ok(())
+    })?;
+    Ok(json!({"removed": dir}))
 }
 
 #[cfg(test)]

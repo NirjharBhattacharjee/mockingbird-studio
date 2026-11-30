@@ -30,7 +30,7 @@ pub enum RenderBackend {
 }
 
 impl RenderBackend {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             RenderBackend::Local => "local",
             RenderBackend::Command(_) => "command",

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use studio_core::{live, ops, project::Via, store};
 use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const DEFAULTS: [(u64, &str); 3] = [
     (1, "Control+Alt+1"),
@@ -49,11 +49,7 @@ fn wanted() -> Result<Vec<Key>, String> {
 }
 
 fn parse(text: &str) -> Result<Shortcut, String> {
-    let key: Shortcut = text.parse().map_err(|e| format!("{e}"))?;
-    if !key.mods.intersects(Modifiers::CONTROL | Modifiers::SUPER) {
-        return Err("macOS refuses a shortcut whose only modifiers are Option and Shift; add Control or Command".into());
-    }
-    Ok(key)
+    live::key(text)
 }
 
 /// What a key press does: a marker with `via = "window"`.

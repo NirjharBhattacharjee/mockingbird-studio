@@ -1,5 +1,5 @@
 //! The stream operations against a stand-in OBS: a WebSocket server on
-//! 127.0.0.1 that speaks obs-websocket's hello, password check and the five
+//! 127.0.0.1 that speaks obs-websocket's hello, password check and the six
 //! requests the app sends.
 
 use std::fs;
@@ -80,6 +80,7 @@ fn serve(tcp: TcpStream, s: Shared) {
                 json!({"outputPath": st.dir.join("rec.mkv")})
             }
             "GetRecordDirectory" => json!({"recordDirectory": st.dir}),
+            "GetVersion" => json!({"obsVersion": "31.0.2", "obsWebSocketVersion": "5.5.4"}),
             _ => panic!("unexpected request {kind}"),
         };
         drop(st);
@@ -340,4 +341,50 @@ fn a_file_is_never_taken_when_obs_never_recorded_this_stream() {
         &mut r,
     )
     .unwrap();
+}
+
+#[test]
+fn obs_check_says_what_obs_is_doing_and_never_the_password() {
+    let _one = setup();
+    let mut r = vec![];
+    let s = Arc::new(Mutex::new(State::default()));
+    let port = fake(&s);
+    settings(port, PASSWORD);
+    let v = run("obs_check", json!({}), &mut r).unwrap();
+    assert_eq!(v["reachable"], true, "{v}");
+    assert_eq!(v["port"], port);
+    assert_eq!(v["version"], "31.0.2");
+    assert_eq!(v["recording"], false);
+    assert_eq!(v["streaming"], false);
+
+    {
+        let mut st = s.lock().unwrap();
+        st.recording = Some(Instant::now());
+        st.streaming = true;
+    }
+    let v = run("obs_check", json!({}), &mut r).unwrap();
+    assert_eq!(v["recording"], true, "{v}");
+    assert_eq!(v["streaming"], true, "{v}");
+
+    settings(port, "wrong");
+    let v = run("obs_check", json!({}), &mut r).unwrap();
+    assert_eq!(v["reachable"], false, "{v}");
+    assert_eq!(v["port"], port);
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("refused the password"), "{e}");
+
+    let dead = dead_port();
+    settings(dead, PASSWORD);
+    let v = run("obs_check", json!({}), &mut r).unwrap();
+    assert_eq!(v["reachable"], false, "{v}");
+    assert_eq!(v["port"], dead);
+    assert!(
+        v["error"].as_str().unwrap().contains("didn't answer"),
+        "{v}"
+    );
+
+    for reply in &r {
+        assert!(!reply.contains(PASSWORD), "{reply}");
+        assert!(!reply.contains("wrong"), "{reply}");
+    }
 }
