@@ -638,3 +638,227 @@ fn a_full_disk_stops_the_recording_and_the_encoder_carries_on() {
     wait_for("the encoder to stop", 15, || lock_free(&home));
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// A stand-in OBS that only listens: a stream on Studio's encoder must
+/// never connect to it. Its settings file goes in `MOCKINGBIRD_STUDIO_OBS`.
+struct NoObs(std::net::TcpListener, PathBuf);
+
+impl NoObs {
+    fn new(home: &Path) -> NoObs {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let file = home.join("obs.json");
+        let port = l.local_addr().unwrap().port();
+        fs::write(
+            &file,
+            json!({"server_enabled": true, "server_port": port, "server_password": "x"})
+                .to_string(),
+        )
+        .unwrap();
+        NoObs(l, file)
+    }
+
+    fn env(&self) -> (&'static str, &str) {
+        ("MOCKINGBIRD_STUDIO_OBS", self.1.to_str().unwrap())
+    }
+
+    fn untouched(&self) -> bool {
+        matches!(self.0.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
+/// `cli` with more environment.
+fn cli_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Value, String> {
+    let mut args = args.to_vec();
+    args.push("--json");
+    let out = run(home, &args, env);
+    if out.status.success() {
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// A home whose config chooses Studio's encoder, and a stream's project in it.
+fn studio_stream(name: &str, more: &str) -> (PathBuf, String) {
+    let home = home(name);
+    let config = home.join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[live]\nencoder = \"studio\"\n");
+    text.push_str(more);
+    fs::write(&config, text).unwrap();
+    let d = home.join("s").to_str().unwrap().to_string();
+    let args = [
+        "project-new",
+        "--dir",
+        &d,
+        "--title",
+        "s",
+        "--workflow",
+        "live",
+    ];
+    cli(&home, &args).unwrap();
+    (home, d)
+}
+
+fn time(v: &Value) -> jiff::Timestamp {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// Issue #148: a stream on Studio's encoder takes over the preview, marks
+/// against Studio's clock, reports the encoder, and ends by stopping it,
+/// all without a word to OBS.
+#[test]
+fn a_stream_on_studios_encoder_starts_marks_and_ends() {
+    let (home, d) = studio_stream("studio", "");
+    let _cleanup = Cleanup(home.clone());
+    let obs = NoObs::new(&home);
+    let env = [obs.env()];
+    let pid = cli(&home, &["preview", "--on", "yes"]).unwrap()["pid"].clone();
+
+    let v = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap();
+    assert_eq!(v["encoder"]["state"], "live", "{v}");
+    assert_eq!(v["encoder"]["pid"], pid, "took over the preview: {v}");
+    assert!(v["record_only"].is_string(), "{v}");
+    assert!(v["obs"].is_null(), "{v}");
+    let live = &v["live"];
+    assert_eq!(live["encoder"], "studio", "{v}");
+    let zero = time(&live["record_zero"]);
+    assert_eq!(fs::read_to_string(home.join("live")).unwrap(), d);
+    let toml = fs::read_to_string(Path::new(&d).join("project.toml")).unwrap();
+    assert!(toml.contains("encoder = \"studio\""), "{toml}");
+
+    for minutes in ["1", "3", "5"] {
+        let m = cli_env(&home, &["mark", "--minutes", minutes], &env).unwrap();
+        assert!(m["warning"].is_null(), "{m}");
+        let marker = &m["marker"];
+        let expected = (time(&marker["at"]) - zero).as_secs_f64();
+        let timecode = marker["timecode"].as_f64().unwrap();
+        assert!(
+            (timecode - expected).abs() < 1e-3,
+            "{timecode} against {expected}"
+        );
+    }
+
+    let s = cli_env(&home, &["stream-status"], &env).unwrap();
+    assert_eq!(s["encoder"]["state"], "live", "{s}");
+    assert!(s["obs"].is_null(), "{s}");
+    assert_eq!(s["markers"].as_array().unwrap().len(), 3, "{s}");
+    assert!(
+        cli(&home, &["jobs"]).unwrap()["held"]
+            .as_str()
+            .unwrap()
+            .contains("is live"),
+    );
+
+    let v = cli_env(&home, &["stream-end", "--project", &d], &env).unwrap();
+    assert_eq!(v["encoder"]["state"], "stopped", "{v}");
+    assert!(v["prep"]["id"].is_string(), "{v}");
+    assert_eq!(v["live"]["state"], "ended", "{v}");
+    assert!(lock_free(&home));
+    assert!(!home.join("live").exists());
+    assert!(obs.untouched(), "OBS was contacted");
+}
+
+/// Issue #148: a go_live_check problem refuses the start before anything
+/// starts; a refusal after the encoder started stops it again.
+#[test]
+fn a_start_with_a_problem_leaves_no_live_file() {
+    let platform = "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\n";
+    let (home, d) = studio_stream("problem", platform);
+    let _cleanup = Cleanup(home.clone());
+    let keys = home.join("keys");
+    let env = [("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keys.to_str().unwrap())];
+    let e = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap_err();
+    assert!(e.contains("yt has no stream key"), "{e}");
+    assert!(!home.join("live").exists());
+    assert!(lock_free(&home), "no encoder was started");
+
+    // Not a stream's project: refused once the encoder is up, and it's
+    // stopped again.
+    let other = home.join("film");
+    let o = other.to_str().unwrap();
+    let args = [
+        "project-new",
+        "--dir",
+        o,
+        "--title",
+        "f",
+        "--workflow",
+        "explainer",
+    ];
+    cli(&home, &args).unwrap();
+    fs::write(home.join("config.toml"), "[live]\nencoder = \"studio\"\n").unwrap();
+    let e = cli(&home, &["stream-start", "--project", o]).unwrap_err();
+    assert!(e.contains("needs a cuts step"), "{e}");
+    assert!(!home.join("live").exists());
+    assert!(lock_free(&home), "the encoder it started is stopped");
+}
+
+/// Issue #148: an encoder that dies mid-stream is reported with its last
+/// log line, and the stream stays live. stream_end still queues prep.
+#[test]
+fn a_dead_encoder_is_reported_and_the_stream_still_ends() {
+    let (home, d) = studio_stream("dead", "");
+    let _cleanup = Cleanup(home.clone());
+    let obs = NoObs::new(&home);
+    let env = [obs.env()];
+    let v = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap();
+    signal("-KILL", v["encoder"]["pid"].as_u64().unwrap());
+    wait_for("the encoder to die", 5, || lock_free(&home));
+
+    let s = cli_env(&home, &["stream-status"], &env).unwrap();
+    assert_eq!(s["encoder"]["state"], "failed", "{s}");
+    assert!(
+        s["encoder"]["log"].as_str().unwrap().contains("live"),
+        "{s}"
+    );
+    assert_eq!(s["live"]["state"], "live", "{s}");
+    assert!(home.join("live").exists());
+    // Marks still have a timecode from the clock.
+    let m = cli_env(&home, &["mark", "--minutes", "1"], &env).unwrap();
+    assert!(m["marker"]["timecode"].is_number(), "{m}");
+
+    let v = cli_env(&home, &["stream-end", "--project", &d], &env).unwrap();
+    assert!(v["prep"]["id"].is_string(), "{v}");
+    assert_eq!(v["live"]["state"], "ended", "{v}");
+    assert!(!home.join("live").exists());
+    assert!(obs.untouched(), "OBS was contacted");
+}
+
+/// Issue #148: from the test source through three marks and stream_end to
+/// three cuts with their transcripts. Needs the GPU, VideoToolbox, ffmpeg
+/// and mockingbird on the PATH.
+#[test]
+#[ignore]
+fn the_test_source_through_three_marks_to_three_cuts() {
+    let (home, d) = studio_stream("cuts", "pad_seconds = 2\n");
+    let _cleanup = Cleanup(home.clone());
+    let test = [("MOCKINGBIRD_STUDIO_CAPTURE", "test")];
+    let v = cli_env(&home, &["stream-start", "--project", &d], &test).unwrap();
+    assert!(v["live"]["record_zero"].is_string(), "{v}");
+    for minutes in ["1", "3", "5"] {
+        std::thread::sleep(Duration::from_secs(4));
+        cli(&home, &["mark", "--minutes", minutes]).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let v = cli(&home, &["stream-end", "--project", &d]).unwrap();
+    let file = Path::new(&d).join("recording.mov");
+    assert_eq!(v["live"]["recording"], json!(file), "{v}");
+    let id = v["prep"]["id"].as_str().unwrap().to_string();
+    wait_for("the prep job", 600, || {
+        let j = cli(&home, &["job", "--id", &id]).unwrap();
+        !matches!(j["state"].as_str(), Some("queued" | "running"))
+    });
+    let j = cli(&home, &["job", "--id", &id]).unwrap();
+    assert_eq!(j["state"], "done", "{j}");
+    let cuts = Path::new(&d).join("cuts");
+    for n in ["01", "02", "03"] {
+        assert!(cuts.join(format!("{n}.mp4")).is_file(), "{n}.mp4");
+        // The test source says nothing, so a transcript may be empty.
+        assert!(cuts.join(format!("{n}.txt")).is_file(), "{n}.txt");
+    }
+    let s = cli(&home, &["status", "--project", &d]).unwrap();
+    assert_eq!(s["steps"][0]["state"], "done", "{s}");
+    fs::remove_dir_all(&home).unwrap();
+}

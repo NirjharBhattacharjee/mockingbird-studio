@@ -225,6 +225,7 @@ fn serve() -> Result<(), String> {
     // The recording while live, or why it couldn't start.
     let mut recording: Option<Recording> = None;
     let mut record_error: Option<String> = None;
+    let mut into: Option<(String, Timestamp)> = None;
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -365,6 +366,7 @@ fn serve() -> Result<(), String> {
                         // Live either way: a recording that can't start is
                         // said in the status, and the stream goes on.
                         state = "live";
+                        into = Some((folder.to_string(), Timestamp::now()));
                         // Nothing captured means nothing recorded.
                         if let Some((_, pipeline)) = &feed {
                             match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
@@ -426,7 +428,7 @@ fn serve() -> Result<(), String> {
                 heard.as_mut().map_or([0.0; 2], |(s, _)| s.levels()),
                 &mic,
                 &system,
-                recording_view(&recording, &record_error),
+                recording_view(&recording, &record_error, &into),
             )) {
                 eprintln!("encoder: {e}");
             }
@@ -459,7 +461,7 @@ fn serve() -> Result<(), String> {
         [0.0; 2],
         &mic,
         &system,
-        recording_view(&recording, &record_error),
+        recording_view(&recording, &record_error, &into),
     ))
 }
 
@@ -474,16 +476,25 @@ fn record_sound(recording: &mut Option<Recording>, packets: &mut u64, out: Vec<V
 }
 
 /// The status's `recording`: the file, or why there's none.
-fn recording_view(recording: &Option<Recording>, error: &Option<String>) -> Value {
-    match (recording, error) {
-        (Some(r), e) => {
-            let mut v = r.view();
-            v["error"] = json!(e);
-            v
-        }
-        (None, Some(e)) => json!({"error": e}),
-        (None, None) => Value::Null,
-    }
+/// `into` is the record command's folder and time. With nothing captured,
+/// that time stands for the first frame, so a stream's markers still get a
+/// timecode in tests.
+fn recording_view(
+    recording: &Option<Recording>,
+    error: &Option<String>,
+    into: &Option<(String, Timestamp)>,
+) -> Value {
+    let Some((folder, at)) = into else {
+        return Value::Null;
+    };
+    let mut v = match recording {
+        Some(r) => r.view(),
+        None if error.is_none() => json!({"path": null, "record_zero": at, "writing": false}),
+        None => json!({}),
+    };
+    v["folder"] = json!(folder);
+    v["error"] = json!(error);
+    v
 }
 
 #[cfg(test)]

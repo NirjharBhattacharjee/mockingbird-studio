@@ -536,13 +536,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_start",
-        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. Asks OBS to record if it isn't; obs says when OBS didn't answer.",
+        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. With [live] encoder = obs, asks OBS to record if it isn't; obs says when OBS didn't answer. With studio, refused when go_live_check has a problem; starts Studio's encoder, or takes over its preview, and has it record into the project's folder; encoder is its status. It records only: it never goes on air.",
         args: &[PROJECT],
         run: live::stream_start,
     },
     Op {
         name: "stream_status",
-        help: "A stream's state, how long it has run, its plan with each section's planned start (starts, in seconds), the current section while live (section: id, title, points, spent and planned seconds, next title; null once every section is ticked), its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer.",
+        help: "A stream's state, how long it has run, its plan with each section's planned start (starts, in seconds), the current section while live (section: id, title, points, spent and planned seconds, next title; null once every section is ticked), its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live on OBS, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer. On Studio's encoder, encoder is its status (state, recording, sources; log with its last line when it has failed), OBS isn't asked, and the stream stays live until stream_end.",
         args: &[opt(
             "project",
             Text,
@@ -552,7 +552,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "mark",
-        help: "Mark the last 1, 3 or 5 minutes of the live stream, with the clock time and OBS's timecode. The marker is written even when OBS doesn't answer or isn't recording; warning says so.",
+        help: "Mark the last 1, 3 or 5 minutes of the live stream, with the clock time and its timecode: OBS's, or on Studio's encoder the clock less record_zero. The marker is written even when OBS doesn't answer or isn't recording; warning says so.",
         args: &[
             req("minutes", Integer, "1, 3 or 5."),
             opt("label", Text, "A few words about the moment."),
@@ -607,7 +607,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_end",
-        help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. Refused while OBS is broadcasting. If OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On a live file whose project has gone, only clears the file.",
+        help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. On OBS: refused while OBS is broadcasting; if OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On Studio's encoder: stops it and waits for its file, or takes the file as it stands when the encoder has died. On a live file whose project has gone, only clears the file.",
         args: &[
             PROJECT,
             opt(
@@ -661,7 +661,7 @@ pub const OPS: &[Op] = &[
             opt(
                 "encoder",
                 Text,
-                "obs or studio. Studio's own encoder isn't in this build yet, so studio is refused.",
+                "obs or studio: who records the stream. With studio, Studio's own encoder records it into the stream's folder and markers take their timecode from its clock. It records only: sending to the platforms comes in a later build.",
             ),
             opt(
                 "card",
