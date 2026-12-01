@@ -63,6 +63,16 @@ pub struct Live {
     pub ended: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<String>,
+    /// The clock time Studio's recording stopped before the stream ended,
+    /// such as when the disk was nearly full, and why (ENCODER.md, Record).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_time"
+    )]
+    pub record_stopped: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_stopped_why: Option<String>,
     pub next_marker: u64,
     #[serde(flatten)]
     pub rest: toml::Table,
@@ -438,6 +448,8 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
                     record_zero: None,
                     ended: None,
                     recording: None,
+                    record_stopped: None,
+                    record_stopped_why: None,
                     next_marker: 1,
                     rest: Default::default(),
                 };
@@ -702,6 +714,20 @@ pub(crate) fn suggest(a: &Args, _: Via) -> Result<Value> {
     view_of(&dir)
 }
 
+/// For the encoder: its recording of the stream in `dir` stopped early, at
+/// `at`, because `why`. The first stop is kept.
+pub fn recording_stopped(dir: &Path, at: Timestamp, why: &str) -> Result<()> {
+    store::update_project(dir, |p| {
+        let mut live = started(p)?;
+        if live.record_stopped.is_none() {
+            live.record_stopped = Some(at);
+            live.record_stopped_why = Some(why.into());
+            put(p, "live", &live)?;
+        }
+        Ok(())
+    })
+}
+
 /// `stream_end`: ends the stream, records the recording and removes the
 /// live file. On a live file whose project has gone, only clears the file;
 /// on a stream already ended whose file is still there, only removes it.
@@ -942,6 +968,42 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
 mod tests {
     use super::*;
 
+    /// Issue #147: the encoder writes the first early stop, and only that.
+    #[test]
+    fn the_first_early_stop_of_the_recording_is_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = Project::new("S", None, "live", Timestamp::now()).unwrap();
+        let none = |p: &mut Project| {
+            put(
+                p,
+                "live",
+                &Live {
+                    state: LiveState::Live,
+                    started: "2026-12-01T14:00:05Z".parse().unwrap(),
+                    record_zero: None,
+                    ended: None,
+                    recording: None,
+                    record_stopped: None,
+                    record_stopped_why: None,
+                    next_marker: 1,
+                    rest: Default::default(),
+                },
+            )
+        };
+        assert!(recording_stopped(t.path(), Timestamp::now(), "x").is_err());
+        none(&mut p).unwrap();
+        store::create_project(t.path(), &p).unwrap();
+        let first: Timestamp = "2026-12-01T15:00:00Z".parse().unwrap();
+        recording_stopped(t.path(), first, "the disk was nearly full").unwrap();
+        recording_stopped(t.path(), Timestamp::now(), "later").unwrap();
+        let live = started(&read(t.path()).unwrap()).unwrap();
+        assert_eq!(live.record_stopped, Some(first));
+        assert_eq!(
+            live.record_stopped_why.as_deref(),
+            Some("the disk was nearly full")
+        );
+    }
+
     #[test]
     fn the_tables_round_trip_through_project_toml() {
         let mut p = Project::new("S", None, "live", Timestamp::now()).unwrap();
@@ -951,6 +1013,8 @@ mod tests {
             record_zero: None,
             ended: None,
             recording: None,
+            record_stopped: Some("2026-12-01T15:10:00Z".parse().unwrap()),
+            record_stopped_why: Some("the disk was nearly full".into()),
             next_marker: 2,
             rest: Default::default(),
         };
