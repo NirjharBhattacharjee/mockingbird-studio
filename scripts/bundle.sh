@@ -29,6 +29,8 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
 
 VERSION=$(cargo metadata --no-deps --format-version 1 --manifest-path "$REPO/Cargo.toml" |
   python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "mockingbird-studio"))')
+# LSUIElement: the encoder and the permission check, started from this
+# bundle, show no Dock icon. The window makes itself an ordinary app.
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -44,6 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSUIElement</key><true/>
   <key>NSCameraUsageDescription</key><string>Studio puts your camera in the stream.</string>
   <key>NSMicrophoneUsageDescription</key><string>Studio puts your voice in the stream.</string>
 </dict>

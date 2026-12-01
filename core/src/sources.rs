@@ -355,10 +355,10 @@ fn permissions() -> Result<Value> {
         }
         return Ok(v);
     }
-    let out = encoder::dir().join(format!("permissions-{}.json", std::process::id()));
+    let out = answer_path();
     std::fs::create_dir_all(encoder::dir())
         .map_err(|e| format!("can't make {}: {e}", encoder::dir().display()))?;
-    let ran = encoder::studio_app(&["permissions"], &out)
+    let ran = encoder::studio_app(&["permissions"], &out, Path::new("/dev/null"))?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -379,6 +379,14 @@ fn permissions() -> Result<Value> {
     Err(format!(
         "can't ask macOS what Studio may capture ({why}). Studio has to be an app for that: run scripts/bundle.sh, then start Studio from the app it makes."
     ))
+}
+
+/// A file for one answer to [`permissions`], never another call's: the
+/// MCP server and the window may ask at once.
+fn answer_path() -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    encoder::dir().join(format!("permissions-{}-{n}.json", std::process::id()))
 }
 
 const WHERE: &str = "System Settings, Privacy & Security";
@@ -474,5 +482,18 @@ mod tests {
         assert!(f.has_screen("window:Safari") && !f.has_screen("window:Mail"));
         assert!(!f.has_screen("Safari"));
         assert_eq!(screen_name("window:Safari"), "Safari's window");
+    }
+
+    /// Two answers asked for at once never share a file.
+    #[test]
+    fn concurrent_permission_checks_answer_in_files_of_their_own() {
+        let ask = || std::thread::spawn(|| (0..100).map(|_| answer_path()).collect::<Vec<_>>());
+        let (a, b) = (ask(), ask());
+        let mut all = a.join().unwrap();
+        all.extend(b.join().unwrap());
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 }

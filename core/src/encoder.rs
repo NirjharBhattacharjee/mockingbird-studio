@@ -76,27 +76,35 @@ pub fn capture() -> &'static str {
     }
 }
 
-/// `open` set to start a new instance of Studio's bundle with `args`, its
-/// output to `out`, and to wait while it runs: the bundle the running
-/// binary sits in, or the one LaunchServices knows by its identifier.
-/// Studio's home goes with it, as `open` passes no environment.
-pub(crate) fn studio_app(args: &[&str], out: &Path) -> Command {
+/// `open` set to start a new instance of Studio's bundle with `args`, the
+/// instance's output to `out` and its errors to `err`, and to wait while
+/// it runs. Refused outside the bundle, so LaunchServices never starts
+/// another copy of Studio, such as the one installed. `open` passes no
+/// environment: Studio's home goes with it, and in debug builds every
+/// `MOCKINGBIRD_STUDIO_*` setting.
+pub(crate) fn studio_app(args: &[&str], out: &Path, err: &Path) -> Result<Command> {
+    let app = crate::sources::bundle().ok_or(
+        "Studio has to run from its app to capture: run scripts/bundle.sh, then start Studio from the app it makes",
+    )?;
     let mut cmd = Command::new("/usr/bin/open");
     cmd.args(["-n", "-W", "--stdout"])
         .arg(out)
         .arg("--stderr")
-        .arg(out);
-    if let Some(h) = std::env::var_os("MOCKINGBIRD_STUDIO_HOME") {
-        let mut env = std::ffi::OsString::from("MOCKINGBIRD_STUDIO_HOME=");
-        env.push(h);
-        cmd.arg("--env").arg(env);
+        .arg(err);
+    for (k, v) in std::env::vars_os() {
+        let ours = k.to_str().is_some_and(|k| {
+            k == "MOCKINGBIRD_STUDIO_HOME"
+                || (cfg!(debug_assertions) && k.starts_with("MOCKINGBIRD_STUDIO_"))
+        });
+        if ours {
+            let mut env = k;
+            env.push("=");
+            env.push(v);
+            cmd.arg("--env").arg(env);
+        }
     }
-    match crate::sources::bundle() {
-        Some(app) => cmd.arg(app),
-        None => cmd.args(["-b", BUNDLE_ID]),
-    };
-    cmd.arg("--args").args(args);
-    cmd
+    cmd.arg(app).arg("--args").args(args);
+    Ok(cmd)
 }
 
 /// How long a preview runs unrenewed. Debug builds take
@@ -264,17 +272,17 @@ fn wait_up_to(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// The last line the encoder wrote to its log. Not `open`'s complaint
-/// that it can't wait on an encoder that has already exited, which follows
-/// the encoder's own last word.
+/// The last line the encoder wrote to its log, else the last `open` wrote
+/// when it started the encoder through LaunchServices.
 fn last_log_line() -> String {
-    fs::read_to_string(dir().join("log.txt"))
-        .unwrap_or_default()
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty() && !l.starts_with("Unable to block on application"))
-        .unwrap_or("nothing in its log")
-        .to_string()
+    ["log.txt", "open.txt"]
+        .iter()
+        .find_map(|f| {
+            let text = fs::read_to_string(dir().join(f)).ok()?;
+            let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+            Some(line.to_string())
+        })
+        .unwrap_or_else(|| "nothing in its log".into())
 }
 
 /// `preview`: on=yes starts the encoder in its preview state, or keeps a
@@ -311,7 +319,12 @@ pub(crate) fn start() -> Result<Value> {
         // Through LaunchServices `open` waits while the encoder runs, so
         // its pid stands for the encoder's until the lock has it.
         let pid = match capture() {
-            "display" => jobs::detach(studio_app(&["encoder"], &log), &log, "encoder")?,
+            // The encoder's own errors to its log, and `open`'s to a file
+            // of its own: two writers never share one.
+            "display" => {
+                let app = studio_app(&["encoder"], Path::new("/dev/null"), &log)?;
+                jobs::detach(app, &dir().join("open.txt"), "encoder")?
+            }
             _ => jobs::spawn_detached("encoder", &log)?,
         };
         store::write_json(&starting_path(), &pid)?;

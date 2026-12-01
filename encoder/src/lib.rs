@@ -87,6 +87,13 @@ impl Source {
         }
     }
 
+    /// Leaves out Studio's windows that opened since the capture began.
+    fn refresh(&self) {
+        if let Source::Screen(c, _) = self {
+            c.refresh();
+        }
+    }
+
     fn name(&self) -> String {
         match self {
             Source::Test(_) => "the test source".into(),
@@ -95,14 +102,31 @@ impl Source {
     }
 }
 
-/// One frame of `screen` (`display:<n>` or `window:<app>`) at 1920×1080,
-/// as RGBA, top row first, with every mockingbird-studio window left out
-/// unless `ours`. For the `#[ignore]` tests that look at real captures.
+/// One frame of `screen` (`display:<n>` or `window:<app>`) at its own
+/// shape covering 1920×1080, as RGBA, top row first, with every
+/// mockingbird-studio window left out unless `ours`. For the `#[ignore]`
+/// tests that look at real captures.
 pub fn still(screen: &str, ours: bool) -> Result<(usize, usize, Vec<u8>), String> {
+    still_after(screen, ours, || ())
+}
+
+/// [`still`], with `meanwhile` run once the capture has its first frame.
+/// The capture then looks again for Studio's windows, as the encoder does
+/// once a second, before its frame is taken.
+pub fn still_after(
+    screen: &str,
+    ours: bool,
+    meanwhile: impl FnOnce(),
+) -> Result<(usize, usize, Vec<u8>), String> {
     use objc2::AllocAnyThread;
     use objc2_core_image::{CIRenderDestination, kCIFormatRGBA8};
     use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
     let c = capture::Capture::start(screen, 1920, 1080, None, ours)?;
+    c.first()?;
+    meanwhile();
+    c.refresh();
+    // The new filter, then a frame drawn with it.
+    std::thread::sleep(std::time::Duration::from_secs(1));
     let buffer = c.first()?;
     let (w, h) = (
         CVPixelBufferGetWidth(&buffer),

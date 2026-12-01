@@ -2483,6 +2483,7 @@ dependencies = [
  "studio-core",
  "studio-encoder",
  "tempfile",
+ "winit",
 ]
 
 [[package]]

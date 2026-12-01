@@ -190,8 +190,14 @@ fn stale_why(dir: &Path) -> String {
 /// Why the runner holds jobs, or None when no stream is live and the
 /// encoder isn't running.
 pub fn held() -> Option<String> {
+    stream_held().or_else(crate::encoder::held)
+}
+
+/// Why nothing heavy may start because of the live file, or None when
+/// there's none.
+pub fn stream_held() -> Option<String> {
     if !live_file().exists() {
-        return crate::encoder::held();
+        return None;
     }
     Some(match live_path() {
         Some(dir) if missing(&dir) => format!("jobs wait: {}", stale_why(&dir)),

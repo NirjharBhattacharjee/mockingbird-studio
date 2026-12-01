@@ -374,7 +374,7 @@ fn welcome_with_studio_asks_for_the_three_permissions() {
     });
     h.get_by_label("Screen Recording");
     h.get_by_label("Allowed");
-    h.get_by_label("Not asked yet. macOS asks when Studio's encoder first starts.");
+    h.get_by_label("Not asked yet. Until it's allowed, the stream goes out without it.");
     h.get_by_label("Refused. Turn it on in System Settings, then reopen the app.");
     assert!(h.query_by_label("Test again").is_none());
     assert!(h.query_by_label("How?").is_none());

@@ -246,8 +246,9 @@ fn home_with_obs() -> PathBuf {
     home("obs", "projects = []\n\n[live]\nencoder = \"obs\"\n")
 }
 
-/// Where `pid`'s largest on-screen window is in a 1920×1080 still of the
-/// main display: left, top, right, bottom, in the still's pixels.
+/// Where `pid`'s largest on-screen window is in a still of the main
+/// display, which covers 1920×1080 at the display's shape: left, top,
+/// right, bottom, in the still's pixels.
 fn window_bounds(pid: u32) -> Option<(f64, f64, f64, f64)> {
     use objc2::runtime::AnyObject;
     use objc2_core_graphics::{
@@ -283,12 +284,8 @@ fn window_bounds(pid: u32) -> Option<(f64, f64, f64, f64)> {
         })
         .max_by(|a, b| (a.2 * a.3).total_cmp(&(b.2 * b.3)))?;
     let screen = CGDisplayBounds(CGMainDisplayID()).size;
-    let s = (1920.0 / screen.width).min(1080.0 / screen.height);
-    let (ox, oy) = (
-        (1920.0 - screen.width * s) / 2.0,
-        (1080.0 - screen.height * s) / 2.0,
-    );
-    Some((ox + x * s, oy + y * s, ox + (x + w) * s, oy + (y + h) * s))
+    let s = (1920.0 / screen.width).max(1080.0 / screen.height);
+    Some((x * s, y * s, (x + w) * s, (y + h) * s))
 }
 
 /// RGBA of a still, and its size.
@@ -316,9 +313,11 @@ fn mean_difference(a: &Still, b: &Still, inside: impl Fn(usize, usize) -> bool) 
 /// it); never asks for it.
 #[test]
 #[ignore]
-fn a_display_and_a_window_come_at_the_canvas_size() {
+fn a_display_and_a_window_cover_the_canvas_at_their_own_shape() {
+    // Covering 1920×1080: one side meets it, the other reaches past it.
+    let covers = |w: usize, h: usize| w >= 1920 && h >= 1080 && (w == 1920 || h == 1080);
     let d = studio_encoder::still("display:1", false).unwrap();
-    assert_eq!((d.0, d.1), (1920, 1080));
+    assert!(covers(d.0, d.1), "display:1 at {}×{}", d.0, d.1);
     assert!(d.2.iter().any(|&b| b > 16), "a black display frame");
     let apps = cli(
         &home("still", "projects = []\n"),
@@ -329,19 +328,18 @@ fn a_display_and_a_window_come_at_the_canvas_size() {
         .clone();
     let app = apps[0].as_str().expect("an app with a window on screen");
     let w = studio_encoder::still(&format!("window:{app}"), false).unwrap();
-    assert_eq!((w.0, w.1), (1920, 1080), "{app}'s window");
-    println!("display:1 and window:{app} at 1920×1080");
+    assert!(covers(w.0, w.1), "{app}'s window at {}×{}", w.0, w.1);
+    println!(
+        "display:1 at {}×{}, window:{app} at {}×{}",
+        d.0, d.1, w.0, w.1
+    );
 }
 
-/// Opens Studio's window, then captures the display twice: leaving out
-/// Studio's windows, and keeping them. The window's rectangle differs
-/// between the two; the rest of the screen doesn't.
-#[test]
-#[ignore]
-fn a_studio_window_on_screen_is_left_out_of_the_capture() {
-    let home = home("window", "projects = []\n");
-    let mut window = Command::new(BIN)
-        .env("MOCKINGBIRD_STUDIO_HOME", &home)
+/// Opens Studio's window and waits until it's drawn: the window and its
+/// rectangle in a still.
+fn open_window(home: &Path) -> (std::process::Child, (f64, f64, f64, f64)) {
+    let window = Command::new(BIN)
+        .env("MOCKINGBIRD_STUDIO_HOME", home)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -360,13 +358,14 @@ fn a_studio_window_on_screen_is_left_out_of_the_capture() {
     };
     // Drawn, not just mapped.
     std::thread::sleep(Duration::from_secs(2));
-    let without = studio_encoder::still("display:1", false);
-    let with = studio_encoder::still("display:1", true);
-    let _ = window.kill();
-    let _ = window.wait();
-    let (without, with) = (without.unwrap(), with.unwrap());
+    (window, bounds)
+}
+
+/// The window's rectangle differs between a still that leaves Studio out
+/// and one that keeps it; the rest of the screen doesn't.
+fn left_out(without: &Still, with: &Still, bounds: (f64, f64, f64, f64)) {
     let (x0, y0, x1, y1) = bounds;
-    let (inside, outside) = mean_difference(&without, &with, |x, y| {
+    let (inside, outside) = mean_difference(without, with, |x, y| {
         let (x, y) = (x as f64, y as f64);
         x > x0 + 8.0 && x < x1 - 8.0 && y > y0 + 8.0 && y < y1 - 8.0
     });
@@ -375,4 +374,34 @@ fn a_studio_window_on_screen_is_left_out_of_the_capture() {
         inside > 10.0 && inside > 4.0 * outside,
         "{inside} against {outside}"
     );
+}
+
+/// Opens Studio's window, then captures the display twice: leaving out
+/// Studio's windows, and keeping them.
+#[test]
+#[ignore]
+fn a_studio_window_on_screen_is_left_out_of_the_capture() {
+    let (mut window, bounds) = open_window(&home("window", "projects = []\n"));
+    let without = studio_encoder::still("display:1", false);
+    let with = studio_encoder::still("display:1", true);
+    let _ = window.kill();
+    let _ = window.wait();
+    left_out(&without.unwrap(), &with.unwrap(), bounds);
+}
+
+/// A capture started before Studio's window opens leaves the window out
+/// once it looks again, as the encoder does once a second.
+#[test]
+#[ignore]
+fn a_studio_window_opened_after_the_capture_starts_is_left_out() {
+    let home = home("later", "projects = []\n");
+    let mut opened = None;
+    let without = studio_encoder::still_after("display:1", false, || {
+        opened = Some(open_window(&home));
+    });
+    let with = studio_encoder::still("display:1", true);
+    let (mut window, bounds) = opened.unwrap();
+    let _ = window.kill();
+    let _ = window.wait();
+    left_out(&without.unwrap(), &with.unwrap(), bounds);
 }

@@ -188,7 +188,12 @@ fn serve() -> Result<(), String> {
                 system["error"] = json!(e);
             }
             let pipeline = Pipeline::new()?;
-            autoreleasepool(|_| pipeline.warm(&source.frame(0), None))?;
+            // With a camera chosen, its kernels too, from the screen's frame.
+            let with_camera = m == "display" && chose.camera.is_some();
+            autoreleasepool(|_| {
+                let f = source.frame(0);
+                pipeline.warm(&f, with_camera.then_some(&*f))
+            })?;
             Some((source, pipeline))
         }
     };
@@ -422,6 +427,10 @@ fn serve() -> Result<(), String> {
         }
         if now >= next_status && !stop {
             next_status = (next_status + STATUS_EVERY).max(now);
+            // A Studio window opened since, such as the card, stays out.
+            if let Some((source, _)) = &feed {
+                source.refresh();
+            }
             let fps = (made - made_before) as f64 / second.elapsed().as_secs_f64();
             (made_before, second) = (made, now);
             // An open microphone that has gone quiet is said, and forgiven

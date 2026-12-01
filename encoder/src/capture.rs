@@ -1,27 +1,27 @@
-//! Capture of one display or one window with ScreenCaptureKit, at the
-//! canvas's size, and of the system sound if asked. Every window of a
-//! mockingbird-studio process is left out. The newest frame waits in a slot for the compositor, so a slow
-//! frame never queues up behind another. The sound goes to a feed for the
+//! Capture of one display or one window with ScreenCaptureKit, at its own
+//! shape and big enough to cover the canvas, and of the system sound if
+//! asked. Every window of a mockingbird-studio process is left out, ones
+//! that open later too. The newest frame waits in a slot for the
+//! compositor, so a slow frame never queues up behind another. The sound goes to a feed for the
 //! mixer (sound.rs).
 
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::compose;
 use crate::sound::{self, Feed};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGMainDisplayID, CGPreflightScreenCaptureAccess};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use studio_core::encoder::BUNDLE_ID;
 use studio_core::sources;
@@ -61,18 +61,25 @@ define_class!(
     }
 );
 
+/// The pids of the Studio apps a display's filter leaves out.
+type Pids = Arc<Mutex<Vec<i32>>>;
+
 pub struct Capture {
     /// Why the system sound isn't captured, when it was asked for and the
     /// picture started without it.
     pub sound_error: Option<String>,
     stream: Retained<SCStream>,
     output: Retained<Output>,
+    /// The display captured with Studio's apps left out, and the pids of
+    /// those apps, for [`Capture::refresh`]. None for a window, or a test
+    /// that keeps Studio in.
+    display: Option<(Retained<SCDisplay>, Pids)>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
 impl Capture {
-    /// Starts capturing `screen` (`display:<n>` or `window:<app>`) into
-    /// `width`×`height`, fitted, and the system sound into `sound` if
+    /// Starts capturing `screen` (`display:<n>` or `window:<app>`) at its
+    /// own shape, covering `width`×`height` (see [`size`]), and the system sound into `sound` if
     /// given (leaving out this app's own). Every mockingbird-studio
     /// window is left out unless `ours` says to keep them, as a test
     /// does. Never asks for Screen Recording: without it, this fails and
@@ -91,8 +98,9 @@ impl Capture {
         // filter asserts on a process that hasn't one yet.
         CGMainDisplayID();
         let content = shareable_content()?;
-        // The filter, and the size of what it captures, in points.
-        let (filter, size) = match screen.split_once(':') {
+        // The filter, the size of what it captures, in points, and the
+        // display with the Studio apps left out.
+        let (filter, size, display) = match screen.split_once(':') {
             Some(("display", n)) => {
                 let id = n
                     .parse::<usize>()
@@ -106,20 +114,11 @@ impl Capture {
                         "{} isn't in ScreenCaptureKit's list",
                         sources::screen_name(screen)
                     ))?;
-                let left_out: Vec<_> = unsafe { content.applications() }
-                    .iter()
-                    .filter(|a| !ours && is_studio(a))
-                    .collect();
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-                        SCContentFilter::alloc(),
-                        &display,
-                        &NSArray::from_retained_slice(&left_out),
-                        &NSArray::<SCWindow>::new(),
-                    )
-                };
+                let left_out = if ours { vec![] } else { studio_apps(&content) };
+                let filter = display_filter(&display, &left_out);
                 let size = unsafe { (display.width() as f64, display.height() as f64) };
-                (filter, size)
+                let pids = Arc::new(Mutex::new(pids(&left_out)));
+                (filter, size, (!ours).then_some((display, pids)))
             }
             Some(("window", app)) => {
                 let area = |w: &SCWindow| {
@@ -144,33 +143,19 @@ impl Capture {
                     )
                 };
                 let f = unsafe { window.frame() };
-                (filter, (f.size.width, f.size.height))
+                (filter, (f.size.width, f.size.height), None)
             }
             _ => return Err(format!("{screen:?} isn't display:<n> or window:<app>")),
         };
 
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
-            config.setWidth(width);
-            config.setHeight(height);
-            // Fitted and centred on the canvas, black round it.
+            // Its own shape, no border: the compositor fits or fills it.
+            let (w, h) = self::size(size.0, size.1, width, height);
+            config.setWidth(w);
+            config.setHeight(h);
             config.setScalesToFit(true);
             config.setPreservesAspectRatio(true);
-            let (scale, x, y) = compose::place(
-                size.0,
-                size.1,
-                compose::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: width as f64,
-                    h: height as f64,
-                },
-                false,
-            );
-            config.setDestinationRect(CGRect::new(
-                CGPoint::new(x, y),
-                CGSize::new(size.0 * scale, size.1 * scale),
-            ));
             config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             config.setMinimumFrameInterval(CMTime::new(1, 30));
             config.setQueueDepth(5);
@@ -228,8 +213,34 @@ impl Capture {
             sound_error,
             stream,
             output,
+            display,
             _queue: queue,
         })
+    }
+
+    /// Looks again for Studio's apps, and when they've changed, such as
+    /// Studio's window or the card opened after the capture started, gives
+    /// the stream a filter that leaves them out too. Doesn't wait: the
+    /// answer comes on ScreenCaptureKit's queue.
+    pub fn refresh(&self) {
+        let Some((display, last)) = self.display.clone() else {
+            return;
+        };
+        let stream = self.stream.clone();
+        let done = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
+            let Some(content) = (unsafe { content.as_ref() }) else {
+                return;
+            };
+            let apps = studio_apps(content);
+            let now = pids(&apps);
+            let mut last = last.lock().unwrap();
+            if *last != now {
+                *last = now;
+                let filter = display_filter(&display, &apps);
+                unsafe { stream.updateContentFilter_completionHandler(&filter, None) };
+            }
+        });
+        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&done) };
     }
 
     /// The newest frame, if one has arrived.
@@ -249,6 +260,44 @@ impl Capture {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+/// The size to capture a `sw`×`sh` source at: its own shape, scaled to
+/// cover `width`×`height`, in even pixels. A 16:10 display comes at
+/// 1920×1200 for a 1920×1080 canvas, so filling the canvas only crops.
+pub fn size(sw: f64, sh: f64, width: usize, height: usize) -> (usize, usize) {
+    let s = (width as f64 / sw).max(height as f64 / sh);
+    let even = |v: f64| ((v / 2.0).round() as usize * 2).max(2);
+    (even(sw * s), even(sh * s))
+}
+
+/// The running mockingbird-studio apps.
+fn studio_apps(content: &SCShareableContent) -> Vec<Retained<SCRunningApplication>> {
+    unsafe { content.applications() }
+        .iter()
+        .filter(|a| is_studio(a))
+        .collect()
+}
+
+fn pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
+    let mut p: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
+    p.sort();
+    p
+}
+
+/// `display` with `left_out`'s windows left out.
+fn display_filter(
+    display: &SCDisplay,
+    left_out: &[Retained<SCRunningApplication>],
+) -> Retained<SCContentFilter> {
+    unsafe {
+        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &NSArray::from_retained_slice(left_out),
+            &NSArray::<SCWindow>::new(),
+        )
     }
 }
 
@@ -288,4 +337,19 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     rx.recv()
         .map_err(|_| "ScreenCaptureKit never answered".to_string())?
         .map_err(|e| format!("couldn't list what can be captured: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_is_captured_at_its_own_shape_covering_the_canvas() {
+        // 16:10 covers 16:9 by its width, and fills it by cropping.
+        assert_eq!(size(1512.0, 945.0, 1920, 1080), (1920, 1200));
+        assert_eq!(size(1920.0, 1080.0, 1920, 1080), (1920, 1080));
+        // A tall window covers it by its height.
+        assert_eq!(size(800.0, 1000.0, 1920, 1080), (1920, 2400));
+        assert_eq!(size(3000.0, 1000.0, 1920, 1080), (3240, 1080));
+    }
 }
