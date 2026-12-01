@@ -208,7 +208,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "redo",
-        help: "Send a step back with a note saying what to change.",
+        help: "Send a step back with a note saying what to change. On a stream's cuts step, the prep job makes every cut and transcript again (queued now if the stream has ended); refused while any job of the stream is queued or running. Jobs started without a project aren't checked.",
         args: &[PROJECT, STEP, req("note", Text, "What to change.")],
         run: redo,
     },
@@ -1134,15 +1134,25 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
     Ok(v)
 }
 
+/// A redo of a stream's `cuts` also queues prep to re-cut every marker (see
+/// [`crate::prep::recut`]); a refusal there leaves the redo unsaved. Jobs
+/// started without a project aren't checked.
 fn redo(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
-    store::update_project(&a.project()?, |p| {
+    let dir = a.project()?;
+    store::update_project(&dir, |p| {
         // The cascade sends later steps back too, so none may be sending.
         for s in p.later(&step) {
             upload::check_idle(p, &s)?;
         }
         p.redo(&step, &a.text("note"), via, Timestamp::now())?;
-        Ok(json!(p.last_decision(&step)))
+        let mut v = json!(p.last_decision(&step));
+        if step == "cuts"
+            && let Some(job) = crate::prep::recut(&dir, p)?
+        {
+            v["prep_job"] = json!(job);
+        }
+        Ok(v)
     })
 }
 
