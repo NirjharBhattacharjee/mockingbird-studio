@@ -306,8 +306,9 @@ impl Review {
 
         ui.horizontal(|ui| {
             ui.label(format!(
-                "{} clips · {kept} kept · {dropped} dropped · {undecided} undecided",
-                clips.len()
+                "{} clip{} · {kept} kept · {dropped} dropped · {undecided} undecided",
+                clips.len(),
+                if clips.len() == 1 { "" } else { "s" }
             ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let approve = ui

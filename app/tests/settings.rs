@@ -162,20 +162,15 @@ fn an_empty_padding_saves_the_rest() {
 }
 
 #[test]
-fn welcome_waits_for_obs() {
+fn obs_off_doesnt_hold_welcome_once_the_folder_is_set() {
     let _one = setup();
     fs::write(config(), "projects = []\n[live]\nfolder = \"/v\"\n").unwrap();
     let mut h = open(backend::window);
     until(&mut h, "OBS checked", |h| !st(h, |s| s.obs.is_null()));
     until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
-    h.get_by_label("Clip your live streams without leaving the stream.");
-    h.get_by_label_contains("Not reachable on 127.0.0.1");
-    assert!(
-        h.get_by_label("Plan my first stream →")
-            .accesskit_node()
-            .is_disabled()
-    );
-    h.get_by_label_contains("not reachable");
+    h.get_by_label("No stream planned yet");
+    // The footer and the plan's heading both say it.
+    assert_eq!(h.query_all_by_label_contains("not reachable").count(), 2);
 }
 
 #[test]

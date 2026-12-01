@@ -117,8 +117,8 @@ their names. Only the labels change.
 
 ### Welcome (first run)
 
-Shown instead of Stream until the required items are done. Reachable later
-from Settings.
+Shown instead of Stream until the required items are done, and never while
+a stream is live or ended. Reachable later from Settings.
 
 ```
   Clip your live streams without leaving the stream.
@@ -135,8 +135,10 @@ from Settings.
                                        [ Plan my first stream → ]
 ```
 
-- Required: clips folder, OBS reachable, valid keys. The others are
-  optional and say so.
+- Required: clips folder and valid keys. The others are optional and say
+  so. OBS is marked when it doesn't answer, but it doesn't hold the user
+  here: it's often off until they go live, and the Stream page and the
+  footer say it too.
 - "How?" opens `docs/OBS.md` as a file on this Mac: the copy in the app's
   Resources, or the repo's when the app runs from a checkout. It opens no
   web address.
