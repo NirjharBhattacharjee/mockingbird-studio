@@ -1,6 +1,7 @@
 //! The command line. One command per operation, built from the table in
 //! `ops`, so a new operation is a new command with no code here.
 
+use std::io::Read;
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, Command};
@@ -28,7 +29,7 @@ fn build() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print one line of JSON."),
         );
-        for a in op.args {
+        for a in op.args.iter().filter(|a| a.kind != ArgKind::Secret) {
             let mut arg = Arg::new(a.name)
                 .long(command_name(a.name))
                 .help(a.help)
@@ -70,6 +71,15 @@ pub fn run(args: &[String]) -> ExitCode {
                 .get_many::<String>(a.name)
                 .map(|v| Value::from(v.cloned().collect::<Vec<_>>())),
             ArgKind::Text => m.get_one::<String>(a.name).map(|s| Value::from(s.as_str())),
+            // From stdin, so it's in no shell history and no process list.
+            ArgKind::Secret => {
+                let mut s = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+                    eprintln!("mockingbird-studio: can't read {} from stdin: {e}", a.name);
+                    return ExitCode::FAILURE;
+                }
+                Some(Value::from(s.trim()))
+            }
             // A bad list is passed on as text, so it's the dispatch error.
             ArgKind::Objects => m
                 .get_one::<String>(a.name)

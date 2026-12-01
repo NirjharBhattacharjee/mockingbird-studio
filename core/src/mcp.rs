@@ -44,7 +44,7 @@ fn schema(op: &ops::Op) -> Map<String, Value> {
         .iter()
         .map(|a| {
             let mut p = match a.kind {
-                ArgKind::Text => json!({"type": "string"}),
+                ArgKind::Text | ArgKind::Secret => json!({"type": "string"}),
                 ArgKind::Number => json!({"type": "number"}),
                 ArgKind::Integer => json!({"type": "integer", "minimum": 0}),
                 ArgKind::TextList => json!({"type": "array", "items": {"type": "string"}}),

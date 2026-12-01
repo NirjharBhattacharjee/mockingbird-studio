@@ -2,12 +2,14 @@
 
 pub mod cli;
 pub mod jobs;
+pub(crate) mod keychain;
 pub mod live;
 pub mod mcp;
 pub mod mockingbird;
 pub mod niche;
 pub mod obs;
 pub mod ops;
+pub mod platform;
 pub mod prep;
 pub mod project;
 pub mod proxy;

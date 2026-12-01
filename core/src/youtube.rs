@@ -13,7 +13,6 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::keychain;
 use crate::project::Result;
 use crate::store;
 
@@ -33,7 +33,6 @@ const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 /// Uploads and thumbnails. With the token address, the only hosts posting talks to.
 const API: &str = "https://www.googleapis.com";
 pub const SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
-const SERVICE: &str = "mockingbird-studio";
 const WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// A `[[channel]]` in config.toml. Nothing secret: the token is in the Keychain.
@@ -86,7 +85,7 @@ pub(crate) fn api() -> String {
     test_google().unwrap_or_else(|| API.to_string())
 }
 
-fn check_label(label: &str) -> Result<()> {
+pub(crate) fn check_label(label: &str) -> Result<()> {
     let ok = !label.is_empty()
         && label
             .chars()
@@ -98,41 +97,14 @@ fn check_label(label: &str) -> Result<()> {
     }
 }
 
-fn keychain_dir() -> Option<PathBuf> {
-    test_var("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR").map(PathBuf::from)
-}
-
 fn save(label: &str, secret: &Secret) -> Result<()> {
     let bytes = serde_json::to_vec(secret).map_err(|e| e.to_string())?;
-    match keychain_dir() {
-        Some(dir) => fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(dir.join(label))
-            .and_then(|mut f| f.write_all(&bytes))
-            .map_err(|e| e.to_string()),
-        None => security_framework::passwords::set_generic_password(SERVICE, label, &bytes)
-            .map_err(|e| format!("can't save to the Keychain: {e}")),
-    }
+    keychain::save(keychain::TOKENS, label, &bytes)
 }
 
 fn load(label: &str) -> Result<Option<Secret>> {
-    let bytes = match keychain_dir() {
-        Some(dir) => match fs::read(dir.join(label)) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        },
-        None => match security_framework::passwords::get_generic_password(SERVICE, label) {
-            Ok(b) => b,
-            // errSecItemNotFound
-            Err(e) if e.code() == -25300 => {
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("can't read the Keychain: {e}")),
-        },
+    let Some(bytes) = keychain::load(keychain::TOKENS, label)? else {
+        return Ok(None);
     };
     serde_json::from_slice(&bytes)
         .map(Some)
@@ -140,11 +112,7 @@ fn load(label: &str) -> Result<Option<Secret>> {
 }
 
 fn delete(label: &str) -> Result<()> {
-    match keychain_dir() {
-        Some(dir) => fs::remove_file(dir.join(label)).map_err(|e| e.to_string()),
-        None => security_framework::passwords::delete_generic_password(SERVICE, label)
-            .map_err(|e| format!("can't delete from the Keychain: {e}")),
-    }
+    keychain::delete(keychain::TOKENS, label)
 }
 
 /// An absolute path, or `~/` and the rest under HOME. Anything else is
