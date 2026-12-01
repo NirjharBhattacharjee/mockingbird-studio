@@ -638,6 +638,45 @@ pub const OPS: &[Op] = &[
         run: chat::chat_show,
     },
     Op {
+        name: "poll_set",
+        help: "Replace a stream's planned polls, as plan_set does the plan: each a question and 2 to 4 options, voted in chat with 1 to 4. A poll sent with its id keeps it; one without gets a new one. A poll that has opened stays as it is and can't be changed. Gives every poll.",
+        args: &[
+            PROJECT,
+            req(
+                "polls",
+                Objects,
+                "The planned polls: objects with question and options, and optionally id, section (the plan item it opens with) and seconds (how long it stays open).",
+            ),
+        ],
+        run: crate::poll::poll_set,
+    },
+    Op {
+        name: "poll_start",
+        help: "Open a poll while the stream is live: a planned one by id, or a new one with its question and options. Refused while another poll is open. From then until poll_end, a chat message that is exactly 1 to 4 is a vote; one per viewer per platform, and the latest counts.",
+        args: &[
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+            opt("id", Integer, "A planned poll's id."),
+            opt("question", Text, "A new poll's question, without id."),
+            opt("options", TextList, "A new poll's 2 to 4 options."),
+            opt("seconds", Integer, "How long it stays open."),
+        ],
+        run: crate::poll::poll_start,
+    },
+    Op {
+        name: "poll_end",
+        help: "Close the open poll, count its votes from chat.jsonl and write closed and votes, one count per option, to project.toml.",
+        args: &[opt(
+            "project",
+            Text,
+            "The stream's project. The live stream if left out.",
+        )],
+        run: crate::poll::poll_end,
+    },
+    Op {
         name: "stream_end",
         help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. On OBS: refused while OBS is broadcasting; if OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On Studio's encoder: stops it and waits for its file, or takes the file as it stands when the encoder has died. On a live file whose project has gone, only clears the file.",
         args: &[
@@ -1612,6 +1651,9 @@ mod tests {
                 "suggest",
                 "chat",
                 "chat_show",
+                "poll_set",
+                "poll_start",
+                "poll_end",
                 "stream_end",
                 "obs_check",
                 "live_settings",

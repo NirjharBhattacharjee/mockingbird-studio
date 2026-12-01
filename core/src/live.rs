@@ -33,7 +33,9 @@ const ENDED: &str = "this stream has ended; markers are made while it's live";
 /// `[live] encoder` for Studio's own encoder.
 const STUDIO: &str = "studio";
 
-fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
+pub(crate) fn opt_time<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Timestamp>, D::Error> {
     time(d).map(Some)
 }
 
@@ -129,7 +131,7 @@ pub struct Suggestion {
     pub rest: toml::Table,
 }
 
-fn get<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
+pub(crate) fn get<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
     p.rest
         .get(key)
         .map(|v| {
@@ -140,7 +142,7 @@ fn get<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
         .transpose()
 }
 
-fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>> {
+pub(crate) fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>> {
     Ok(get(p, key)?.unwrap_or_default())
 }
 
@@ -150,7 +152,7 @@ fn put<T: Serialize>(p: &mut Project, key: &str, v: &T) -> Result<()> {
     Ok(())
 }
 
-fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
+pub(crate) fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
     if v.is_empty() {
         p.rest.remove(key);
         return Ok(());
@@ -343,7 +345,7 @@ fn view_of(dir: &Path) -> Result<Value> {
     Ok(v)
 }
 
-fn one_line(what: &str, text: &str) -> Result<String> {
+pub(crate) fn one_line(what: &str, text: &str) -> Result<String> {
     let t = text.trim();
     if t.is_empty() {
         return Err(format!("{what} is empty"));

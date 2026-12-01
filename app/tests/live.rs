@@ -416,3 +416,92 @@ fn the_encoder_bench_waits_while_live() {
     assert!(e.contains("can't start now"), "{e}");
     assert!(!home.join("encoder/status.json").exists());
 }
+
+#[test]
+fn a_poll_planned_on_the_cli_runs_over_mcp() {
+    let home = home("poll");
+    let d = new_stream(&home, "p1");
+    ok(
+        &home,
+        &[
+            "plan-set",
+            "--project",
+            &d,
+            "--items",
+            r#"[{"title": "Q&A"}]"#,
+        ],
+    );
+    let set = |polls: &str| cli(&home, &["poll-set", "--project", &d, "--polls", polls]);
+    let e = set(r#"[{"question": "What next?", "options": ["Shorts"]}]"#).unwrap_err();
+    assert!(e.contains("2 to 4 options, not 1"), "{e}");
+    let e = set(r#"[{"question": "Q", "options": ["A", "B"], "section": 9}]"#).unwrap_err();
+    assert!(e.contains("no plan item 9"), "{e}");
+    let v = set(
+        r#"[{"question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"],
+            "section": 1, "seconds": 60}, {"question": "Gone?", "options": ["y", "n"]}]"#,
+    )
+    .unwrap();
+    assert_eq!(v["polls"][1]["id"], 2);
+    // Set again: poll 2 is dropped, poll 1 kept.
+    let v = set(r#"[{"id": 1, "question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"], "section": 1}]"#)
+        .unwrap();
+    assert_eq!(v["polls"].as_array().unwrap().len(), 1);
+    assert_eq!(v["polls"][0]["id"], 1);
+    assert_eq!(v["polls"][0]["options"][2], "Thumbnails");
+
+    let e = err(&home, &["poll-start", "--project", &d, "--id", "1"]);
+    assert!(e.contains("only while the stream is live"), "{e}");
+    ok(&home, &["stream-start", "--project", &d]);
+
+    let obs = no_obs(&home);
+    let mut c = Client::start_env(&home, &[("MOCKINGBIRD_STUDIO_OBS", obs.to_str().unwrap())]);
+    let (v, _) = c.call("poll_start", json!({"id": 1}));
+    let opened = v["poll"]["opened"].as_str().unwrap().to_string();
+    let e = err(
+        &home,
+        &[
+            "poll-start",
+            "--question",
+            "Another?",
+            "--options",
+            "y",
+            "n",
+        ],
+    );
+    assert!(e.contains("poll 1 is still open"), "{e}");
+
+    let line = |id: &str, name: &str, text: &str| {
+        json!({"at": opened, "platform": "youtube", "author_id": id, "author": name, "text": text})
+            .to_string()
+            + "\n"
+    };
+    let chat = [
+        line("UCa", "Rifat", "1"),
+        line("UCa", "Rifat", "2"),
+        line("UCb", "Rifat", "2"),
+        line("UCc", "Mim", "3"),
+    ]
+    .concat();
+    fs::write(Path::new(&d).join("chat.jsonl"), chat).unwrap();
+    let (v, _) = c.call("poll_end", json!({}));
+    assert_eq!(v["poll"]["votes"], json!([0, 2, 1]));
+    let e = err(&home, &["poll-end"]);
+    assert!(e.contains("no poll is open"), "{e}");
+    let toml = fs::read_to_string(Path::new(&d).join("project.toml")).unwrap();
+    assert!(toml.contains("votes = [0, 2, 1]"), "{toml}");
+    let e = set(r#"[{"id": 1, "question": "Changed", "options": ["a", "b"]}]"#).unwrap_err();
+    assert!(e.contains("poll 1 has already run"), "{e}");
+    // Set with none: the result stays.
+    let v = set("[]").unwrap();
+    assert_eq!(v["polls"][0]["votes"], json!([0, 2, 1]));
+
+    // An ad hoc poll from the CLI, then the stream ends.
+    let v = ok(
+        &home,
+        &["poll-start", "--question", "Again?", "--options", "y", "n"],
+    );
+    assert_eq!(v["poll"]["id"], 2);
+    ok(&home, &["poll-end"]);
+    let rec = recording(&home);
+    ok(&home, &["stream-end", "--project", &d, "--recording", &rec]);
+}
