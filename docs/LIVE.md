@@ -3,6 +3,13 @@
 Status: draft. Written 29 November 2026 from the owner's decisions of that
 day, passed on by the gateway session.
 
+[ENCODER.md](./ENCODER.md), written 2 December 2026, plans the app as the
+stream's own encoder. When that's built, three things here change. The
+broadcast becomes the one upload allowed while live (D8). The app can make
+the recording itself, so a marker's timecode no longer comes from OBS. And
+YouTube's chat is read while live. Until then this document stands as
+written, and the OBS path it describes stays.
+
 The first five milestones make one video at a time from a script. M6 points
 the same app at a live stream: you mark moments while you're live, and you
 find them cut, edited and waiting for your yes after the stream ends.
@@ -648,4 +655,5 @@ backend = "local"
 | A provider built into the app | never, unless D12 is reversed |
 | B-roll, music or a look file in a clip the `command` backend renders | a clip needs one. The check then has to allow a second folder |
 | Running the scan that waited, once the stream ends | you miss a morning's shortlist more than once |
-| Reading YouTube's live chat or viewer count | someone asks, and accepts a wider Google scope and network use while live |
+| Reading YouTube's live chat | planned: M12 in [ENCODER.md](./ENCODER.md#chat) |
+| Reading YouTube's viewer count | someone asks |

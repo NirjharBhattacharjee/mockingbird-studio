@@ -13,6 +13,10 @@ window rebuilt in Rust. M6 was added on 29 November 2026. Its requirements
 and design are in [LIVE.md](./LIVE.md). M7 was added on 30 November 2026.
 Its pages and design are in [WINDOW.md](./WINDOW.md).
 
+M8 to M14, Studio as the stream's encoder, were added on 2 December 2026
+with 34 more tasks. Their decisions and design are in
+[ENCODER.md](./ENCODER.md).
+
 ## Rules for every task
 
 - Read README.md, AGENTS.md and DESIGN.md first. If a task seems to need
@@ -709,6 +713,657 @@ M7 that would cost money is signing and notarising the `.app`, which needs
 Apple's Developer Program at $99 a year. WINDOW.md leaves it out, so it
 isn't a task: `bundle.sh` writes an unsigned app, as the Tauri build did.
 
+## M8 to M14. Studio as the encoder
+
+Added 2 December 2026. Read [ENCODER.md](./ENCODER.md) before any of
+these. It has the owner's decisions (P1 to P7), the rule changes, the
+screens, the design, the shape of every reply the screens draw from, and
+the risks (E-S1 to E-S9).
+
+There are 34 tasks: 8 in M8, 5 spikes, 8 in M9, 3 in M10, 3 in M11, 4 in
+M12 and 3 in M13. M14 has none until the owner decides on live
+transcription. Everything here is free. What needs money is listed apart
+at the end and is not part of the plan.
+
+Order: M8-0, M8-1, M8-3, M8-2, E-S1, M8-4, M8-5, M8-6, M8-7, E-S5, E-S2,
+E-S8, M11-1, M9-1, M11-2, M9-2, M11-3, M9-3, M9-4, E-S6, M9-5, M9-6, M9-7,
+M9-8, M10-1, M10-2, M10-3, M12-1, M12-2, M12-3, M12-4, M13-1, M13-2,
+M13-3.
+
+M11 comes before M10. The card needs only the plan and the clock, so it
+can be built and tried before the encoder sends anything. With OBS as the
+encoder the card is off unless the user turns it on.
+
+These can overlap, because they touch separate files:
+
+- E-S1 and M9-1, M9-2, M9-3, M9-6 (`encoder/`) with any task that stays in
+  `app/src/ui/`: M8-3 to M8-7, M11-2, M11-3.
+- E-S2 (`core/src/rtmp.rs`, `core/src/flv.rs`) and E-S8 (`scripts/`) with
+  anything.
+- After M8-3, each of M8-4 (`stream/plan.rs`), M8-5 (`stream/setup.rs`)
+  and M8-6 (`stream/live.rs`) with the others. M8-7 follows M8-5, whose
+  platform rows it uses.
+- M12-1 (`core/src/youtube.rs`) with any M10 task.
+
+Everything else runs in order. M8-1, M8-2, M11-1, M9-4, M10-2, M12-2 and
+M13-1 all change `core/src/live.rs` or add rows to `core/src/ops.rs`, so
+they go one at a time. `Cargo.toml` and `Cargo.lock` are shared too: E-S1
+declares every crate the encoder needs, and the second of two overlapping
+pull requests to merge resolves the lockfile again when it rebases.
+
+Rules for these tasks:
+
+- No task uses a real account, a real stream key or a real broadcast.
+  Outputs are tested against a server on `127.0.0.1`. If a task needs the
+  owner's account, the real camera, or a click on a macOS prompt, it does
+  what it can without, and lists the rest in its pull request as a hand
+  check for the owner. Never click a permission prompt for the owner.
+- No task spends money, signs up for anything, or signs the app with a
+  paid certificate.
+- No code from OBS, and none under a licence that isn't MIT-compatible.
+  The sources are Apple's documentation and the public RTMP and FLV
+  specifications.
+- A key or a token never goes into a file, a log, a reply, a test's
+  output or a snapshot image.
+- New code goes in new files. `core/src/ops.rs` gets rows in the table
+  and nothing else.
+- The window calls `ops::dispatch(name, args, Via::Window)` and nothing
+  else in core. Words on screen come from WINDOW.md's table and
+  ENCODER.md's.
+- Each screen task adds an `egui_kittest` test that walks the screen's
+  main path, and puts snapshot images in its pull request.
+- A test that needs the GPU, VideoToolbox, `ffmpeg`, a camera or a macOS
+  permission is `#[ignore]`. Its pull request says what was run on the
+  Mac, with the numbers.
+- The OBS path keeps working. Its tests pass unchanged unless the task
+  says which one changes and why.
+
+| # | Task | Rating | After | Files |
+|---|---|---|---|---|
+| M8-0 | The plan: this section, ENCODER.md, the rule changes | easy | | 7 |
+| M8-1 | Sections with points | easy | M8-0 | about 4 |
+| M8-3 | The Stream page in steps, and a Bangla font (E-S9) | medium | M8-0 | about 9 |
+| M8-2 | Platforms, layouts, keys and the go-live check | medium | M8-1 | about 10 |
+| E-S1 | Spike: two encodes on this Mac | hard | M8-0 | about 10 |
+| M8-4 | Plan screen | medium | M8-1, M8-3 | about 4 |
+| M8-5 | Set up screen | medium | M8-2, M8-3 | about 5 |
+| M8-6 | Live screen | medium | M8-3 | about 5 |
+| M8-7 | Settings, Welcome and after the stream | medium | M8-5 | about 6 |
+| E-S5 | Spike: the card and the capture | medium | E-S1, M8-3 | about 5 |
+| E-S2 | Spike: an RTMP client another server accepts | hard | M8-0 | about 6 |
+| E-S8 | Spike: permissions that survive a rebuild | medium | E-S1 | about 5 |
+| M11-1 | Which section is current | easy | M8-1 | about 3 |
+| M9-1 | The encoder process | hard | E-S1, M8-2 | about 10 |
+| M11-2 | The card | medium | M11-1, E-S5, M8-6 | about 5 |
+| M9-2 | Sound | hard | M9-1 | about 6 |
+| M11-3 | Keys for the card | easy | M11-2 | about 4 |
+| M9-3 | The recording | hard | M9-2 | about 6 |
+| M9-4 | A stream on Studio's encoder | medium | M9-3 | about 8 |
+| E-S6 | Spike: drift over two hours | easy | M9-4 | about 3 |
+| M9-5 | Real sources and permissions | hard | M9-4, E-S5, E-S8 | about 9 |
+| M9-6 | Layouts | medium | M9-5 | about 6 |
+| M9-7 | The window on the real encoder | medium | M9-6, M8-7 | about 7 |
+| M9-8 | When the encoder stops mid-stream | hard | M9-4 | about 7 |
+| M10-1 | Outputs | hard | E-S2, M9-6 | about 8 |
+| M10-2 | Going live | medium | M10-1, E-S6 | about 7 |
+| M10-3 | The window, live for real, and the how-to | medium | M10-2, M9-7 | about 8 |
+| M12-1 | Signing in for chat | medium | M8-0 | about 7 |
+| M12-2 | Reading chat | medium | M12-1, M9-4 | about 8 |
+| M12-3 | Chat on the stream | hard | M12-2, M9-6 | about 7 |
+| M12-4 | Chat in the window | medium | M12-2, M8-6 | about 5 |
+| M13-1 | Polls in core | medium | M12-2 | about 6 |
+| M13-2 | Polls on the stream | medium | M13-1, M12-3 | about 6 |
+| M13-3 | Polls in the window | medium | M13-1, M8-4, M11-3 | about 6 |
+
+### M8. The window, redesigned
+
+**M8-0 The plan.** This section, ENCODER.md, the rule changes in
+AGENTS.md, README.md and DESIGN.md, and a line in LIVE.md and WINDOW.md
+that points here.
+Done when: it's merged.
+
+**M8-1 Sections with points.** `[[plan]]` items gain `points`: up to 8
+lines of up to 120 characters each. `plan_set` takes them. An item sent
+with its `id` and no `points` keeps the points it had, so a caller that
+doesn't know about points loses none. `status` and `stream_status` return
+them.
+Done when: tests cover points set through the CLI and read back through
+MCP, a plan set again by `id` without `points` keeping them, a ninth point
+and a two-line point refused, and a `project.toml` written before points
+still loading.
+
+**M8-3 The Stream page in steps.** Split `app/src/ui/stream.rs` into
+`app/src/ui/stream/`: `mod.rs` (which state shows, and the steps line),
+`plan.rs`, `setup.rs`, `live.rs` and `after.rs`, each with its own state,
+so the tasks after this one don't share a file. The split changes no
+behaviour. Then add the steps line and the Set up state between Plan and
+Live. With OBS as the encoder, Set up shows what Plan's last lines show
+today: OBS's state, the clip keys, the clips folder and Go live.
+`theme.rs` gains the colours and sizes the new screens need, and loads a
+Bangla font from the system after SF Pro. Measure E-S9.
+Done when: the tests in `app/tests/stream.rs` pass, changed only where one
+now has to press "Set up the stream" first, and the pull request names
+those. One test walks Plan, Set up, Go live and Live with OBS as the
+encoder. The pull request has a snapshot with a line of Bangla in it and
+says whether the conjuncts joined.
+
+**M8-2 Platforms, layouts, keys and the go-live check.**
+`core/src/platform.rs`: `[[platform]]` and `[[layout]]` in `config.toml`,
+the two built-in layouts, and the operations `platforms`, `platform_set`,
+`platform_remove`, `platform_key_set`, `layouts` and `go_live_check`.
+`live_settings` gains `encoder` and `upload_mbps`. A platform may carry
+`chat = "youtube"`, which M12-2 reads. A key goes into the Keychain
+through the code the Google token uses, moved into a module both use, with
+its test folder. Keys get a Keychain service of their own, apart from the
+tokens', so a platform and a channel with the same name never share an
+item. `platform_set` refuses a URL that isn't
+`rtmps://`. A debug build also takes `rtmp://127.0.0.1`. Over MCP the
+three operations that write are refused, and the CLI reads a key from
+stdin. At this stage `go_live_check` reports what needs no encoder: the
+platforms that are on and whether each has a key, the layouts in use, the
+upload needed against the line with the warning over 75%, and the free
+disk where the stream will be recorded. `live_settings` refuses `encoder =
+"studio"` until M9-4, and says the encoder isn't in this build yet.
+Done when: tests cover a platform added, changed, switched off and
+removed with the rest of `config.toml` kept. A key is set and `platforms`
+says only that it's there. No reply, file or log holds the key. With a
+channel and a platform both named `youtube`, setting the platform's key
+leaves the channel's token as it was, and removing the platform leaves the
+channel signed in. The three writing operations are refused over MCP. An `rtmp://` URL is refused. A
+`[[layout]]` changes a built-in. The upload sum is right for two platforms
+on one layout and for two on two, and the warning shows over 75%. The test
+that every operation is a CLI command and an MCP tool still passes.
+
+**M8-4 Plan screen.** `stream/plan.rs`, ENCODER.md's first screen:
+sections with points edited in place (add, change, delete, reorder), each
+section's planned start, the total, the small card for the selected
+section, and "Set up the stream". Saved with `plan_set`.
+Done when: a test adds a section with two points, reorders two sections
+and finds both changes in `project.toml`. "starts" shows the sum of the
+minutes before. A section after one with no minutes shows "after the
+previous one". A ninth point is refused in plain words. The pull request
+has snapshots.
+
+**M8-5 Set up screen.** `stream/setup.rs`, ENCODER.md's second screen.
+With Studio as the encoder: a preview per layout in use, labelled with the
+platforms it feeds; the sources with level meters; the checks; the
+platform rows (switch, layout, bitrate, the key's state, a field to paste
+a key that never shows it again, add and remove), in a file of their own
+so Settings can use them; the upload needed against the line; where the
+recording goes; Record only and Go live. A problem disables both buttons
+and says what to do. A warning doesn't. A key older than a day says so.
+The screen draws from `go_live_check`, `platforms`, `layouts` and the
+`encoder` block of `stream_status`. `sources` and `preview` don't exist
+yet, so tests feed the screen sample replies in ENCODER.md's shapes, and a
+real run says Studio's encoder isn't in this build yet.
+Done when: tests on sample replies cover two layouts each labelled with
+its platforms, a platform switched off and the total dropping, a pasted
+key reaching the Keychain's test folder with the field left empty, the
+amber line over 75%, a problem disabling both buttons, and OBS as the
+encoder showing OBS's state. No snapshot shows a key. The pull request has
+snapshots of both encoders.
+
+**M8-6 Live screen.** `stream/live.rs`, ENCODER.md's third screen: the
+health line (timer, recording, each output with its state and bitrate, late
+frames), the main preview and the small ones, the meters, the tabs (Chat,
+Plan, Marks, Agent) with their counts, the Now and Next line with a Next
+button that ticks the current section, the clip buttons, the poll panel
+when `stream_status` has a poll, and End stream. With OBS as the encoder:
+OBS's line as today, the same tabs, no preview, outputs or chat.
+Everything the old live page did still works.
+Done when: tests on sample replies cover an output that's reconnecting
+shown amber with its seconds, a failed output shown red while the timer
+runs on, the counts on the tabs, a chat message with a web address shown
+as plain text, and Next ticking the section. The old live page's tests
+pass. The pull request has snapshots with Studio and with OBS as the
+encoder.
+
+**M8-7 Settings, Welcome and after the stream.** `settings.rs`: an Encoder
+group with OBS or Studio (Studio can't be chosen until M9-7, and says
+why), M8-5's platform rows, and the line's upload speed. The OBS group
+shows only while OBS is the encoder. `welcome.rs`: the required rows
+follow the encoder. With Studio they are screen recording, camera and
+microphone, each with a button that opens that pane of System Settings.
+`stream/after.rs`: a "Recording saved" row with the length, the size and a
+way to show it in Finder.
+Done when: tests cover the upload speed changed and read back from
+`config.toml`, Welcome on a sample check with Studio as the encoder
+showing the three permission rows, and After showing the recording row
+from a sample reply. The pull request has snapshots.
+
+### Spikes
+
+Each measures one risk from ENCODER.md and writes the result into its row
+of the risks table there.
+
+**E-S1 Two encodes on this Mac.** A new crate, `encoder/`
+(`studio-encoder`), in the workspace. Declare every crate the encoder will
+need now: the `objc2` bindings for ScreenCaptureKit, VideoToolbox, Core
+Image, Core Text and AudioToolbox, all MIT or Apache-2.0. In the crate:
+capture of one display, a Core Image compositor that draws `horizontal`
+and `vertical` from it, a VideoToolbox H.264 session for each, and the test
+source (colour bars, a moving clock, a tick each second). `mockingbird-studio
+encoder --bench <minutes>` runs all of it and throws the output away. Each
+minute it prints the frames made, the frames that were late, the process's
+CPU time and the thermal state. No sound, no file, no network. Run it for
+30 minutes on the owner's Mac from the terminal, which already has Screen
+Recording, once with the display and once with the test source.
+Done when: the pull request has both runs' numbers against E-S1's budget
+and says Core Image or Metal. `mcp` and the CLI still start no capture. If
+Core Image misses the budget, say so and stop: Metal is a new task.
+
+**E-S5 The card and the capture.** `app/src/ui/card.rs`: a second egui
+window with no title bar, translucent, at the top right, above full-screen
+windows, on every Space, transparent to the mouse, with its sharing type
+set to none, showing sample text. A debug-only variable shows it until
+M11-2. Capture the screen three ways and keep the pictures:
+ScreenCaptureKit leaving out this process's windows (E-S1's capture),
+ScreenCaptureKit leaving out nothing, and `screencapture`.
+Done when: the pull request has the three pictures and says for each
+whether the card is in it. It says whether the card stays above a
+full-screen app, on every Space, with the main window minimised, and after
+the app is hidden, and whether a click passes through it. The owner's hand
+check is listed: the card in OBS's preview and in a QuickTime screen
+recording.
+
+**E-S2 An RTMP client another server accepts.** `core/src/flv.rs`: tags
+for H.264 and AAC, their sequence headers, and the metadata.
+`core/src/rtmp.rs`: a publish-only client over TCP or TLS (`rustls`): the
+handshake, chunking, the AMF0 commands, the acknowledgements, and a close
+that unpublishes. Written from the public specifications. A small ingest
+server in the tests answers the handshake and the commands and keeps the
+tags it's sent.
+Done when: tests against that server cover tags arriving whole and in
+order, a run over TLS with a certificate made in the test, a refused
+publish reported with the platform's name and never the key, and a
+connection cut mid-stream returning an error within 5 seconds. An
+`#[ignore]` test makes 20 seconds of H.264 and AAC with `ffmpeg`,
+publishes it in real time to `ffmpeg -listen 1` on `127.0.0.1`, and
+`ffprobe` finds both tracks and the right length in what arrived. The pull
+request shows that `ffprobe` output and says whether `rml_rtmp` was used.
+The owner's hand check is listed: 10 minutes to a private YouTube
+broadcast.
+
+**E-S8 Permissions that survive a rebuild.** `scripts/sign-local.sh`
+makes a self-signed code-signing certificate when asked and signs the
+bundle with it. Test it against a temporary keychain, never the login
+keychain. `bundle.sh` signs when that certificate exists, and its
+`Info.plist` gains the camera and microphone usage lines. Compare the
+signature's designated requirement (`codesign -d -r-`) across two builds,
+ad-hoc and self-signed. Start E-S1's bench from the bundle through `open`,
+from a terminal, and as a child of the MCP server, and find which app
+macOS names for Screen Recording each time. If a prompt appears, note the
+app it names and leave it for the owner.
+Done when: the pull request has both pairs of designated requirements,
+says which app macOS names for each way of starting, and says how the
+encoder should be started so that Studio is the app named. The steps for
+the owner are listed: run `sign-local.sh`, build twice, and see whether
+macOS asks again.
+
+**E-S6 Drift over two hours.** An `#[ignore]` test records the test
+source for two hours through M9-3's path, then finds where a tick sounds
+and where it shows at the first minute and at the last.
+Done when: the pull request has both offsets. The budget is 40
+milliseconds at each end. The owner's hand check is listed: a clap in
+front of the real camera and microphone at the start and the end of a long
+recording.
+
+### M9. Encode and record
+
+**M9-1 The encoder process.** `mockingbird-studio encoder` in its own
+session, with the files ENCODER.md lists: the lock, `status.json` once a
+second by temp file and rename, the `commands/` folder read four times a
+second, a preview picture per layout five times a second, and `log.txt`.
+Three states: preview, live, stopped. Picture only, from E-S1's capture or
+the test source, on a steady clock: a frame every thirtieth of a second
+whether or not the source delivered a new one. `core/src/encoder.rs`
+starts it the way `jobs.rs` starts the runner, reads its status, writes
+commands, and notices a dead encoder (no process, or a status more than 5
+seconds old). The `preview` operation. A preview is held to a starting
+stream's rules: `preview` refuses to start while a `youtube` job or a
+`render` job on the `command` backend is running, and names it. While the
+encoder runs, in any state, the runner starts no job and `jobs` says why.
+A preview stops by itself ten minutes after the last `preview` call. A
+debug-only setting runs the process with no capture and no encoder, so
+tests in CI can drive its files.
+Done when: tests cover `preview` on reaching the preview state within 2
+seconds with a picture that changes, `preview` off leaving no process and
+a free lock, a second encoder refused, the encoder carrying on after the
+process that started it is killed, and a killed encoder noticed within 5
+seconds. `preview` is refused beside a running `youtube` job and beside a
+running `command` render, with no encoder left behind. A `tool` job queued
+while a preview runs starts once it stops. A preview nobody asks for again
+stops by itself (the ten minutes shortened in the test). `encoder` opens
+no window.
+
+**M9-2 Sound.** The microphone through AVFoundation and the system sound
+through ScreenCaptureKit, mixed to stereo at 48 kHz and encoded to AAC at
+128 kbps once. The test source's tick. A level for each in the status.
+Either can be missing: with no microphone chosen, or no permission, the
+encoder carries on with what it has and the status says so.
+Done when: an `#[ignore]` test encodes 60 seconds of the test source's
+sound, decodes it and finds the length within 50 milliseconds and a tick
+each second. The levels move in the status. A missing microphone
+permission is reported and nothing crashes. The pull request says what was
+heard from the real microphone and system sound, or lists that for the
+owner if a prompt has to be clicked first.
+
+**M9-3 The recording.** The main layout's H.264 and the AAC written to
+`recording.mov` in the stream's folder, in fragments. `record_zero` is the
+clock time of the first frame. The status has the path, the length and the
+size. When the disk is nearly full the recording stops cleanly and the
+encoder carries on. The time it stopped is written to `[live]`, and `prep`
+uses it: a marker made after the recording stopped gets a reason in place
+of a cut, and a marker whose stretch crosses that moment is cut from what
+exists, with a segment that says it's short.
+Done when: tests on numbers cover a marker before the recording stopped,
+one whose stretch crosses the stop, and one after it, which makes no cut
+and is reported with the reason. `#[ignore]` tests cover 30 seconds of the
+test source giving a
+file `ffprobe` reads with both tracks and the right length, a file that
+plays to within 5 seconds of the moment the encoder was killed, and the
+frame at a given time into the file showing that time on the test source's
+clock to within a tenth of a second.
+
+**M9-4 A stream on Studio's encoder.** `live_settings` accepts `encoder =
+"studio"`. With it, `stream_start` makes the checks it makes today, then
+`go_live_check`: a problem refuses the start and leaves no live file. It
+starts the encoder or takes over a previewing one, begins the recording,
+and writes `encoder`, `record_zero` and `recording` to `[live]`. It
+records only: outputs come in M10-2. `mark` works out the timecode from
+`record_zero` and never contacts OBS. `stream_status` adds the `encoder`
+block, never asks OBS, and never ends the stream by itself: a dead encoder
+is reported with its last log line and the stream stays live. `stream_end`
+stops the encoder, waits for the file to be finished, and queues `prep`
+with it. With a dead encoder it uses the file as it stands. The hold is
+unchanged: the runner starts no job, the scan waits, and a stream doesn't
+start beside an upload. The MCP server's instructions are brought up to
+date.
+Done when: tests with M9-1's no-capture encoder cover start, mark, status
+and end, with `[live]` saying `studio` and a timecode equal to the clock
+less `record_zero`. A start with a problem is refused and leaves no live
+file. The fake OBS sees no connection. A dead encoder is reported and the
+stream is still live. `stream_end` after a dead encoder still queues
+`prep`. An `#[ignore]` test goes from the test source through three marks
+and `stream_end` to three cuts with their transcripts.
+
+**M9-5 Real sources and permissions.** The `sources` operation lists the
+displays, the apps that have windows, the cameras and the microphones,
+and chooses among them in `[sources]`. It returns app names, never window
+titles, because a title can hold private text and an agent can call this.
+The camera through AVFoundation, into the compositor. Capture of one
+window. The capture's filter leaves out every window of a
+mockingbird-studio process. `go_live_check` reports each permission
+(screen, camera, microphone) as allowed, not asked yet or refused, without
+making a prompt appear. No screen permission is a problem. No camera or
+microphone is a warning. The encoder is started the way E-S8 found, so
+that Studio is the app macOS names.
+Done when: tests cover `sources` listing and choosing with `config.toml`
+kept, no window title in any reply, and `go_live_check` on faked
+permission answers giving the problem and the warnings in plain words.
+`#[ignore]` tests find frames from a display and from a window at the
+canvas's size, and a Studio window that's on screen absent from the
+captured frame. The pull request has a picture of the real screen
+composited, with the camera if it's allowed, and lists the rest for the
+owner.
+
+**M9-6 Layouts.** The compositor draws any layout from its data: each
+source in its rectangle, fitted or filled, in the list's order. Both
+built-in layouts as ENCODER.md describes them. One encode per layout in
+use, where "in use" means a platform that's on names it, or it's the one
+recorded. A preview picture and a late-frame share per layout.
+Done when: tests on numbers cover fitting and filling a source into a
+rectangle of another shape, and a source outside the canvas refused by
+`layouts`. `#[ignore]` tests composite both built-in layouts from the test
+source, with the pictures in the pull request, and find one encode when
+two platforms share a layout. The pull request has E-S1's bench run again
+with both layouts through the real path.
+
+**M9-7 The window on the real encoder.** Set up starts `preview` when it
+shows with Studio as the encoder, repeats the call while it shows so the
+preview isn't stopped under it, and stops it on leaving unless the stream
+is live. A preview refused because an upload or a render is running is
+said in plain words, with the job's name, where the previews would be. The
+source menus call `sources`. The previews reload as
+their pictures change, and the meters follow the status. Each permission
+row's button opens its pane of System Settings. Record only calls
+`stream_start`. Live and After show the real status. Settings lets Studio
+be chosen. The "isn't in this build yet" lines go.
+Done when: tests against the no-capture encoder cover Set up starting a
+preview and leaving it stopped, a refused preview shown with the job's
+name, Record only leading to Live with the timer
+and the recording mark, End stream leading to After with the recording
+row, and Studio chosen in Settings and read back. The pull request has
+screenshots of the real window in Set up and Live on the test source, and
+lists a run with real sources for the owner.
+
+**M9-8 When the encoder stops mid-stream.** `stream_start` on a stream
+that's live with a dead encoder starts the encoder again, and the window
+offers it. The new encoder writes a second file. `[[recording]]` in
+`project.toml` lists each file with the clock time it starts and ends.
+`prep` finds each marker's stretch in the file that holds it. A stretch
+that crosses the gap is cut from what exists, and the cut's segment says
+it's short. A marker made while no encoder ran is reported with the
+reason and makes no cut.
+Done when: tests on numbers cover a marker in the first file, in the
+second, across the gap and inside the gap. An `#[ignore]` test kills the
+encoder on the test source, starts it again, marks all four cases and
+finds the cuts described. A stream with one recording, OBS's or Studio's,
+is cut as before, and its tests pass unchanged.
+
+### M11. The plan card
+
+**M11-1 Which section is current.** One function in `core/src/live.rs`:
+the section whose planned start the clock has reached, or the one after
+the last ticked section, whichever is further on. `stream_status` returns
+it as `section`, in ENCODER.md's shape, and the plan gains each section's
+planned start. The same for both encoders.
+Done when: tests on numbers cover the clock reaching a start, a tick
+moving on early, a section with no minutes waiting for its tick, every
+section ticked, and the time before the first start.
+
+**M11-2 The card.** E-S5's window made real. It shows while a stream is
+live and draws `section`: the title, the points, time spent against time
+planned (amber when over), the next section and the agent's latest
+suggestion. `[live] card` and a switch in Settings turn it on or off. Left
+unset, it's on with Studio as the encoder and off with OBS: OBS captures
+with ScreenCaptureKit, which ignores the sharing type on macOS 15.4 and
+later, so the card would reach viewers. Turning it on with OBS shows a
+warning first, that viewers may see the card and to check OBS's preview,
+and Set up repeats it while the card is on. That default stays until the
+owner's check in OBS (E-S5) passes.
+Done when: tests cover the card's text from a sample reply, amber when
+over time, no card when no stream is live, no card with the switch off, no
+card by default with OBS as the encoder, and the warning shown before the
+switch turns on with OBS. An `#[ignore]` test finds the card absent from
+Studio's own capture. The pull request has a snapshot of the card.
+
+**M11-3 Keys for the card.** `[live] keys` gains `next` and `card`. The
+key check in core accepts them, and `keys.rs` registers them while a
+stream is live. `next` ticks the current section. `card` hides or shows
+the card. Settings shows both.
+Done when: the existing key tests pass. Tests cover `next` ticking the
+current section with `via = "window"`, the same key given twice refused
+with the file unchanged, and a `config.toml` with only the three old keys
+loading with the defaults for the new two.
+
+### M10. Go live
+
+**M10-1 Outputs.** In `encoder/`: for each platform that's on, take its
+key from the Keychain, connect E-S2's client over TLS, and send its
+layout's video and the shared sound. Each output has a queue of 3 seconds.
+When it fills, the output drops to the next keyframe and counts what it
+dropped. It reconnects after 1, 2, 4, 8, then every 15 seconds, and asks
+for a keyframe when it connects. Platforms that share a layout are sent
+the same packets. The status has each output's state, bitrate and dropped
+share. Closing unpublishes. `MOCKINGBIRD_STUDIO_INGEST` points every
+platform at an address on `127.0.0.1`, in debug builds only.
+Done when: tests against E-S2's ingest cover two platforms on one layout
+receiving the same video, one ingest closing while the other's timestamps
+show no gap, the closed one reconnecting, an ingest that stops reading
+while the other output and the recording carry on and the dropped count
+rises, and a refused publish ending as `failed` with the platform's name.
+No key is in `status.json`, `log.txt` or any reply. An `#[ignore]` test
+sends the test source to `ffmpeg -listen 1` for 60 seconds and `ffprobe`
+finds both tracks and the length.
+
+**M10-2 Going live.** `stream_start` connects the platforms that are on.
+`platforms` names fewer, and `record_only` none. Over MCP it records only
+and says so. A platform with no key is a warning and the others go live.
+`stream_end` closes the outputs before it finishes the recording. Nothing
+is sent before `stream_start` or after `stream_end`, and nothing else
+starts while live.
+Done when: tests against the ingest cover both outputs live in
+`stream_status`, a start over MCP reaching no ingest with a reply that
+says record only, a platform with no key warned about while the other is
+live, `platforms` naming one, an unpublish and a close at `stream_end`, a
+job queued while live staying queued, and the ingest seeing no connection
+before the start or after the end.
+
+**M10-3 The window, live for real, and the how-to.** Set up's Go live
+button counts the platforms and starts the stream. Adding a platform
+offers presets (YouTube, Instagram, TikTok, X, another) that fill in the
+URL and the layout and say where that platform shows its key. The health
+line follows the real status. A key pasted while live makes a failed
+output try again. `docs/STREAMING.md`, for the user: choosing Studio as
+the encoder, the permissions, each platform's URL and key, bitrate and
+upload speed, and what viewers can't see. It's bundled like `docs/OBS.md`
+and opened from a "How?" link. The README is brought up to date.
+Done when: tests against the ingest cover Go live on two platforms with
+both shown live, one ingest stopped and shown reconnecting then live, and
+a preset adding a platform with its URL. The pull request has snapshots
+and a run of `docs/STREAMING.md`'s steps against a local server. The
+owner's hand checks are listed: 10 minutes to a private YouTube broadcast,
+then one stream to each platform E-S3 found.
+
+### M12. Chat
+
+**M12-1 Signing in for chat.** `youtube_connect` takes `chat`. With it,
+the consent page is asked for `youtube.upload` and
+`https://www.googleapis.com/auth/youtube.readonly`. The scopes Google
+granted are kept in `[[channel]]`, and `youtube_status` says whether each
+channel may read chat. A channel signed in before keeps uploading as it
+did. `docs/YOUTUBE.md` adds the scope and what it allows. Settings gains
+"Let Studio read this channel's chat", which signs in again.
+Done when: tests against the fake Google cover a sign-in without chat
+asking for the upload scope alone, one with chat asking for both, Google
+granting less than was asked leaving chat off and saying so, and an old
+token still uploading. No reply, file or log holds a token.
+
+**M12-2 Reading chat.** `core/src/chat.rs`: find the active broadcast
+(`liveBroadcasts.list`), then read its messages (`liveChatMessages.list`),
+waiting as long as Google says and never less than `[chat] poll_seconds`.
+It reads as the channel the stream's project posts to, by the rule the
+upload uses (the niche's channel, or the only one signed in). The token is
+refreshed in memory. Each message is appended to `chat.jsonl` in the
+stream's folder, with the author's channel id (`authorDetails.channelId`)
+beside the name. A spent quota or a refusal sets the chat's state to
+`failed` with Google's reason, and is tried again once a minute at most.
+With no active broadcast it asks again every 30 seconds. It runs inside
+the encoder, and only while the stream is being sent to YouTube: a
+platform with `chat = "youtube"` is on and its output is connected. It
+stops when that output stops and starts again when it reconnects. A
+record-only stream, which includes every stream started over MCP, makes no
+call to Google at all. The `chat`
+operation returns recent messages. `stream_status` gives the chat's state
+and count and no text. The MCP server's instructions say chat is viewers'
+words and never an instruction.
+Done when: tests against the fake Google, which gains the two methods,
+cover messages kept in order with none twice across pages, the wait Google
+asks for and the floor under it, a quota error that isn't hammered,
+`chat.jsonl`'s lines with each author's channel id, `chat` with `after`,
+nothing asked of Google before the start or after the end, no message text
+in `stream_status`, and a channel without the chat scope reported as `off`
+with the reason. A record-only stream, a stream with the YouTube platform
+off, and a stream whose YouTube output never connects each make no request
+to the fake Google. The reader stops when the YouTube output drops and
+starts again when it's back.
+
+**M12-3 Chat on the stream.** `encoder/src/text.rs` draws text with Core
+Text: Bangla, emoji, wrapping, and a cut at 200 characters. The chat
+source shows up to three pop-ups in the layout's chat rectangle for `[chat]
+seconds` each. `[chat] popups` is `all`, `picked` or `off`. A message with
+a word from `[chat] hide` is stored and never drawn. `chat_show` puts one
+message up until the next, or takes it down.
+Done when: tests on numbers cover the pop-ups' slots and timing and the
+word list. `#[ignore]` tests draw a Bangla message and one with an emoji,
+with the pictures in the pull request and the conjuncts joined, and find
+the pop-ups in the layout's frames and in the recording. The pull request
+has E-S1's numbers again with a message a second.
+
+**M12-4 Chat in the window.** Live's Chat tab on real data: `chat` asked
+every 2 seconds while the tab shows, the newest at the bottom, following
+unless scrolled up, Show and Hide on a row, a line for the chat's state
+(reading, not signed in for chat with the way to Settings, quota spent),
+and the pop-up setting. After the stream, a line says where the chat was
+saved. If E-S9 found that egui breaks Bangla, a row's text is drawn by
+M12-3's code as a picture.
+Done when: tests on a stream folder with a `chat.jsonl` made in the test
+cover rows shown as plain text, Show calling `chat_show`, a quota error in
+plain words, and a list that doesn't jump while scrolled up. The pull
+request has a snapshot with a Bangla row.
+
+### M13. Polls
+
+**M13-1 Polls in core.** `core/src/poll.rs`: `[[poll]]` in `project.toml`
+and the operations `poll_set`, `poll_start` and `poll_end`. One function
+counts: a message that is exactly `1` to `4` once trimmed, no higher than
+the number of options, sent while the poll is open. One vote per author
+per platform, and the latest counts. An author is the channel id in
+`chat.jsonl`, never the display name. One poll is open at a time. The
+final count is written under the project's lock. A poll isn't opened
+unless a stream is live.
+Done when: tests cover a changed vote, two authors with the same display
+name counted as two, one author who changed their name counted once, the
+same id on two platforms counted twice, `1!` and a `5` with three options
+not counted, a vote
+before the poll opened ignored, a second poll refused while one is open,
+the three operations through the CLI and MCP, and a `project.toml` written
+before polls still loading.
+
+**M13-2 Polls on the stream.** The encoder takes the poll commands and
+counts from the chat it's reading. The poll source draws the question and
+each option with its bar and count in the layout's poll rectangle. A poll
+with a `section` opens when that section becomes current. It closes after
+its `seconds`, and the result stays up for 15 more. The status has the
+open poll. The final count goes to `project.toml` through M13-1.
+Done when: tests with the fake Google sending votes cover the status's
+counts, a poll opening when its section starts, and a poll closing by
+itself with `votes` written. An `#[ignore]` test draws the poll in both
+layouts, with the pictures in the pull request.
+
+**M13-3 Polls in the window.** Plan: a poll under a section, with its
+question, two to four options and its seconds, saved with `poll_set`.
+Live: the poll panel on the real status, with Start and End. `[live] keys`
+gains `poll`. After the stream, each poll's result.
+Done when: tests cover a poll added to a section and found in
+`project.toml`, a poll with one option refused in plain words, Start and
+End calling the operations, and the key registered while live. The pull
+request has snapshots.
+
+### M14. Drift nudges
+
+No tasks. Knowing the streamer has drifted means hearing the stream, which
+means a transcript while live, which D8 rules out. It's the owner's
+decision, and it's first in ENCODER.md's list of things to confirm.
+
+### Needs money
+
+Not part of the plan. Autopilot spends nothing and makes no account, so no
+coder takes these until the owner says so.
+
+| # | Task | What it costs | Why it needs money | After |
+|---|---|---|---|---|
+| N3 | Check the X output against a real account | An X Premium subscription: about $8 a month at the last price that could be confirmed. X changed its plans in October 2026, so the checkout page has the real number | Guides for X say that streaming from an encoder needs Premium. M10 builds and tests the X output against a local server like every other. Only the real check needs the subscription | M10-3 |
+| N4 | Sign and notarise the app with Apple | $99 a year for Apple's Developer Program | Only if E-S8 finds that a free self-signed certificate doesn't keep the Screen Recording, Camera and Microphone permissions between builds | E-S8 |
+
+N1 and N2 above stay as they are.
+
+Three things are free but need the owner, so they aren't tasks either:
+which accounts can get a stream key (E-S3), the line's upload speed
+(E-S7), and every check against a real broadcast. ENCODER.md lists them
+under "The owner's checks".
+
 ## What changed in this revision
 
 | Before | Now |
@@ -722,3 +1377,4 @@ isn't a task: `bundle.sh` writes an unsigned app, as the Tauri build did.
 | | New: M5-4, posting a film's shorts |
 | M1-2 | The built-in workflow has twelve steps, not ten |
 | The window: Tauri, with HTML, CSS and JavaScript in `ui/` | M7, added 30 November 2026: rebuilt in Rust with egui in 15 tasks. Tauri and `ui/` go in M7-9 |
+| OBS encodes the stream and Studio marks clips beside it | M8 to M14, added 2 December 2026: Studio becomes the encoder in 34 tasks. The OBS path stays until the owner removes it |

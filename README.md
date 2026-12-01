@@ -21,6 +21,12 @@ them and renders them on this Mac, or through a command you set. The design
 is in [docs/LIVE.md](./docs/LIVE.md), and setting up OBS is in
 [docs/OBS.md](./docs/OBS.md). A cloud render command isn't built yet.
 
+Next: the app becomes the stream's encoder. It captures the screen, the
+camera and the sound, sends the stream to several platforms at once with a
+layout for each, shows your plan on a card your viewers can't see, and pops
+chat up on the stream. None of that is built. The plan is in
+[docs/ENCODER.md](./docs/ENCODER.md), and OBS stays until it's done.
+
 The rest of this README is the first plan, written after doing the whole
 pipeline by hand once, on 24 November 2026.
 
@@ -191,9 +197,14 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
 - Go online except for what you asked for: the feeds you listed, assets you
   approved for download, and the upload to your own channel that you
   approved. Live streams add two: OBS on this Mac, and the render backend
-  you set, which is called only after a stream has ended.
+  you set, which is called only after a stream has ended. The encoder,
+  when it's built, adds two more, both only while you're live: the
+  broadcast itself, sent over RTMPS to the platforms you turned on, and
+  reading your stream's chat.
 - Ask for an account. The only sign-in is to your own Google account, for
-  posting, and everything else works without it.
+  posting, and for reading your own live chat if you turn that on.
+  Everything else works without it.
+- Keep a stream key anywhere but the Keychain.
 
 ## License
 
