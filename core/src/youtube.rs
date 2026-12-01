@@ -1,7 +1,8 @@
 //! Signing in to the owner's own YouTube channel: the browser, PKCE, a
-//! loopback redirect on 127.0.0.1, the `youtube.upload` scope only, and the
-//! refresh token in the macOS Keychain. No function here returns a token,
-//! prints one or writes one to a file.
+//! loopback redirect on 127.0.0.1, the `youtube.upload` scope (and
+//! `youtube.readonly` only when the user turns chat on), and the refresh
+//! token in the macOS Keychain. No function here returns a token, prints one
+//! or writes one to a file.
 //!
 //! Three variables exist for the tests, which touch neither Google nor the
 //! Keychain. Only debug builds read them; a release build always uses
@@ -33,6 +34,8 @@ const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
 /// Uploads and thumbnails. With the token address, the only hosts posting talks to.
 const API: &str = "https://www.googleapis.com";
 pub const SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
+/// Reading live chat. Asked for only when the user turns chat on.
+pub const CHAT_SCOPE: &str = "https://www.googleapis.com/auth/youtube.readonly";
 const WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// A `[[channel]]` in config.toml. Nothing secret: the token is in the Keychain.
@@ -43,6 +46,16 @@ pub struct Channel {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The scopes Google granted at the last sign-in. Empty for a channel
+    /// signed in before they were kept: upload only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+impl Channel {
+    pub fn chat(&self) -> bool {
+        self.scopes.iter().any(|s| s == CHAT_SCOPE)
+    }
 }
 
 /// What the Keychain holds under a label. No `Debug`, so it can't be logged
@@ -289,10 +302,21 @@ fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
 }
 
 /// `youtube_connect`: signs in through the browser and keeps the refresh
-/// token in the Keychain under `label`.
-pub fn connect(label: &str, client_file: &str) -> Result<Value> {
+/// token in the Keychain under `label`. With `chat` it also asks to read the
+/// channel. Without a client file it signs in again with the label's client.
+pub fn connect(label: &str, client_file: Option<&str>, chat: bool) -> Result<Value> {
     check_label(label)?;
-    let (client_id, client_secret) = read_client(client_file)?;
+    let (client_id, client_secret) = match client_file {
+        Some(f) => read_client(f)?,
+        None => load(label)?
+            .map(|s| (s.client_id, s.client_secret))
+            .ok_or_else(|| format!("{label} isn't signed in yet, so give client_file"))?,
+    };
+    let scope = if chat {
+        format!("{SCOPE} {CHAT_SCOPE}")
+    } else {
+        SCOPE.to_string()
+    };
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("can't listen: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
@@ -304,7 +328,7 @@ pub fn connect(label: &str, client_file: &str) -> Result<Value> {
             ("client_id", client_id.as_str()),
             ("redirect_uri", &redirect),
             ("response_type", "code"),
-            ("scope", SCOPE),
+            ("scope", &scope),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
             ("state", &state),
@@ -326,8 +350,14 @@ pub fn connect(label: &str, client_file: &str) -> Result<Value> {
             ("code_verifier", &verifier),
         ],
     )?;
-    let granted = tokens["scope"].as_str().unwrap_or_default();
-    if !granted.split(' ').any(|s| s == SCOPE) {
+    let granted: Vec<String> = tokens["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !granted.iter().any(|s| s == SCOPE) {
         return Err("Google didn't grant the upload permission. Sign in again and allow it".into());
     }
     let refresh_token = tokens["refresh_token"]
@@ -339,27 +369,47 @@ pub fn connect(label: &str, client_file: &str) -> Result<Value> {
         client_secret,
         refresh_token,
     };
+    // A label signing in again keeps its earlier sign-in if this one fails.
+    // Its new token isn't revoked then: revoking ends the app's whole grant
+    // on that account, the earlier token with it.
+    let earlier = load(label).ok().flatten();
+    let undo = |e: String| {
+        match &earlier {
+            Some(old) => {
+                let _ = save(label, old);
+            }
+            None => {
+                let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
+                let _ = delete(label);
+            }
+        }
+        Err(e)
+    };
     if let Err(e) = save(label, &secret) {
-        let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
-        return Err(e);
+        return undo(e);
     }
     let listed = store::update_config(|c| {
-        if !c.channel.iter().any(|ch| ch.label == label) {
-            c.channel.push(Channel {
+        match c.channel.iter_mut().find(|ch| ch.label == label) {
+            Some(ch) => ch.scopes = granted.clone(),
+            None => c.channel.push(Channel {
                 label: label.to_string(),
+                scopes: granted.clone(),
                 ..Channel::default()
-            });
+            }),
         }
         Ok(())
     });
     // A token with no [[channel]] would be signed in but never listed, so
     // it doesn't stay.
     if let Err(e) = listed {
-        let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
-        let _ = delete(label);
-        return Err(e);
+        return undo(e);
     }
-    Ok(json!({"label": label, "signed_in": true, "scope": SCOPE}))
+    let can_chat = granted.iter().any(|s| s == CHAT_SCOPE);
+    let mut out = json!({"label": label, "signed_in": true, "scopes": granted, "chat": can_chat});
+    if chat && !can_chat {
+        out["note"] = "Google didn't grant reading the channel, so chat stays off. Uploads work. Sign in again with chat and allow it to read chat".into();
+    }
+    Ok(out)
 }
 
 pub(crate) fn signed_in(label: &str) -> Result<bool> {
@@ -394,15 +444,16 @@ pub(crate) fn access_token(label: &str) -> Result<String> {
         .ok_or_else(|| "Google sent no access token".into())
 }
 
-/// `youtube_status`: each channel's label, whether it has a token, and its id
-/// and title once an upload has told the app.
+/// `youtube_status`: each channel's label, whether it has a token, whether
+/// it may read chat, and its id and title once an upload has told the app.
 pub fn status() -> Result<Value> {
     let config = store::read_config()?;
     let channels = config
         .channel
         .iter()
         .map(|c| {
-            let mut entry = json!({"label": c.label, "id": c.id, "title": c.title});
+            let mut entry =
+                json!({"label": c.label, "id": c.id, "title": c.title, "chat": c.chat()});
             // One unreadable item doesn't hide the other channels.
             match load(&c.label) {
                 Ok(s) => entry["signed_in"] = s.is_some().into(),

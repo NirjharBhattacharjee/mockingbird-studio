@@ -397,24 +397,35 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "youtube_connect",
-        help: "Sign in to your own YouTube channel. Opens Google's consent page in your browser and waits up to five minutes. Asks for the upload scope only. The refresh token goes in the macOS Keychain under the label, and no reply holds it.",
+        help: "Sign in to your own YouTube channel. Opens Google's consent page in your browser and waits up to five minutes. Asks for the upload scope, and with chat also youtube.readonly to read the channel's live chat. The refresh token goes in the macOS Keychain under the label, and no reply holds it.",
         args: &[
             req(
                 "label",
                 Text,
                 "The name the app knows the channel by, such as main.",
             ),
-            req(
+            opt(
                 "client_file",
                 Text,
-                "The JSON file Google gave you for your Desktop app OAuth client (docs/YOUTUBE.md): an absolute path, or one starting with ~/.",
+                "The JSON file Google gave you for your Desktop app OAuth client (docs/YOUTUBE.md): an absolute path, or one starting with ~/. Left out, a signed-in label signs in again with its own client.",
+            ),
+            opt(
+                "chat",
+                Flag,
+                "Also ask to read the channel (youtube.readonly), so Studio can read its live chat.",
             ),
         ],
-        run: |a, _| youtube::connect(&a.text("label"), &a.text("client_file")),
+        run: |a, _| {
+            youtube::connect(
+                &a.text("label"),
+                a.opt("client_file").as_deref(),
+                a.flag("chat"),
+            )
+        },
     },
     Op {
         name: "youtube_status",
-        help: "Each channel's label, whether it's signed in, and its id and title once an upload has told the app.",
+        help: "Each channel's label, whether it's signed in, whether it may read chat, and its id and title once an upload has told the app.",
         args: &[],
         run: |_, _| youtube::status(),
     },
