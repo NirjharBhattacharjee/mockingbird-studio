@@ -217,9 +217,10 @@ pub fn view(p: &Project) -> Result<Value> {
     let markers: Vec<Marker> = list(p, "marker")?;
     let suggestions: Vec<Suggestion> = list(p, "suggestion")?;
     let shown = &suggestions[suggestions.len().saturating_sub(SUGGESTIONS_SHOWN)..];
+    let now = Timestamp::now();
     let seconds = live
         .as_ref()
-        .map(|l| (l.ended.unwrap_or_else(Timestamp::now) - l.started).as_secs());
+        .map(|l| (l.ended.unwrap_or(now) - l.started).as_secs());
     // A bad config.toml mustn't break status.
     let instructions = store::read_config()
         .ok()
@@ -228,14 +229,91 @@ pub fn view(p: &Project) -> Result<Value> {
             l.get("instructions")
                 .and_then(|i| i.as_str().map(str::to_string))
         });
+    let section = live
+        .as_ref()
+        .filter(|l| l.state == LiveState::Live)
+        .map_or(Value::Null, |l| section(&plan, l, now));
+    // `starts` is computed on every read: a reserved key, never stored.
+    let mut plan_v = json!(plan);
+    for (item, s) in plan_v
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(starts(&plan))
+    {
+        item["starts"] = json!(s);
+    }
     Ok(json!({
         "live": live,
         "seconds": seconds,
-        "plan": plan,
+        "plan": plan_v,
+        "section": section,
         "markers": markers,
         "suggestions": shown,
         "instructions": instructions,
     }))
+}
+
+/// Each section's planned start, in seconds into the stream: the minutes
+/// before it. None after a section with no minutes.
+fn starts(plan: &[PlanItem]) -> Vec<Option<i64>> {
+    let mut at = Some(0i64);
+    plan.iter()
+        .map(|i| {
+            let s = at;
+            at = at
+                .zip(i.minutes)
+                .map(|(a, m)| a.saturating_add((m as i64).saturating_mul(60)));
+            s
+        })
+        .collect()
+}
+
+/// The section shown `clock` seconds into the stream (docs/ENCODER.md): the
+/// one whose planned start the clock has reached, or the one after the last
+/// ticked, whichever is further on. `done` is each tick, in seconds into the
+/// stream. Gives its index and the seconds since it began; None once every
+/// section is ticked. A section with 0 minutes starts where the next does,
+/// so the clock passes it straight away.
+fn current(starts: &[Option<i64>], done: &[Option<i64>], clock: i64) -> Option<(usize, i64)> {
+    let by_clock = starts
+        .iter()
+        .rposition(|s| s.is_some_and(|s| s <= clock))
+        .unwrap_or(0);
+    let by_tick = done.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    let mut i = by_clock.max(by_tick);
+    if i >= starts.len() {
+        // A later section ticked out of order: back to the first unticked.
+        i = done.iter().position(Option::is_none)?;
+    }
+    // It began when the clock reached its start or the one before it was
+    // ticked, whichever came first.
+    let began = [starts[i], i.checked_sub(1).and_then(|p| done[p])]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(0);
+    Some((i, clock.saturating_sub(began).max(0)))
+}
+
+/// `stream_status`'s `section`, in ENCODER.md's shape. Null once every
+/// section is ticked.
+fn section(plan: &[PlanItem], live: &Live, now: Timestamp) -> Value {
+    // A tick made before going live counts as the stream's first second.
+    let secs = |t: Timestamp| (t - live.started).as_secs().max(0);
+    let done: Vec<_> = plan.iter().map(|i| i.done.map(secs)).collect();
+    let Some((i, spent)) = current(&starts(plan), &done, secs(now)) else {
+        return Value::Null;
+    };
+    let item = &plan[i];
+    json!({
+        "id": item.id,
+        "title": item.title,
+        "points": item.points,
+        "spent": spent,
+        "planned": item.minutes.map(|m| m.saturating_mul(60)),
+        "next": plan.get(i + 1).map(|n| &n.title),
+    })
 }
 
 fn view_of(dir: &Path) -> Result<Value> {
@@ -265,6 +343,7 @@ struct ItemIn {
 }
 
 const POINTS: usize = 8;
+const MAX_MINUTES: u64 = 24 * 60;
 const POINT_CHARS: usize = 120;
 
 /// An item's points: at most 8, each one line of at most 120 characters.
@@ -315,6 +394,9 @@ pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
             }
             let kept = old.iter().find(|o| o.id == id);
             let title = one_line("an item's title", &i.title)?;
+            if i.minutes.is_some_and(|m| m > MAX_MINUTES) {
+                return Err(format!("{title}: at most {MAX_MINUTES} minutes (a day)"));
+            }
             let points = match &i.points {
                 Some(p) => points(&title, p)?,
                 None => kept.map(|o| o.points.clone()).unwrap_or_default(),
@@ -982,6 +1064,97 @@ mod tests {
 
     fn back_at(p: &Project) -> Timestamp {
         list::<Marker>(p, "marker").unwrap()[0].at
+    }
+
+    #[test]
+    fn the_current_section() {
+        // 10, 20 and 5 minutes: starts at 0, 600 and 1800 seconds.
+        let starts = [Some(0), Some(600), Some(1800)];
+        let none = [None; 3];
+        // The time before the first start, and the first second.
+        assert_eq!(current(&starts, &none, -5), Some((0, 0)));
+        assert_eq!(current(&starts, &none, 0), Some((0, 0)));
+        // The clock reaching a start.
+        assert_eq!(current(&starts, &none, 599), Some((0, 599)));
+        assert_eq!(current(&starts, &none, 600), Some((1, 0)));
+        assert_eq!(current(&starts, &none, 1900), Some((2, 100)));
+        // A tick moving on early: the second section began at the tick.
+        let ticked = [Some(300), None, None];
+        assert_eq!(current(&starts, &ticked, 400), Some((1, 100)));
+        // A late tick doesn't hold the clock back.
+        assert_eq!(
+            current(&starts, &[Some(700), None, None], 800),
+            Some((1, 200))
+        );
+        // A later section ticked out of order: the first unticked shows.
+        assert_eq!(
+            current(&starts, &[None, None, Some(100)], 200),
+            Some((0, 200))
+        );
+        assert_eq!(
+            current(&starts, &[Some(50), None, Some(100)], 200),
+            Some((1, 150))
+        );
+        // A 0-minute section is passed straight away.
+        assert_eq!(
+            current(&[Some(0), Some(0), Some(60)], &[None; 3], 0),
+            Some((1, 0))
+        );
+        // Every section ticked.
+        assert_eq!(current(&starts, &[Some(1); 3], 2), None);
+        assert_eq!(current(&[], &[], 0), None);
+    }
+
+    #[test]
+    fn a_section_with_no_minutes_waits_for_its_tick() {
+        let plan: Vec<PlanItem> = [Some(10), None, Some(5)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, minutes)| PlanItem {
+                id: i as u64 + 1,
+                title: format!("s{i}"),
+                minutes,
+                points: vec![],
+                done: None,
+                rest: Default::default(),
+            })
+            .collect();
+        let starts = starts(&plan);
+        assert_eq!(starts, [Some(0), Some(600), None]);
+        assert_eq!(current(&starts, &[None; 3], 99_999), Some((1, 99_399)));
+        assert_eq!(
+            current(&starts, &[None, Some(5000), None], 5100),
+            Some((2, 100))
+        );
+    }
+
+    #[test]
+    fn a_tick_before_going_live_counts_from_the_start() {
+        let now = Timestamp::now();
+        let started = now - jiff::SignedDuration::from_secs(100);
+        let live = Live {
+            state: LiveState::Live,
+            started,
+            record_zero: None,
+            ended: None,
+            recording: None,
+            next_marker: 1,
+            rest: Default::default(),
+        };
+        let item = |id, done| PlanItem {
+            id,
+            title: format!("s{id}"),
+            minutes: Some(10),
+            points: vec![],
+            done,
+            rest: Default::default(),
+        };
+        let early = started - jiff::SignedDuration::from_secs(500);
+        let s = section(&[item(1, Some(early)), item(2, None)], &live, now);
+        assert_eq!(
+            (s["id"].as_u64(), s["spent"].as_i64()),
+            (Some(2), Some(100))
+        );
     }
 
     #[test]
