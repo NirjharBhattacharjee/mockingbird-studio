@@ -39,9 +39,9 @@ and render only those.";
 
 /// The input schema for one operation, from its arguments in the table.
 fn schema(op: &ops::Op) -> Map<String, Value> {
-    let props: Map<String, Value> = op
-        .args
-        .iter()
+    // A secret is never asked for over MCP; dispatch refuses those operations.
+    let args = || op.args.iter().filter(|a| a.kind != ArgKind::Secret);
+    let props: Map<String, Value> = args()
         .map(|a| {
             let mut p = match a.kind {
                 ArgKind::Text | ArgKind::Secret => json!({"type": "string"}),
@@ -55,12 +55,7 @@ fn schema(op: &ops::Op) -> Map<String, Value> {
             (a.name.to_string(), p)
         })
         .collect();
-    let required: Vec<&str> = op
-        .args
-        .iter()
-        .filter(|a| a.required)
-        .map(|a| a.name)
-        .collect();
+    let required: Vec<&str> = args().filter(|a| a.required).map(|a| a.name).collect();
     let Value::Object(m) = json!({
         "type": "object",
         "properties": props,

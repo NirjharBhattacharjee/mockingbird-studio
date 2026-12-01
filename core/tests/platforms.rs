@@ -166,6 +166,16 @@ fn a_key_is_kept_only_in_the_keychain() {
 }
 
 #[test]
+fn a_hand_written_platform_with_name_and_url_gets_the_defaults() {
+    let _one = setup(&format!(
+        "projects = []\n\n[[platform]]\nname = \"youtube\"\nurl = \"{YT}\"\n"
+    ));
+    let list = run("platforms", json!({})).unwrap();
+    assert_eq!(list["platforms"][0]["layout"], "horizontal");
+    assert_eq!(list["platforms"][0]["on"], true);
+}
+
+#[test]
 fn a_platform_and_a_channel_named_youtube_keep_apart() {
     let _one = setup("projects = []\n\n[[channel]]\nlabel = \"youtube\"\n");
     // The channel's token, as sign-in leaves it.

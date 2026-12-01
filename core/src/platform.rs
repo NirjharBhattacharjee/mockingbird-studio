@@ -28,7 +28,9 @@ const LOW_DISK: u64 = 10_000_000_000;
 pub struct Platform {
     pub name: String,
     pub url: String,
+    #[serde(default = "horizontal")]
     pub layout: String,
+    #[serde(default = "yes")]
     pub on: bool,
     /// Whose chat API to read. Left out: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +38,14 @@ pub struct Platform {
     /// When the key was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_set: Option<String>,
+}
+
+fn horizontal() -> String {
+    "horizontal".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -268,8 +278,8 @@ pub(crate) fn platform_set(a: &Args, via: Via) -> Result<Value> {
                 list.push(Platform {
                     name: name.clone(),
                     url,
-                    layout: "horizontal".into(),
-                    on: true,
+                    layout: horizontal(),
+                    on: yes(),
                     chat: None,
                     key_set: None,
                 });
@@ -330,12 +340,14 @@ pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
         let p = list.iter_mut().find(|p| p.name == name).ok_or(format!(
             "no platform {name:?}; add it with platform_set first"
         ))?;
-        keychain::save(STREAM_KEYS, &name, key.as_bytes())?;
         p.key_set = Some(Timestamp::now().to_string());
         let p = p.clone();
         put_platforms(c, &list)?;
         Ok(p)
     })?;
+    // After the config is written, so the Keychain isn't asked while the
+    // config lock is held.
+    keychain::save(STREAM_KEYS, &name, key.as_bytes())?;
     listing(&p)
 }
 
@@ -357,8 +369,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     let c = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a NUL-terminated path and `s` a zeroed statvfs.
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0)
-        .then(|| u64::from(s.f_bavail) * s.f_frsize)
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * s.f_frsize)
 }
 
 /// `go_live_check`: what Set up shows that needs no encoder. `problems`

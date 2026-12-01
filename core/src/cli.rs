@@ -48,6 +48,34 @@ fn build() -> Command {
     cli
 }
 
+/// A secret from stdin: all of it when piped, or one line typed at a
+/// prompt with echo off.
+fn read_secret(name: &str) -> std::io::Result<String> {
+    let mut s = String::new();
+    // SAFETY: isatty only looks at fd 0.
+    if unsafe { libc::isatty(0) } == 0 {
+        std::io::stdin().read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    eprint!("{name}: ");
+    // SAFETY: a zeroed termios filled in by tcgetattr on fd 0.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut quiet = t;
+    quiet.c_lflag &= !libc::ECHO;
+    // SAFETY: fd 0 is a terminal and `quiet` came from tcgetattr.
+    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let read = std::io::stdin().read_line(&mut s);
+    // SAFETY: puts back what tcgetattr gave, whether or not the read worked.
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    eprintln!();
+    read.map(|_| s)
+}
+
 /// Runs the CLI with the arguments after the program name.
 pub fn run(args: &[String]) -> ExitCode {
     let argv = std::iter::once("mockingbird-studio".to_string()).chain(args.iter().cloned());
@@ -72,14 +100,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 .map(|v| Value::from(v.cloned().collect::<Vec<_>>())),
             ArgKind::Text => m.get_one::<String>(a.name).map(|s| Value::from(s.as_str())),
             // From stdin, so it's in no shell history and no process list.
-            ArgKind::Secret => {
-                let mut s = String::new();
-                if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+            ArgKind::Secret => match read_secret(a.name) {
+                Ok(s) => Some(Value::from(s.trim())),
+                Err(e) => {
                     eprintln!("mockingbird-studio: can't read {} from stdin: {e}", a.name);
                     return ExitCode::FAILURE;
                 }
-                Some(Value::from(s.trim()))
-            }
+            },
             // A bad list is passed on as text, so it's the dispatch error.
             ArgKind::Objects => m
                 .get_one::<String>(a.name)
