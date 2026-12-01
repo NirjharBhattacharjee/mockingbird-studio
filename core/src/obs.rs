@@ -67,7 +67,7 @@ fn settings() -> Result<Settings> {
     })?;
     if !s.server_enabled {
         return Err(
-            "OBS's WebSocket server is off: turn it on in OBS under Tools, WebSocket Server Settings"
+            "OBS isn't running, or its WebSocket server is off: turn it on in OBS under Tools, WebSocket Server Settings"
                 .into(),
         );
     }
@@ -99,7 +99,9 @@ impl Obs {
             return Err(format!("OBS is reached on {HOST} only, not {host}"));
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let down = |e: &dyn std::fmt::Display| format!("OBS didn't answer on {addr}: {e}");
+        let down = |e: &dyn std::fmt::Display| {
+            format!("OBS isn't running or can't be reached on {addr}: {e}")
+        };
         let tcp = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| down(&e))?;
         tcp.set_read_timeout(Some(TIMEOUT)).map_err(|e| down(&e))?;
         tcp.set_write_timeout(Some(TIMEOUT)).map_err(|e| down(&e))?;

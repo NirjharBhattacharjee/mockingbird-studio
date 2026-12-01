@@ -641,3 +641,50 @@ fn after_the_stream_rows_follow_the_jobs_and_steps() {
     h.run_steps(2);
     h.get_by_label("← Clips");
 }
+
+/// Takes the clips folder out of the config, so setup isn't done.
+fn no_folder() {
+    let file = home().join("config.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with("folder")).collect();
+    fs::write(&file, kept.join("\n")).unwrap();
+}
+
+/// The window with OBS off and setup not done.
+fn open_not_ready() -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size([1200.0, 900.0])
+        .build_eframe(|cc| App::new(&cc.egui_ctx, backend::window));
+    until(&mut h, "the settings and OBS", |h| {
+        settings::with(&h.ctx, |s, _| s.live.is_object() && !s.obs.is_null())
+    });
+    assert!(!settings::with(&h.ctx, |s, _| s.ready() || s.obs_up()));
+    h
+}
+
+const WELCOME: &str = "Clip your live streams without leaving the stream.";
+
+#[test]
+fn obs_off_and_setup_not_done_a_live_stream_still_shows() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    no_folder();
+    let mut h = open_not_ready();
+    until(&mut h, "the live page", |h| {
+        h.query_by_label("End stream").is_some()
+    });
+    assert!(h.query_by_label(WELCOME).is_none());
+}
+
+#[test]
+fn obs_off_and_setup_not_done_an_ended_stream_still_shows() {
+    let _one = setup();
+    ended_stream();
+    no_folder();
+    let mut h = open_not_ready();
+    until(&mut h, "the after-stream page", |h| {
+        h.query_by_label_contains("Your clips are").is_some()
+    });
+    assert!(h.query_by_label(WELCOME).is_none());
+}

@@ -1,5 +1,6 @@
 //! Welcome, the setup checklist: shown instead of Stream until the clips
-//! folder is set, OBS answers and the clip keys are valid.
+//! folder is set and the clip keys are valid, never over a live or ended
+//! stream.
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,7 @@ use eframe::egui::{Button, Grid, Label, RichText, Ui, WidgetText};
 use serde_json::json;
 
 use super::settings::{self, MINUTES, State, Which};
-use super::{Page, backend, theme};
+use super::{Page, backend, stream, theme};
 
 /// `docs/OBS.md`: the copy in the app's Resources, or the checkout's.
 pub fn obs_doc() -> Option<PathBuf> {
@@ -38,18 +39,22 @@ fn info(ui: &mut Ui, text: impl Into<WidgetText>) -> eframe::egui::Response {
     ui.add(Label::new(text).wrap())
 }
 
-/// Whether Stream shows Welcome (see [`State::show_welcome`]).
+/// Whether Stream shows Welcome (see [`State::show_welcome`]). A live or
+/// ended stream always shows its own page. Asked each pass Stream shows, so
+/// it fetches the settings Welcome needs: the clip keys need them too, even
+/// when Welcome doesn't show.
 pub fn shown(ctx: &eframe::egui::Context) -> bool {
-    settings::with(ctx, |s, _| s.show_welcome())
+    let stream = stream::with(ctx, |s, _| s.view["live"]["state"].is_string());
+    settings::with(ctx, |s, b| {
+        s.refresh(Which::Welcome, ctx, b);
+        !stream && s.show_welcome()
+    })
 }
 
 /// Welcome. Returns the page to go to, if one was asked for.
 pub fn show(ui: &mut Ui, open_file: fn(&Path) -> Result<(), String>) -> Option<Page> {
     let ctx = ui.ctx().clone();
-    settings::with(&ctx, |s, b| {
-        s.refresh(Which::Welcome, &ctx, b);
-        checklist(ui, s, b, open_file)
-    })
+    settings::with(&ctx, |s, b| checklist(ui, s, b, open_file))
 }
 
 fn checklist(
@@ -172,7 +177,7 @@ fn checklist(
     if !ready {
         ui.label(
             RichText::new(
-                "The clips folder, OBS and the clip keys are needed first. The rest is optional.",
+                "The clips folder and the clip keys are needed first. The rest is optional.",
             )
             .color(theme::DIM),
         );

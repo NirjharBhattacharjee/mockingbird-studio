@@ -222,7 +222,10 @@ fn a_wrong_password_or_no_obs_still_writes_the_marker() {
     let m = run("mark", json!({"minutes": 5}), &mut r).unwrap();
     assert!(m["marker"]["timecode"].is_null());
     assert!(
-        m["warning"].as_str().unwrap().contains("didn't answer"),
+        m["warning"]
+            .as_str()
+            .unwrap()
+            .contains("isn't running or can't be reached"),
         "{m}"
     );
 
@@ -379,7 +382,10 @@ fn obs_check_says_what_obs_is_doing_and_never_the_password() {
     assert_eq!(v["reachable"], false, "{v}");
     assert_eq!(v["port"], dead);
     assert!(
-        v["error"].as_str().unwrap().contains("didn't answer"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("isn't running or can't be reached"),
         "{v}"
     );
 

@@ -89,7 +89,9 @@ impl Form {
 }
 
 impl State {
-    /// The three things Welcome needs before the stream page shows.
+    /// What Welcome needs before the stream page shows: the clips folder
+    /// and valid keys. OBS isn't one: it's often off until the user goes
+    /// live, so the plan page and the footer say it instead.
     pub fn folder_set(&self) -> bool {
         self.live["folder"].is_string()
     }
@@ -103,7 +105,7 @@ impl State {
     }
 
     pub fn ready(&self) -> bool {
-        self.folder_set() && self.obs_up() && self.keys_ok()
+        self.folder_set() && self.keys_ok()
     }
 
     /// Whether Stream shows Welcome: until setup is first done, or when
