@@ -329,7 +329,8 @@ fn chat_returns_the_messages_after_a_line() {
     ];
     cli(home.path(), &args);
     let none = cli(home.path(), &["chat", "--project", d]);
-    assert_eq!(none, json!({"last": 0, "messages": []}));
+    assert_eq!(none["last"], 0);
+    assert_eq!(none["messages"], json!([]));
 
     let lines: String = ["a", "b", "c"]
         .iter()
@@ -352,4 +353,18 @@ fn chat_returns_the_messages_after_a_line() {
         .map(|m| (m["n"].as_u64().unwrap(), m["id"].as_str().unwrap()))
         .collect();
     assert_eq!(got, [(2, "b"), (3, "c")]);
+
+    // A backlog comes oldest first, a page at a time, up to `last`.
+    let many: String = (0..250)
+        .map(|i| format!("{}\n", json!({"id": format!("m{i}"), "text": "x"})))
+        .collect();
+    std::fs::write(dir.join("chat.jsonl"), many).unwrap();
+    let page = cli(home.path(), &["chat", "--project", d, "--after", "0"]);
+    assert_eq!(page["messages"][0]["n"], 1);
+    assert_eq!(page["last"], 100);
+    let page = cli(home.path(), &["chat", "--project", d, "--after", "200"]);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(page["last"], 250);
+    let newest = cli(home.path(), &["chat", "--project", d]);
+    assert_eq!(newest["messages"][0]["n"], 151);
 }

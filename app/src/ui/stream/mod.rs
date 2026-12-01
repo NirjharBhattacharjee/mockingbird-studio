@@ -12,8 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TextureHandle,
-    TopBottomPanel, Ui, vec2,
+    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, vec2,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -86,7 +85,7 @@ pub struct State {
     /// The live page's tab.
     pub tab: live::Tab,
     /// Chat's messages taken so far, oldest first.
-    chat: Vec<Value>,
+    pub chat: Vec<Value>,
     /// The last line of `chat.jsonl` taken, `chat`'s `after` next time.
     chat_last: u64,
     /// When `chat` was last asked, and whether it's on its way.
@@ -96,9 +95,9 @@ pub struct State {
     shown: Option<String>,
     /// `[chat] popups`: empty while `live_settings` is asked.
     popups: Option<String>,
-    /// Rows Core Text drew, by message id: the width drawn at and the
-    /// picture (none when it couldn't draw).
-    pictures: HashMap<String, (u32, Option<TextureHandle>)>,
+    /// Rows Core Text drew, by message id: the width and colour drawn at
+    /// and the picture (none when it couldn't draw).
+    pictures: HashMap<String, live::Picture>,
 }
 
 /// Core's refusal to go live while an upload or a render runs, in plain
@@ -248,6 +247,8 @@ impl State {
                         self.start_error = Some(format!("Can't go live: {}", plain(&e)));
                     }
                     "end" => self.end_refused(e),
+                    // Read it again, so a failed write doesn't stay shown.
+                    "popups" => self.popups = None,
                     _ => {}
                 }
                 if to == "plan" && self.resave {
@@ -342,19 +343,29 @@ impl State {
         }
     }
 
-    /// `chat`'s reply: the messages after the last line taken.
+    /// `chat`'s reply: the oldest messages after the last line taken. A
+    /// full page means more are waiting: ask again at once.
     fn chatted(&mut self, v: Value) {
         let last = self.chat_last;
-        let newer = v["messages"].as_array().into_iter().flatten();
+        let newer = v["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if newer.len() >= live::CHAT_PAGE {
+            self.chat_polled = None;
+        }
         self.chat.extend(
             newer
+                .iter()
                 .filter(|m| m["n"].as_u64().is_some_and(|n| n > last))
                 .cloned(),
         );
         // ponytail: drops the oldest past 1000, which moves a list scrolled
         // to the top; page through chat.jsonl if streams get that long.
         let over = self.chat.len().saturating_sub(1000);
-        self.chat.drain(..over);
+        if over > 0 {
+            self.chat.drain(..over);
+            let kept: std::collections::HashSet<&str> =
+                self.chat.iter().filter_map(|m| m["id"].as_str()).collect();
+            self.pictures.retain(|id, _| kept.contains(id.as_str()));
+        }
         self.chat_last = v["last"].as_u64().unwrap_or(last).max(last);
     }
 

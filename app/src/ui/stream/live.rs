@@ -409,7 +409,13 @@ fn tabs(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) -> Option<Page> {
 /// sign-in in Settings is the way out.
 fn chat_line(c: &Value) -> (String, Color32, bool) {
     let e = c["error"].as_str().unwrap_or_default();
+    let why = |lead: &str| match e {
+        "" => format!("{lead}."),
+        e => format!("{lead}: {e}"),
+    };
     match c["state"].as_str().unwrap_or_default() {
+        // No chat in the encoder's status yet.
+        "" if e.is_empty() => ("Chat isn't being read".into(), theme::DIM, false),
         _ if e.contains("quotaExceeded") => (
             "YouTube's chat allowance for today is used up. Chat comes back after midnight Pacific time."
                 .into(),
@@ -432,8 +438,8 @@ fn chat_line(c: &Value) -> (String, Color32, bool) {
             theme::DIM,
             false,
         ),
-        "off" => (format!("Chat is off: {e}."), theme::DIM, false),
-        _ => (format!("Can't read chat: {e}"), theme::WARN, false),
+        "off" => (why("Chat is off"), theme::DIM, false),
+        _ => (why("Can't read chat"), theme::WARN, false),
     }
 }
 
@@ -509,14 +515,16 @@ fn chat(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) -> Option<Page> {
     go
 }
 
+/// `chat`'s page size: a reply this long means more are waiting.
+pub(super) const CHAT_PAGE: usize = 100;
+
+/// A row Core Text drew: the width in pixels and colour it was drawn at,
+/// and the picture, none when it couldn't draw.
+pub(super) type Picture = (u32, Color32, Option<TextureHandle>);
+
 /// A message's text: a label, or for Bangla a picture Core Text drew,
 /// which screen readers read as the text.
-fn message(
-    ui: &mut Ui,
-    pictures: &mut HashMap<String, (u32, Option<TextureHandle>)>,
-    id: &str,
-    text: &str,
-) {
+fn message(ui: &mut Ui, pictures: &mut HashMap<String, Picture>, id: &str, text: &str) {
     if !text::needs_shaping(text) {
         ui.add(Label::new(text).wrap());
         return;
@@ -524,19 +532,21 @@ fn message(
     // Too narrow a space left on the line, and it goes on the next.
     let width = ui.available_width().max(200.0);
     let scale = ui.ctx().pixels_per_point();
-    // Drawn again when the width in pixels changes.
     let px = (width * scale).round() as u32;
-    let drawn = pictures.get(id).filter(|(w, _)| *w == px);
+    let colour = ui.visuals().text_color();
+    // Drawn again when the width in pixels or the text colour changes.
+    let drawn = pictures
+        .get(id)
+        .filter(|(w, c, _)| *w == px && *c == colour);
     let picture = match drawn {
-        Some((_, p)) => p.clone(),
+        Some((_, _, p)) => p.clone(),
         None => {
             let points = TextStyle::Body.resolve(ui.style()).size;
-            let colour = ui.visuals().text_color();
             let p = text::picture(text, points, width, scale, colour).map(|img| {
                 ui.ctx()
                     .load_texture(format!("chat {id}"), img, Default::default())
             });
-            pictures.insert(id.to_string(), (px, p.clone()));
+            pictures.insert(id.to_string(), (px, colour, p.clone()));
             p
         }
     };

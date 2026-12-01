@@ -888,6 +888,24 @@ fn the_chat_list_follows_the_newest_and_holds_still_when_scrolled_up() {
     fs::remove_file(home().join("live")).unwrap();
 }
 
+#[test]
+fn a_chat_backlog_arrives_whole() {
+    let _one = setup();
+    let (dir, mut h) = chat_open(Value::Null);
+    let many: Vec<(String, String)> = (1..=250)
+        .map(|i| (format!("viewer{i}"), format!("message {i}")))
+        .collect();
+    let list: Vec<(&str, &str)> = many.iter().map(|(a, t)| (a.as_str(), t.as_str())).collect();
+    chat_lines(&dir, &list);
+    until(&mut h, "250 messages", |h| {
+        stream::with(&h.ctx, |s, _| {
+            let n: Vec<u64> = s.chat.iter().filter_map(|m| m["n"].as_u64()).collect();
+            n == (1..=250).collect::<Vec<u64>>()
+        })
+    });
+    fs::remove_file(home().join("live")).unwrap();
+}
+
 /// However long the plan and the marks, the clip buttons, Next and End
 /// stream stay on a 1200x900 window, with OBS and with Studio's encoder.
 #[test]
