@@ -216,9 +216,10 @@ pub fn view(p: &Project) -> Result<Value> {
     let markers: Vec<Marker> = list(p, "marker")?;
     let suggestions: Vec<Suggestion> = list(p, "suggestion")?;
     let shown = &suggestions[suggestions.len().saturating_sub(SUGGESTIONS_SHOWN)..];
+    let now = Timestamp::now();
     let seconds = live
         .as_ref()
-        .map(|l| (l.ended.unwrap_or_else(Timestamp::now) - l.started).as_secs());
+        .map(|l| (l.ended.unwrap_or(now) - l.started).as_secs());
     // A bad config.toml mustn't break status.
     let instructions = store::read_config()
         .ok()
@@ -230,7 +231,8 @@ pub fn view(p: &Project) -> Result<Value> {
     let section = live
         .as_ref()
         .filter(|l| l.state == LiveState::Live)
-        .map_or(Value::Null, |l| section(&plan, l));
+        .map_or(Value::Null, |l| section(&plan, l, now));
+    // `starts` is computed on every read: a reserved key, never stored.
     let mut plan_v = json!(plan);
     for (item, s) in plan_v
         .as_array_mut()
@@ -254,11 +256,13 @@ pub fn view(p: &Project) -> Result<Value> {
 /// Each section's planned start, in seconds into the stream: the minutes
 /// before it. None after a section with no minutes.
 fn starts(plan: &[PlanItem]) -> Vec<Option<i64>> {
-    let mut at = Some(0);
+    let mut at = Some(0i64);
     plan.iter()
         .map(|i| {
             let s = at;
-            at = at.zip(i.minutes).map(|(a, m)| a + m as i64 * 60);
+            at = at
+                .zip(i.minutes)
+                .map(|(a, m)| a.saturating_add((m as i64).saturating_mul(60)));
             s
         })
         .collect()
@@ -268,16 +272,18 @@ fn starts(plan: &[PlanItem]) -> Vec<Option<i64>> {
 /// one whose planned start the clock has reached, or the one after the last
 /// ticked, whichever is further on. `done` is each tick, in seconds into the
 /// stream. Gives its index and the seconds since it began; None once every
-/// section is ticked.
+/// section is ticked. A section with 0 minutes starts where the next does,
+/// so the clock passes it straight away.
 fn current(starts: &[Option<i64>], done: &[Option<i64>], clock: i64) -> Option<(usize, i64)> {
     let by_clock = starts
         .iter()
         .rposition(|s| s.is_some_and(|s| s <= clock))
         .unwrap_or(0);
     let by_tick = done.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
-    let i = by_clock.max(by_tick);
+    let mut i = by_clock.max(by_tick);
     if i >= starts.len() {
-        return None;
+        // A later section ticked out of order: back to the first unticked.
+        i = done.iter().position(Option::is_none)?;
     }
     // It began when the clock reached its start or the one before it was
     // ticked, whichever came first.
@@ -286,15 +292,16 @@ fn current(starts: &[Option<i64>], done: &[Option<i64>], clock: i64) -> Option<(
         .flatten()
         .min()
         .unwrap_or(0);
-    Some((i, (clock - began).max(0)))
+    Some((i, clock.saturating_sub(began).max(0)))
 }
 
 /// `stream_status`'s `section`, in ENCODER.md's shape. Null once every
 /// section is ticked.
-fn section(plan: &[PlanItem], live: &Live) -> Value {
-    let secs = |t: Timestamp| (t - live.started).as_secs();
+fn section(plan: &[PlanItem], live: &Live, now: Timestamp) -> Value {
+    // A tick made before going live counts as the stream's first second.
+    let secs = |t: Timestamp| (t - live.started).as_secs().max(0);
     let done: Vec<_> = plan.iter().map(|i| i.done.map(secs)).collect();
-    let Some((i, spent)) = current(&starts(plan), &done, secs(Timestamp::now())) else {
+    let Some((i, spent)) = current(&starts(plan), &done, secs(now)) else {
         return Value::Null;
     };
     let item = &plan[i];
@@ -303,7 +310,7 @@ fn section(plan: &[PlanItem], live: &Live) -> Value {
         "title": item.title,
         "points": item.points,
         "spent": spent,
-        "planned": item.minutes.map(|m| m * 60),
+        "planned": item.minutes.map(|m| m.saturating_mul(60)),
         "next": plan.get(i + 1).map(|n| &n.title),
     })
 }
@@ -335,6 +342,7 @@ struct ItemIn {
 }
 
 const POINTS: usize = 8;
+const MAX_MINUTES: u64 = 24 * 60;
 const POINT_CHARS: usize = 120;
 
 /// An item's points: at most 8, each one line of at most 120 characters.
@@ -385,6 +393,9 @@ pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
             }
             let kept = old.iter().find(|o| o.id == id);
             let title = one_line("an item's title", &i.title)?;
+            if i.minutes.is_some_and(|m| m > MAX_MINUTES) {
+                return Err(format!("{title}: at most {MAX_MINUTES} minutes (a day)"));
+            }
             let points = match &i.points {
                 Some(p) => points(&title, p)?,
                 None => kept.map(|o| o.points.clone()).unwrap_or_default(),
@@ -1068,6 +1079,20 @@ mod tests {
             current(&starts, &[Some(700), None, None], 800),
             Some((1, 200))
         );
+        // A later section ticked out of order: the first unticked shows.
+        assert_eq!(
+            current(&starts, &[None, None, Some(100)], 200),
+            Some((0, 200))
+        );
+        assert_eq!(
+            current(&starts, &[Some(50), None, Some(100)], 200),
+            Some((1, 150))
+        );
+        // A 0-minute section is passed straight away.
+        assert_eq!(
+            current(&[Some(0), Some(0), Some(60)], &[None; 3], 0),
+            Some((1, 0))
+        );
         // Every section ticked.
         assert_eq!(current(&starts, &[Some(1); 3], 2), None);
         assert_eq!(current(&[], &[], 0), None);
@@ -1093,6 +1118,35 @@ mod tests {
         assert_eq!(
             current(&starts, &[None, Some(5000), None], 5100),
             Some((2, 100))
+        );
+    }
+
+    #[test]
+    fn a_tick_before_going_live_counts_from_the_start() {
+        let now = Timestamp::now();
+        let started = now - jiff::SignedDuration::from_secs(100);
+        let live = Live {
+            state: LiveState::Live,
+            started,
+            record_zero: None,
+            ended: None,
+            recording: None,
+            next_marker: 1,
+            rest: Default::default(),
+        };
+        let item = |id, done| PlanItem {
+            id,
+            title: format!("s{id}"),
+            minutes: Some(10),
+            points: vec![],
+            done,
+            rest: Default::default(),
+        };
+        let early = started - jiff::SignedDuration::from_secs(500);
+        let s = section(&[item(1, Some(early)), item(2, None)], &live, now);
+        assert_eq!(
+            (s["id"].as_u64(), s["spent"].as_i64()),
+            (Some(2), Some(100))
         );
     }
 
