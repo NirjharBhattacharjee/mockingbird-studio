@@ -380,3 +380,17 @@ fn the_runner_checks_the_live_file_under_its_lock() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn the_encoder_bench_waits_while_live() {
+    let home = home("encoder");
+    fs::write(home.join("live"), home.join("s").to_str().unwrap()).unwrap();
+    let out = Command::new(BIN)
+        .args(["encoder", "--bench", "1", "--source", "test"])
+        .env("MOCKINGBIRD_STUDIO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("can't start now"), "{e}");
+}

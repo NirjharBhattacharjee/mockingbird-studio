@@ -53,12 +53,12 @@ impl TestSource {
         TestSource { bars, text }
     }
 
-    /// Frame `n` of the 30 fps clock.
+    /// Frame `n` of the 30 fps clock, labelled hh:mm:ss and the frame number in that second.
     pub fn frame(&self, n: u64) -> Retained<CIImage> {
         let fps = FPS as u64;
         let s = n / fps;
         let label = format!(
-            "{:02}:{:02}:{:02}.{:02}",
+            "{:02}:{:02}:{:02} f{:02}",
             s / 3600,
             s / 60 % 60,
             s % 60,

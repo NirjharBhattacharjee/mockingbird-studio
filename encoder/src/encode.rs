@@ -24,8 +24,26 @@ use objc2_video_toolbox::{
 
 pub const FPS: i32 = 30;
 
+/// Invalidates the session when dropped, so the callback stops before
+/// `made` is freed, even when `Encoder::new` fails after creating it.
+struct Session(CFRetained<VTCompressionSession>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { self.0.invalidate() };
+    }
+}
+
+impl std::ops::Deref for Session {
+    type Target = VTCompressionSession;
+    fn deref(&self) -> &VTCompressionSession {
+        &self.0
+    }
+}
+
 pub struct Encoder {
-    session: CFRetained<VTCompressionSession>,
+    // Dropped before `made`: fields drop in order.
+    session: Session,
     pool: CFRetained<CVPixelBufferPool>,
     /// Frames the encoder handed back. Boxed so the callback's pointer stays put.
     made: Box<AtomicU64>,
@@ -90,7 +108,7 @@ impl Encoder {
         };
         let session = NonNull::new(out)
             .filter(|_| status == 0)
-            .map(|s| unsafe { CFRetained::from_raw(s) })
+            .map(|s| Session(unsafe { CFRetained::from_raw(s) }))
             .ok_or(format!(
                 "VideoToolbox refused a {w}×{h} H.264 session ({status})"
             ))?;
@@ -168,11 +186,5 @@ impl Encoder {
         unsafe {
             self.session.complete_frames(kCMTimeInvalid);
         }
-    }
-}
-
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        unsafe { self.session.invalidate() };
     }
 }
