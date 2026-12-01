@@ -40,6 +40,16 @@ fn setup(config: &str) -> MutexGuard<'static, ()> {
             std::env::set_var("MOCKINGBIRD_STUDIO_HOME", home());
             std::env::set_var("MOCKINGBIRD_STUDIO_OBS", root().join("no-obs.json"));
             std::env::set_var("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain());
+            // Studio's permissions and sources faked, so go_live_check
+            // never asks macOS through LaunchServices.
+            std::env::set_var(
+                "MOCKINGBIRD_STUDIO_PERMISSIONS",
+                "screen=allowed,camera=allowed,mic=allowed",
+            );
+            std::env::set_var(
+                "MOCKINGBIRD_STUDIO_SOURCES",
+                r#"{"displays": [[1920, 1080]], "windows": [], "cameras": [], "mics": []}"#,
+            );
         }
     });
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());

@@ -19,6 +19,7 @@ use crate::rounds;
 use crate::scan;
 use crate::schedule;
 use crate::sheet;
+use crate::sources;
 use crate::store::{self, PROJECT_FILE};
 use crate::upload;
 use crate::workflow;
@@ -735,13 +736,28 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "go_live_check",
-        help: "What going live needs, short of the encoder: the platforms that are on and whether each has a key, the layouts in use, the upload needed against upload_mbps, and the free disk where the stream is recorded. problems stop a stream; warnings don't.",
+        help: "What going live needs: the platforms that are on and whether each has a key, the layouts in use, the upload needed against upload_mbps, and the free disk where the stream is recorded. With [live] encoder = studio, permissions too (screen, camera, mic: allowed, not_asked or refused, asked without a prompt) and whether the sources chosen are there. problems stop a stream (no screen permission, the chosen screen gone); warnings don't (no camera or microphone).",
         args: &[opt(
             "project",
             Text,
             "The stream's folder, for the free disk. Left out: [live] folder.",
         )],
         run: platform::go_live_check,
+    },
+    Op {
+        name: "sources",
+        help: "What Studio's encoder can capture: the displays (display:1 is the main one), the apps with a window on screen (window:<app>), the cameras and the microphones, and which are chosen in config.toml's [sources]. Chooses the ones given first. App names only, never window titles.",
+        args: &[
+            opt(
+                "screen",
+                Text,
+                "display:<n> or window:<app>, from the lists.",
+            ),
+            opt("camera", Text, "A camera's name. Empty chooses none."),
+            opt("mic", Text, "A microphone's name. Empty chooses none."),
+            opt("system_sound", Text, "yes or no."),
+        ],
+        run: sources::sources,
     },
     Op {
         name: "preview",
@@ -1582,6 +1598,7 @@ mod tests {
                 "platform_key_set",
                 "layouts",
                 "go_live_check",
+                "sources",
                 "preview",
             ]
         );

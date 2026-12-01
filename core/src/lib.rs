@@ -23,6 +23,7 @@ pub mod scan;
 pub mod schedule;
 pub mod setup;
 pub mod sheet;
+pub mod sources;
 pub mod store;
 pub mod thumbnail;
 pub mod upload;

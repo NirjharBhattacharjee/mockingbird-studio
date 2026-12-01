@@ -140,7 +140,10 @@ fn a_preview_starts_draws_and_stops() {
     let second = run(&home, &["encoder"], &[]);
     assert!(!second.status.success());
     let e = String::from_utf8_lossy(&second.stderr);
-    assert!(e.contains(&format!("encoder runs (pid {pid})")), "{e}");
+    assert!(
+        e.contains(&format!("another encoder is running (pid {pid})")),
+        "{e}"
+    );
 
     // It's not an app: the window server has no entry for it.
     let app = Command::new("lsappinfo")

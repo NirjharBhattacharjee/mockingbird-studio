@@ -6,6 +6,7 @@
 //! captures, composites both built-in layouts, encodes each with
 //! VideoToolbox and throws the output away. No sound, no file, no network.
 
+mod camera;
 mod capture;
 mod compose;
 mod encode;
@@ -60,43 +61,72 @@ fn parse(args: &[String]) -> Result<(u64, bool), String> {
 /// Where the picture comes from.
 enum Source {
     Test(test_source::TestSource),
-    Display(capture::Display),
+    Screen(capture::Capture, String),
 }
 
 impl Source {
-    /// The test source, or the main display once its first frame is in,
-    /// with the system sound into `system` if given.
-    fn start(test: bool, system: Option<sound::Feed>) -> Result<Source, String> {
-        if test {
+    /// The test source, or `screen` (`display:<n>` or `window:<app>`) at
+    /// the horizontal canvas's size once its first frame is in, with the
+    /// system sound into `system` if given.
+    fn start(screen: Option<&str>, system: Option<sound::Feed>) -> Result<Source, String> {
+        let Some(screen) = screen else {
             return Ok(Source::Test(test_source::TestSource::new()));
-        }
-        let d = capture::Display::start(1920, system)?;
-        let waited = Instant::now();
-        while d.latest().is_none() {
-            if waited.elapsed() > Duration::from_secs(5) {
-                return Err("no frame from the display in 5 seconds".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Ok(Source::Display(d))
+        };
+        let c = capture::Capture::start(screen, 1920, 1080, system, false)?;
+        c.first()?;
+        Ok(Source::Screen(c, studio_core::sources::screen_name(screen)))
     }
 
-    /// Frame `n` of the clock: the display's newest frame, new or not.
+    /// Frame `n` of the clock: the screen's newest frame, new or not.
     fn frame(&self, n: u64) -> Retained<CIImage> {
         match self {
             Source::Test(t) => t.frame(n),
-            Source::Display(d) => unsafe {
-                CIImage::imageWithCVPixelBuffer(&d.latest().expect("a frame"))
+            Source::Screen(c, _) => unsafe {
+                CIImage::imageWithCVPixelBuffer(&c.latest().expect("a frame"))
             },
         }
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> String {
         match self {
-            Source::Test(_) => "the test source",
-            Source::Display(_) => "the main display",
+            Source::Test(_) => "the test source".into(),
+            Source::Screen(_, name) => name.clone(),
         }
     }
+}
+
+/// One frame of `screen` (`display:<n>` or `window:<app>`) at 1920×1080,
+/// as RGBA, top row first, with every mockingbird-studio window left out
+/// unless `ours`. For the `#[ignore]` tests that look at real captures.
+pub fn still(screen: &str, ours: bool) -> Result<(usize, usize, Vec<u8>), String> {
+    use objc2::AllocAnyThread;
+    use objc2_core_image::{CIRenderDestination, kCIFormatRGBA8};
+    use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+    let c = capture::Capture::start(screen, 1920, 1080, None, ours)?;
+    let buffer = c.first()?;
+    let (w, h) = (
+        CVPixelBufferGetWidth(&buffer),
+        CVPixelBufferGetHeight(&buffer),
+    );
+    let mut rgba = vec![0u8; w * h * 4];
+    autoreleasepool(|_| {
+        let image = unsafe { CIImage::imageWithCVPixelBuffer(&buffer) };
+        // SAFETY: `rgba` stays put until the task has finished.
+        let into = unsafe {
+            CIRenderDestination::initWithBitmapData_width_height_bytesPerRow_format(
+                CIRenderDestination::alloc(),
+                std::ptr::NonNull::new(rgba.as_mut_ptr() as *mut c_void).expect("a buffer"),
+                w,
+                h,
+                w * 4,
+                kCIFormatRGBA8,
+            )
+        };
+        let task = compose::Compositor::new().start(&image, &into, w, h)?;
+        unsafe { task.waitUntilCompletedAndReturnError() }
+            .map_err(|e| format!("Core Image failed: {}", e.localizedDescription()))
+    })?;
+    Ok((w, h, rgba))
 }
 
 /// The process's CPU time so far, user and system.
@@ -173,9 +203,15 @@ fn thermal() -> (u8, &'static str) {
 }
 
 fn bench(minutes: u64, test: bool) -> Result<(), String> {
-    let source = Source::start(test, None)?;
+    let screen = studio_core::sources::MAIN_DISPLAY;
+    let source = Source::start((!test).then_some(screen), None)?;
     let mut pipeline = Pipeline::new()?;
-    autoreleasepool(|_| pipeline.warm(&source.frame(0)))?;
+    // The camera's rectangle is drawn from the screen too, to cost what
+    // the camera will.
+    autoreleasepool(|_| {
+        let f = source.frame(0);
+        pipeline.warm(&f, Some(&f))
+    })?;
     let (helper_pids, missing) = helpers();
     println!(
         "E-S1 bench: {minutes} min from {}, horizontal 1920×1080 and vertical 1080×1920 at {FPS} fps",
@@ -231,7 +267,8 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
         } else {
             let began = Instant::now();
             autoreleasepool(|_| -> Result<(), String> {
-                if let Some((done, _)) = pipeline.frame(n, &source.frame(n), false)?
+                let f = source.frame(n);
+                if let Some((done, _)) = pipeline.frame(n, &f, Some(&f), false)?
                     && is_late(done)
                 {
                     late += 1;

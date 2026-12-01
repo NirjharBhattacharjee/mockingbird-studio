@@ -16,9 +16,8 @@ pub struct Rect {
     pub h: f64,
 }
 
-/// One layout: a canvas and where each source goes. E-S1 has only the
-/// screen, so the camera's rectangle is drawn from the screen too, to
-/// cost what the camera will.
+/// One layout: a canvas and where each source goes: the screen first,
+/// then the camera.
 pub struct Layout {
     pub name: &'static str,
     pub width: usize,
@@ -80,18 +79,25 @@ impl Compositor {
         }
     }
 
-    /// `layout`'s frame drawn from `source`, as a recipe: nothing is drawn
-    /// until it's rendered.
-    pub fn compose(&self, layout: &Layout, source: &CIImage) -> Retained<CIImage> {
+    /// `layout`'s frame drawn from the screen and the camera, if there's
+    /// one, as a recipe: nothing is drawn until it's rendered.
+    pub fn compose(
+        &self,
+        layout: &Layout,
+        screen: &CIImage,
+        camera: Option<&CIImage>,
+    ) -> Retained<CIImage> {
         let canvas = CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(layout.width as f64, layout.height as f64),
         );
-        let src = unsafe { source.extent() };
         let mut frame = unsafe {
             CIImage::imageWithColor(&CIColor::blackColor()).imageByCroppingToRect(canvas)
         };
-        for &(rect, fill) in &layout.sources {
+        let sources = [Some(screen), camera];
+        for (&(rect, fill), source) in layout.sources.iter().zip(sources) {
+            let Some(source) = source else { continue };
+            let src = unsafe { source.extent() };
             let (s, x, y) = place(src.size.width, src.size.height, rect, fill);
             // Core Image's origin is the bottom left.
             let y = layout.height as f64 - y - src.size.height * s;

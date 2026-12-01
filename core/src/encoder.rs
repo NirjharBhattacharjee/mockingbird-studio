@@ -1,6 +1,8 @@
 //! Studio's own encoder, from the outside (docs/ENCODER.md). The encoder is
-//! `mockingbird-studio encoder` in its own session, started here the way
-//! `jobs` starts the runner. It talks through files in
+//! `mockingbird-studio encoder` in its own session. With real capture it's
+//! started through LaunchServices as a new instance of Studio's bundle, so
+//! macOS names Studio as the app capturing (E-S8); the test source needs
+//! no permission and is started the way `jobs` starts the runner. It talks through files in
 //! `~/.mockingbird-studio/encoder/`: it holds `lock`, writes `status.json`
 //! once a second, takes commands from `commands/` and writes a preview
 //! picture per layout. Both sides of those files are in this module, so the
@@ -9,6 +11,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -53,6 +56,47 @@ fn commands_dir() -> PathBuf {
 
 pub fn preview_path(layout: &str) -> PathBuf {
     dir().join(format!("preview-{layout}.jpg"))
+}
+
+/// The bundle's identifier (scripts/bundle.sh).
+pub const BUNDLE_ID: &str = "dev.mockingbird.studio";
+
+/// What the encoder draws from: `display`, the screen chosen in
+/// `[sources]`. Debug builds take `MOCKINGBIRD_STUDIO_CAPTURE`: `test` for
+/// the test source, `none` for no capture and no encoder at all, so tests
+/// in CI can drive the process's files.
+pub fn capture() -> &'static str {
+    let chosen = std::env::var("MOCKINGBIRD_STUDIO_CAPTURE")
+        .ok()
+        .filter(|_| cfg!(debug_assertions));
+    match chosen.as_deref() {
+        Some("test") => "test",
+        Some("none") => "none",
+        _ => "display",
+    }
+}
+
+/// `open` set to start a new instance of Studio's bundle with `args`, its
+/// output to `out`, and to wait while it runs: the bundle the running
+/// binary sits in, or the one LaunchServices knows by its identifier.
+/// Studio's home goes with it, as `open` passes no environment.
+pub(crate) fn studio_app(args: &[&str], out: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-n", "-W", "--stdout"])
+        .arg(out)
+        .arg("--stderr")
+        .arg(out);
+    if let Some(h) = std::env::var_os("MOCKINGBIRD_STUDIO_HOME") {
+        let mut env = std::ffi::OsString::from("MOCKINGBIRD_STUDIO_HOME=");
+        env.push(h);
+        cmd.arg("--env").arg(env);
+    }
+    match crate::sources::bundle() {
+        Some(app) => cmd.arg(app),
+        None => cmd.args(["-b", BUNDLE_ID]),
+    };
+    cmd.arg("--args").args(args);
+    cmd
 }
 
 /// How long a preview runs unrenewed. Debug builds take
@@ -220,13 +264,15 @@ fn wait_up_to(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// The last line the encoder wrote to its log.
+/// The last line the encoder wrote to its log. Not `open`'s complaint
+/// that it can't wait on an encoder that has already exited, which follows
+/// the encoder's own last word.
 fn last_log_line() -> String {
     fs::read_to_string(dir().join("log.txt"))
         .unwrap_or_default()
         .lines()
         .rev()
-        .find(|l| !l.trim().is_empty())
+        .find(|l| !l.trim().is_empty() && !l.starts_with("Unable to block on application"))
         .unwrap_or("nothing in its log")
         .to_string()
 }
@@ -261,17 +307,25 @@ pub(crate) fn start() -> Result<Value> {
         }
         // Old commands were meant for an encoder that has gone.
         let _ = fs::remove_dir_all(commands_dir());
-        let pid = jobs::spawn_detached("encoder", &dir().join("log.txt"))?;
+        let log = dir().join("log.txt");
+        // Through LaunchServices `open` waits while the encoder runs, so
+        // its pid stands for the encoder's until the lock has it.
+        let pid = match capture() {
+            "display" => jobs::detach(studio_app(&["encoder"], &log), &log, "encoder")?,
+            _ => jobs::spawn_detached("encoder", &log)?,
+        };
         store::write_json(&starting_path(), &pid)?;
         Ok(pid)
     })?;
     // Its own pid in the lock, not an older encoder's on its way out. The
-    // runner can't start a job meanwhile: it checks `starting` too.
-    let took = wait_for(|| running() == Some(pid));
+    // runner can't start a job meanwhile: it checks `starting` too. Nothing
+    // held the lock before, so through `open`, whoever holds it is ours.
+    let direct = capture() != "display";
+    let took = wait_for(|| running().is_some_and(|p| p == pid || !direct));
     let _ = fs::remove_file(starting_path());
-    if !took {
+    let Some(pid) = running().filter(|_| took) else {
         return Err(format!("the encoder didn't start: {}", last_log_line()));
-    }
+    };
     // Its first status comes once its picture is up.
     wait_for(|| {
         let s = status();
