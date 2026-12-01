@@ -159,6 +159,22 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             }
         });
     }
+    // ponytail: looks for the file each frame; cheap next to drawing.
+    let chat = s.view["project"]
+        .as_str()
+        .map(|p| std::path::Path::new(p).join("chat.jsonl"))
+        .filter(|c| c.exists());
+    if let Some(chat) = chat {
+        let path = chat.display().to_string();
+        ui.horizontal(|ui| {
+            mark(ui, Mark::Done, &format!("Chat saved in {path}"));
+            if ui.link("Show the chat in Finder").clicked()
+                && let Err(e) = reveal(&path)
+            {
+                backend::pages(ui.ctx()).lock().unwrap().errors.push(e);
+            }
+        });
+    }
     if past("cuts") {
         let n = step("cuts")["output"].as_array().map_or(0, Vec::len);
         ui.horizontal(|ui| {

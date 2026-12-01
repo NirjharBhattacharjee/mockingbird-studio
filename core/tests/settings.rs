@@ -98,6 +98,25 @@ fn the_card_follows_the_encoder_until_it_is_set() {
 }
 
 #[test]
+fn chat_popups_go_in_the_chat_table() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n").unwrap();
+    let popups = || run("live_settings", json!({})).unwrap()["popups"].clone();
+    assert_eq!(popups(), "all");
+    run("live_settings", json!({"popups": "picked"})).unwrap();
+    assert_eq!(popups(), "picked");
+    assert!(
+        fs::read_to_string(config())
+            .unwrap()
+            .contains("[chat]\npopups = \"picked\"")
+    );
+    let e = run("live_settings", json!({"popups": "some"})).unwrap_err();
+    assert!(e.contains("all, picked or off"), "{e}");
+    run("live_settings", json!({"popups": ""})).unwrap();
+    assert_eq!(popups(), "all");
+}
+
+#[test]
 fn a_key_that_wont_register_changes_nothing() {
     let _one = setup();
     fs::write(config(), "projects = []\n\n[live]\nlanguage = \"en\"\n").unwrap();

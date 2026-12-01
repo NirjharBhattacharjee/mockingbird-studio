@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, vec2,
+    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TextureHandle,
+    TopBottomPanel, Ui, vec2,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -84,10 +85,20 @@ pub struct State {
     seen: Option<u64>,
     /// The live page's tab.
     pub tab: live::Tab,
-    /// Chat's recent messages, as `chat` last said.
+    /// Chat's messages taken so far, oldest first.
     chat: Vec<Value>,
-    /// The chat count `chat` was last asked at.
-    chat_asked: Option<u64>,
+    /// The last line of `chat.jsonl` taken, `chat`'s `after` next time.
+    chat_last: u64,
+    /// When `chat` was last asked, and whether it's on its way.
+    chat_polled: Option<Instant>,
+    chat_asking: bool,
+    /// The message put up on the stream with Show.
+    shown: Option<String>,
+    /// `[chat] popups`: empty while `live_settings` is asked.
+    popups: Option<String>,
+    /// Rows Core Text drew, by message id: the width drawn at and the
+    /// picture (none when it couldn't draw).
+    pictures: HashMap<String, (u32, Option<TextureHandle>)>,
 }
 
 /// Core's refusal to go live while an upload or a render runs, in plain
@@ -152,7 +163,9 @@ impl State {
             self.labels.clear();
             self.status = Value::Null;
             self.chat.clear();
-            self.chat_asked = None;
+            self.chat_last = 0;
+            self.shown = None;
+            self.pictures.clear();
         } else {
             // A tick's or a mark's reply doesn't say OBS's or the encoder's
             // state. `section` isn't carried: without it Now is worked out
@@ -222,6 +235,7 @@ impl State {
             "poll" => self.polling = false,
             "plan" | "plan_start" => self.saving = false,
             "status" => self.asking = false,
+            "chat" => self.chat_asking = false,
             _ => {}
         }
         let v = match result {
@@ -234,8 +248,6 @@ impl State {
                         self.start_error = Some(format!("Can't go live: {}", plain(&e)));
                     }
                     "end" => self.end_refused(e),
-                    // Asked again on the next frame.
-                    "chat" => self.chat_asked = None,
                     _ => {}
                 }
                 if to == "plan" && self.resave {
@@ -323,9 +335,27 @@ impl State {
             }
             "marker" | "view" | "tick" => self.show(v),
             "status" => self.status = v,
-            "chat" => self.chat = v["messages"].as_array().cloned().unwrap_or_default(),
+            "chat" => self.chatted(v),
+            "shown" => self.shown = v["shown"].as_str().map(String::from),
+            "popups" => self.popups = v["popups"].as_str().map(String::from),
             _ => {}
         }
+    }
+
+    /// `chat`'s reply: the messages after the last line taken.
+    fn chatted(&mut self, v: Value) {
+        let last = self.chat_last;
+        let newer = v["messages"].as_array().into_iter().flatten();
+        self.chat.extend(
+            newer
+                .filter(|m| m["n"].as_u64().is_some_and(|n| n > last))
+                .cloned(),
+        );
+        // ponytail: drops the oldest past 1000, which moves a list scrolled
+        // to the top; page through chat.jsonl if streams get that long.
+        let over = self.chat.len().saturating_sub(1000);
+        self.chat.drain(..over);
+        self.chat_last = v["last"].as_u64().unwrap_or(last).max(last);
     }
 
     /// The poll's reply: the live stream, a stale live file, or neither.
@@ -434,10 +464,7 @@ pub fn show(ui: &mut Ui) -> Option<Page> {
                 steps(s, b, ui);
                 ui.add_space(8.0);
                 match s.view["live"]["state"].as_str() {
-                    Some("live") => {
-                        live::show(s, b, ui);
-                        None
-                    }
+                    Some("live") => live::show(s, b, ui),
                     Some(_) => after::show(s, b, ui),
                     None => {
                         stale(s, b, ui);

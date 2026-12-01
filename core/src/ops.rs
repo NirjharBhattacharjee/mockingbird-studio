@@ -620,6 +620,23 @@ pub const OPS: &[Op] = &[
         run: chat::chat,
     },
     Op {
+        name: "chat_show",
+        help: "Put one chat message up on the stream, from chat's id, until the next is put up; with no id, take it down. Only while Studio's encoder runs a stream.",
+        args: &[
+            opt(
+                "project",
+                Text,
+                "The stream's project. The live stream if left out.",
+            ),
+            opt(
+                "id",
+                Text,
+                "The message's id, from chat. Left out: take it down.",
+            ),
+        ],
+        run: chat::chat_show,
+    },
+    Op {
         name: "stream_end",
         help: "End a stream: records where the recording is, removes ~/.mockingbird-studio/live, so held jobs start, and queues the prep job that cuts and transcribes each marker. On OBS: refused while OBS is broadcasting; if OBS is recording, stops it and takes the file from OBS; if it has stopped, takes the newest file in OBS's recording folder. On Studio's encoder: stops it and waits for its file, or takes the file as it stands when the encoder has died. On a live file whose project has gone, only clears the file.",
         args: &[
@@ -686,6 +703,11 @@ pub const OPS: &[Op] = &[
                 "upload_mbps",
                 Number,
                 "Your line's upload in Mbps, from your own speed test. go_live_check warns over 75% of it.",
+            ),
+            opt(
+                "popups",
+                Text,
+                "all, picked or off: which chat messages pop up on the stream, as [chat] popups. picked shows only those put up with chat_show. Empty goes back to all.",
             ),
         ],
         run: live::live_settings,
@@ -1573,6 +1595,7 @@ mod tests {
                 "marker_remove",
                 "suggest",
                 "chat",
+                "chat_show",
                 "stream_end",
                 "obs_check",
                 "live_settings",
