@@ -267,12 +267,16 @@ impl App {
                         ui.label(RichText::new("OBS").color(theme::DIM));
                         ui.label(RichText::new(format!("● {word}")).color(colour));
                     });
-                    if working > 0 {
-                        ui.horizontal(|ui| {
+                    // The row keeps its height when idle, so Settings above
+                    // it doesn't move as calls start and end.
+                    ui.horizontal(|ui| {
+                        if working > 0 {
                             ui.spinner();
                             ui.label(RichText::new("Working…").color(theme::DIM));
-                        });
-                    }
+                        } else {
+                            ui.allocate_space(egui::vec2(0.0, ui.spacing().interact_size.y));
+                        }
+                    });
                     ui.add_space(8.0);
                     self.entry(ui, Page::Settings);
                 });
