@@ -8,16 +8,25 @@
 # which stays the same from one build to the next.
 #
 #   sign-local.sh create   makes the certificate, once. Run it yourself.
+#   sign-local.sh delete   removes it and its key. Grants made to apps it
+#                          signed stop carrying over.
 #   sign-local.sh <app>    signs the app with the certificate if it exists,
 #                          ad hoc if it doesn't. bundle.sh calls this.
 #
-# KEYCHAIN picks the keychain (default: the login keychain). Nothing is
-# sent anywhere: no Apple account, no timestamp server.
+# The first signing may show a keychain dialog asking to use the key.
+# Choose Always Allow. Until someone does, an unattended bundle.sh waits
+# at that dialog.
+#
+# KEYCHAIN picks the keychain (default: the login keychain). codesign finds
+# the identity only in a keychain on the search list, as the login keychain
+# is. Nothing is sent anywhere: no Apple account, no timestamp server.
 set -euo pipefail
 NAME="mockingbird studio local"
 KEYCHAIN=${KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}
 
-have() { security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1 }
+# An identity: the certificate and its private key. No -v, because the
+# self-signed certificate isn't trusted, and codesign doesn't need it to be.
+have() { security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "\"$NAME\"" }
 
 case ${1:-} in
 create)
@@ -41,15 +50,23 @@ extendedKeyUsage = critical, codeSigning
 CNF
   # macOS's own LibreSSL writes a .p12 that `security import` reads.
   /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-    -config "$TMP/cert.cnf" -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
+    -config "$TMP/cert.cnf" -keyout "$TMP/key.pem" -out "$TMP/cert.pem"
   PASS=$(/usr/bin/openssl rand -hex 16)
   /usr/bin/openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
     -name "$NAME" -passout "pass:$PASS" -out "$TMP/id.p12"
   security import "$TMP/id.p12" -k "$KEYCHAIN" -P "$PASS" -T /usr/bin/codesign
   echo "made $NAME in $KEYCHAIN"
   ;;
+delete)
+  if ! security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
+    echo "$NAME isn't in $KEYCHAIN"
+    exit 0
+  fi
+  security delete-identity -c "$NAME" "$KEYCHAIN"
+  echo "deleted $NAME from $KEYCHAIN"
+  ;;
 "")
-  echo "usage: sign-local.sh create | sign-local.sh <app>" >&2
+  echo "usage: sign-local.sh create | delete | <app>" >&2
   exit 2
   ;;
 *)

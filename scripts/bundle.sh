@@ -49,5 +49,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-"$REPO/scripts/sign-local.sh" "$APP"
+if ! "$REPO/scripts/sign-local.sh" "$APP"; then
+  echo "sign-local: certificate signing failed, signing ad hoc (grants won't carry over)" >&2
+  codesign --force --sign - "$APP"
+fi
 echo "$APP"

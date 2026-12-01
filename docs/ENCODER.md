@@ -395,6 +395,12 @@ found on macOS 26.7:
   Studio is the app named however the window or the MCP server was
   started, Claude Code in a terminal included. A process started that way
   has no pipe to its parent, so the encoder talks over files or a socket.
+- Which bundle: the one the running binary sits in when it's inside a
+  `.app`, otherwise the one LaunchServices knows by the bundle identifier
+  (`open -n -b dev.mockingbird.studio --args encoder …`). With no bundle,
+  real capture is refused and the reply says to run `scripts/bundle.sh`.
+- The no-capture test source needs no permission, so debug builds, tests
+  and CI may spawn the encoder directly, as M9-1 does.
 
 ### Layouts and the compositor
 
