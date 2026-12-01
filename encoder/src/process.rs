@@ -22,9 +22,10 @@ use jiff::Timestamp;
 use objc2::rc::autoreleasepool;
 use serde_json::{Value, json};
 use studio_core::chat::Chat;
-use studio_core::encoder;
+use studio_core::{encoder, sources};
 
 use crate::Source;
+use crate::camera::Camera;
 use crate::compose;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
@@ -58,38 +59,23 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// What draws the picture. Debug builds take `MOCKINGBIRD_STUDIO_CAPTURE`:
-/// `test` for the test source, `none` for no capture and no encoder at all,
-/// so tests in CI can drive the process's files.
-fn capture() -> &'static str {
-    let chosen = std::env::var("MOCKINGBIRD_STUDIO_CAPTURE")
-        .ok()
-        .filter(|_| cfg!(debug_assertions));
-    match chosen.as_deref() {
-        Some("test") => "test",
-        Some("none") => "none",
-        _ => "display",
-    }
-}
-
-/// The microphone `config.toml`'s `[sources]` names, and whether it turns
-/// the system sound on. Neither is chosen until it says so. With no
-/// microphone, why not.
-fn chosen() -> (Option<String>, bool, String) {
-    let config = match studio_core::store::read_config() {
-        Ok(c) => c,
+/// What `config.toml`'s `[sources]` chooses: the screen, the camera, the
+/// microphone and whether the system sound is on. With no microphone, why
+/// not.
+fn chosen() -> (sources::Chosen, String) {
+    match studio_core::store::read_config() {
+        Ok(c) => (
+            sources::chosen(&c),
+            "No microphone is chosen in config.toml's [sources].".into(),
+        ),
         Err(e) => {
-            let why = format!("config.toml can't be read, so no microphone is chosen: {e}");
-            return (None, false, why);
+            let c = sources::chosen(&Default::default());
+            (
+                c,
+                format!("config.toml can't be read, so no microphone is chosen: {e}"),
+            )
         }
-    };
-    let sources = config.rest.get("sources");
-    let get = |key| sources.and_then(|s| s.get(key));
-    (
-        get("mic").and_then(|m| m.as_str()).map(String::from),
-        get("system_sound").and_then(|s| s.as_bool()) == Some(true),
-        "No microphone is chosen in config.toml's [sources].".into(),
-    )
+    }
 }
 
 /// The sound failed mid-way: it's dropped, said in the status, and the
@@ -145,11 +131,12 @@ fn write_picture(p: &Picture) -> Result<(), String> {
 }
 
 fn serve() -> Result<(), String> {
-    let mode = capture();
+    let mode = encoder::capture();
 
     // The sound: whatever can be had of it. A missing microphone or system
     // sound is said in the status, and the encoder carries on without it.
-    let (mic_name, system_on, no_mic) = chosen();
+    let (chose, no_mic) = chosen();
+    let (mic_name, system_on) = (chose.mic.clone(), chose.system_sound);
     let mut mic = json!({"name": mic_name, "ok": false, "level": 0.0, "error": null});
     let mut system = json!({"on": false, "level": 0.0, "error": null});
     let mut system_feed = None;
@@ -192,22 +179,49 @@ fn serve() -> Result<(), String> {
     let mut feed = match mode {
         "none" => None,
         m => {
-            let source = Source::start(m == "test", system_feed)?;
-            if let Source::Display(d) = &source
-                && let Some(e) = &d.sound_error
+            let source = Source::start((m == "display").then_some(&*chose.screen), system_feed)?;
+            if let Source::Screen(c, _) = &source
+                && let Some(e) = &c.sound_error
             {
                 eprintln!("encoder: {e}");
                 system["on"] = json!(false);
                 system["error"] = json!(e);
             }
-            let pipeline = Pipeline::new()?;
-            autoreleasepool(|_| pipeline.warm(&source.frame(0)))?;
+            let window = m == "display" && chose.screen.starts_with("window:");
+            let pipeline = Pipeline::new(window)?;
+            // With a camera chosen, its kernels too, from the screen's frame.
+            let with_camera = m == "display" && chose.camera.is_some();
+            autoreleasepool(|_| {
+                let f = source.frame(0);
+                pipeline.warm(&f, with_camera.then_some(&*f))
+            })?;
             Some((source, pipeline))
         }
     };
     let source_name = match &feed {
         Some((s, _)) => s.name(),
-        None => "nothing (MOCKINGBIRD_STUDIO_CAPTURE=none)",
+        None => "nothing (MOCKINGBIRD_STUDIO_CAPTURE=none)".into(),
+    };
+    // The camera, if one is chosen and can be had: without it the stream
+    // carries on and the status says why.
+    let mut camera_view = json!({"name": chose.camera, "ok": false, "error": null});
+    let camera = match (&chose.camera, mode) {
+        (None, _) => None,
+        (Some(name), "display") => match Camera::start(name) {
+            Ok(c) => {
+                camera_view["ok"] = json!(true);
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("encoder: no camera: {e}");
+                camera_view["error"] = json!(e);
+                None
+            }
+        },
+        (Some(_), _) => {
+            camera_view["error"] = json!("The test source has no camera.");
+            None
+        }
     };
     eprintln!("encoder: previewing from {source_name}");
 
@@ -263,6 +277,7 @@ fn serve() -> Result<(), String> {
             "error": null,
             "sources": {
                 "screen": {"name": source_name, "ok": true},
+                "camera": camera_view,
                 "mic": level(mic, levels[0]),
                 "system_sound": level(system, levels[1]),
             },
@@ -312,7 +327,13 @@ fn serve() -> Result<(), String> {
             let picture = n % PICTURE_EVERY == 0;
             match &mut feed {
                 Some((source, pipeline)) => autoreleasepool(|_| -> Result<(), String> {
-                    if let Some((done, pics)) = pipeline.frame(n, &source.frame(n), picture)? {
+                    let cam = camera
+                        .as_ref()
+                        .and_then(Camera::latest)
+                        .map(|b| unsafe { objc2_core_image::CIImage::imageWithCVPixelBuffer(&b) });
+                    if let Some((done, pics)) =
+                        pipeline.frame(n, &source.frame(n), cam.as_deref(), picture)?
+                    {
                         made += 1;
                         // Handed over a slot later than drawn: late after two.
                         if Instant::now() > start + slot * (done as u32 + 2) {
@@ -407,6 +428,13 @@ fn serve() -> Result<(), String> {
         }
         if now >= next_status && !stop {
             next_status = (next_status + STATUS_EVERY).max(now);
+            // A Studio window opened since, such as the card, stays out.
+            // Polled once a second, without waiting: macOS offers no
+            // notification for a window appearing, and a launch
+            // notification wouldn't catch the window that opens later.
+            if let Some((source, _)) = &feed {
+                source.refresh();
+            }
             let fps = (made - made_before) as f64 / second.elapsed().as_secs_f64();
             (made_before, second) = (made, now);
             // An open microphone that has gone quiet is said, and forgiven

@@ -381,6 +381,12 @@ pub fn run() -> ExitCode {
             // Always: the GL surface of every window follows this one's,
             // and the plan card, which may open mid-run, is translucent.
             .with_transparent(true),
+        // The bundle is LSUIElement, so the encoder it starts shows no Dock
+        // icon; the window is an ordinary app, with its icon and menu.
+        event_loop_builder: Some(Box::new(|b| {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            b.with_activation_policy(ActivationPolicy::Regular);
+        })),
         ..Default::default()
     };
     let opened = eframe::run_native(

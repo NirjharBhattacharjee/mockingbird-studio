@@ -404,4 +404,15 @@ fn the_encoder_bench_waits_while_live() {
     assert!(!out.status.success());
     let e = String::from_utf8_lossy(&out.stderr);
     assert!(e.contains("can't start now"), "{e}");
+    // The encoder process itself, as `preview` starts it, waits too.
+    let out = Command::new(BIN)
+        .arg("encoder")
+        .env("MOCKINGBIRD_STUDIO_HOME", &home)
+        .env("MOCKINGBIRD_STUDIO_CAPTURE", "none")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("can't start now"), "{e}");
+    assert!(!home.join("encoder/status.json").exists());
 }

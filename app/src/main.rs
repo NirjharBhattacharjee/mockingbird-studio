@@ -12,6 +12,25 @@ fn main() -> ExitCode {
         Some("prep") => studio_core::prep::run(&args[1..]),
         Some("render") => studio_core::render::run(&args[1..]),
         Some("youtube-upload") => studio_core::upload::run(&args[1..]),
+        Some("permissions") => studio_core::sources::print_permissions(),
+        // The encoder process itself, let start by `preview` or
+        // `stream_start` under the live file's lock. `starting` names
+        // whoever started it (through LaunchServices, the `open` waiting on
+        // it), so only the live file and a running encoder hold it back.
+        Some("encoder") if args.len() == 1 => {
+            let why = studio_core::live::stream_held().or_else(|| {
+                studio_core::encoder::running()
+                    .map(|pid| format!("another encoder is running (pid {pid})"))
+            });
+            match why {
+                // Nothing heavy starts while a stream is live (AGENTS.md).
+                Some(why) => {
+                    eprintln!("the encoder can't start now: {why}");
+                    ExitCode::FAILURE
+                }
+                None => studio_encoder::run(&[]),
+            }
+        }
         Some("encoder") => match studio_core::live::held() {
             // Nothing heavy starts while a stream is live (AGENTS.md).
             Some(why) => {

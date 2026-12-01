@@ -52,7 +52,7 @@ fn permission(state: Option<&str>) -> &'static str {
     match state {
         Some("allowed") => "Allowed",
         Some("refused") => "Refused. Turn it on in System Settings, then reopen the app.",
-        Some("not_asked") => "Not asked yet. macOS asks when Studio's encoder first starts.",
+        Some("not_asked") => "Not asked yet. Until it's allowed, the stream goes out without it.",
         _ => "Not checked: Studio's encoder isn't in this build yet.",
     }
 }

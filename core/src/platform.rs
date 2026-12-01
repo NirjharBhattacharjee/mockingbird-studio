@@ -372,8 +372,8 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * s.f_frsize)
 }
 
-/// `go_live_check`: what Set up shows that needs no encoder. `problems`
-/// stop a stream; `warnings` don't.
+/// `go_live_check`: what Set up shows. `problems` stop a stream;
+/// `warnings` don't. With Studio's encoder, its permissions and sources too.
 pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
     let c = store::read_config()?;
     let layouts = layouts_of(&c)?;
@@ -402,6 +402,12 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
         warnings.push("no platform is on, so the stream would only record".to_string());
     }
     let live = c.rest.get("live");
+    let studio = live.and_then(|l| l.get("encoder")).and_then(|e| e.as_str()) == Some("studio");
+    let permissions = if studio {
+        crate::sources::check(&c, &mut problems, &mut warnings)
+    } else {
+        Value::Null
+    };
     let line = live
         .and_then(|l| l.get("upload_mbps"))
         .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64)));
@@ -440,6 +446,7 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
         "layouts": used,
         "upload": { "mbps": mbps, "line_mbps": line, "share": share },
         "disk": { "folder": folder, "free_bytes": free },
+        "permissions": permissions,
         "problems": problems,
         "warnings": warnings,
     }))

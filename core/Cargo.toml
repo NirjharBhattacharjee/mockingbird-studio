@@ -25,6 +25,11 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 global-hotkey = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# What can be captured, and whether macOS lets Studio (sources.rs).
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-av-foundation = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

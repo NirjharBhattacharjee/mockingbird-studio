@@ -2484,6 +2484,7 @@ dependencies = [
  "studio-core",
  "studio-encoder",
  "tempfile",
+ "winit",
 ]
 
 [[package]]
@@ -4204,6 +4205,10 @@ dependencies = [
  "global-hotkey",
  "jiff",
  "libc",
+ "objc2 0.6.5",
+ "objc2-av-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
  "rcgen",
  "rmcp",
  "rustls",

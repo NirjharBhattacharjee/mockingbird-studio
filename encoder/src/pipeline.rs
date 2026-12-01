@@ -61,9 +61,16 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// The built-in layouts, each with its own H.264 session.
-    pub fn new() -> Result<Pipeline, String> {
-        let layouts = compose::built_in();
+    /// The built-in layouts, each with its own H.264 session. With
+    /// `fit_screen`, as for a window, the screen is fitted into its
+    /// rectangle and never cropped.
+    pub fn new(fit_screen: bool) -> Result<Pipeline, String> {
+        let mut layouts = compose::built_in();
+        if fit_screen {
+            for l in &mut layouts {
+                l.sources[0].1 = false;
+            }
+        }
         let encoders = layouts
             .iter()
             .map(|l| Encoder::new(l.width, l.height, l.kbps))
@@ -78,11 +85,17 @@ impl Pipeline {
 
     /// Draws every layout once and waits, encoding nothing: Core Image
     /// compiles its kernels on the first draw, before the clock starts.
-    pub fn warm(&self, source: &CIImage) -> Result<(), String> {
-        self.start(0, source, true).map(drop)
+    pub fn warm(&self, screen: &CIImage, camera: Option<&CIImage>) -> Result<(), String> {
+        self.start(0, screen, camera, true).map(drop)
     }
 
-    fn start(&self, n: u64, source: &CIImage, pictures: bool) -> Result<Drawing, String> {
+    fn start(
+        &self,
+        n: u64,
+        screen: &CIImage,
+        camera: Option<&CIImage>,
+        pictures: bool,
+    ) -> Result<Drawing, String> {
         let mut d = Drawing {
             n,
             tasks: vec![],
@@ -90,7 +103,7 @@ impl Pipeline {
             pictures: vec![],
         };
         for (layout, encoder) in self.layouts.iter().zip(&self.encoders) {
-            let image = self.compositor.compose(layout, source);
+            let image = self.compositor.compose(layout, screen, camera);
             let buffer = encoder.buffer()?;
             let into = unsafe {
                 CIRenderDestination::initWithPixelBuffer(CIRenderDestination::alloc(), &buffer)
@@ -126,16 +139,18 @@ impl Pipeline {
         Ok(d)
     }
 
-    /// Starts drawing frame `n` of the clock from `source`, with a preview
+    /// Starts drawing frame `n` of the clock from the screen and the
+    /// camera, with a preview
     /// picture of each layout if `pictures`, then hands the frame before it
     /// to the encoders. Returns that frame's number and pictures.
     pub fn frame(
         &mut self,
         n: u64,
-        source: &CIImage,
+        screen: &CIImage,
+        camera: Option<&CIImage>,
         pictures: bool,
     ) -> Result<Option<(u64, Vec<Picture>)>, String> {
-        let d = self.start(n, source, pictures)?;
+        let d = self.start(n, screen, camera, pictures)?;
         self.drawing
             .replace(d)
             .map(|done| self.hand_over(done))

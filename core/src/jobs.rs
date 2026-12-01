@@ -427,15 +427,21 @@ fn ensure_runner() -> Result<()> {
 /// Starts `mockingbird-studio <mode>` in its own session, so it outlives
 /// whoever started it, with its output appended to `log`. Returns its pid.
 pub(crate) fn spawn_detached(mode: &str, log: &Path) -> Result<u32> {
-    let io = |e: std::io::Error| format!("can't start the {mode}: {e}");
+    let exe = std::env::current_exe().map_err(|e| format!("can't start the {mode}: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg(mode);
+    detach(cmd, log, mode)
+}
+
+/// Starts `cmd` in its own session with its output appended to `log`.
+pub(crate) fn detach(mut cmd: Command, log: &Path, what: &str) -> Result<u32> {
+    let io = |e: std::io::Error| format!("can't start the {what}: {e}");
     let log = OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)
         .map_err(io)?;
-    let mut cmd = Command::new(std::env::current_exe().map_err(io)?);
-    cmd.arg(mode)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(log.try_clone().map_err(io)?)
         .stderr(log);
     // SAFETY: setsid is async-signal-safe and touches no memory.
