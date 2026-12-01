@@ -906,6 +906,55 @@ fn a_chat_backlog_arrives_whole() {
     fs::remove_file(home().join("live")).unwrap();
 }
 
+static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Studio's encoder died mid-stream, until `stream_start` starts it again.
+fn dead_encoder(name: &str, args: &Value) -> Result<Value, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if name == "stream_start" {
+        RESTARTED.store(true, SeqCst);
+    }
+    let asked = if name == "stream_start" {
+        "stream_status"
+    } else {
+        name
+    };
+    let mut v = obs_check_up(asked, args)?;
+    if asked == "stream_status" && v["live"]["state"] == "live" {
+        v.as_object_mut().unwrap().remove("obs");
+        v["encoder"] = if RESTARTED.load(SeqCst) {
+            json!({"state": "live", "error": null, "recording": {"path": "/tmp/recording-2.mov"}})
+        } else {
+            // A restart that failed leaves it stopped, not failed.
+            json!({"state": "stopped", "error": "the encoder stopped without saying why"})
+        };
+    }
+    Ok(v)
+}
+
+/// Issue #153: a stopped encoder is said on the Live page in red, with a
+/// button that starts it again through stream_start; the stream stays live.
+#[test]
+fn a_dead_encoder_is_offered_a_restart() {
+    let _one = setup();
+    RESTARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(dead_encoder);
+    until(&mut h, "the offer", |h| {
+        h.query_by_label("Start the encoder again").is_some()
+    });
+    h.get_by_label_contains("The encoder stopped: the encoder stopped without saying why");
+    assert!(live(&h));
+    press(&mut h, "Start the encoder again");
+    until(&mut h, "the encoder running again", |h| {
+        h.query_by_label("Start the encoder again").is_none()
+    });
+    assert!(RESTARTED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(live(&h));
+    fs::remove_file(home().join("live")).unwrap();
+}
+
 /// However long the plan and the marks, the clip buttons, Next and End
 /// stream stay on a 1200x900 window, with OBS and with Studio's encoder.
 #[test]

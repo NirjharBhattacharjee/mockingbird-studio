@@ -78,9 +78,24 @@ pub fn cut(at: f64, minutes: u64, pad: f64, length: Option<f64>, stopped: Option
     }
 }
 
+/// A short cut's label: how far into the marker the recording began again
+/// and why it had stopped, and how long before the marker it stopped and
+/// why, whichever apply.
+fn short_label(began: Option<(f64, String)>, ended: Option<(f64, String)>) -> String {
+    let parts: Vec<String> =
+        began
+            .map(|(s, why)| format!("the recording began again {s:.0} s into the marker ({why})"))
+            .into_iter()
+            .chain(ended.map(|(s, why)| {
+                format!("the recording stopped {s:.0} s before the marker ({why})")
+            }))
+            .collect();
+    format!("marked, short: {}", parts.join(", and "))
+}
+
 /// Seconds into the recording of a clock time: after its zero, else the
-/// stream's start.
-fn into_recording(at: jiff::Timestamp, live: &Live) -> f64 {
+/// stream's start. With several files, the first file's zero.
+pub(crate) fn into_recording(at: jiff::Timestamp, live: &Live) -> f64 {
     (at - live.record_zero.unwrap_or(live.started)).as_secs_f64()
 }
 
@@ -307,19 +322,63 @@ fn prep(dir: &Path) -> Result<Value> {
     let Some(redo) = rebuild(p.step(CUTS)?.state) else {
         return Ok(json!({"skipped": "cuts is already submitted"}));
     };
-    let rec = PathBuf::from(
-        live.recording
+    // Several files when the encoder was started again mid-stream; each
+    // that recorded anything, with its start and end on the stream's clock.
+    let several = crate::recordings::files(&p)?;
+    let recs: Vec<(PathBuf, f64, Option<f64>, String)> = if several.is_empty() {
+        let rec = live
+            .recording
             .clone()
-            .ok_or("the stream has no recording")?,
-    );
+            .ok_or("the stream has no recording")?;
+        vec![(PathBuf::from(rec), 0.0, None, String::new())]
+    } else {
+        several
+            .iter()
+            .filter_map(|f| {
+                let why = f
+                    .why
+                    .clone()
+                    .unwrap_or_else(|| "the encoder stopped".into());
+                let at = |t| into_recording(t, &live);
+                Some((
+                    PathBuf::from(f.path.clone()?),
+                    at(f.start?),
+                    f.end.map(at),
+                    why,
+                ))
+            })
+            .collect()
+    };
     let markers: Vec<Marker> = table(&p, "marker")?.unwrap_or_default();
     if markers.is_empty() {
         return Ok(json!({"skipped": "no markers, so nothing to cut"}));
     }
     let (ffmpeg, ffprobe) = (tool("ffmpeg")?, tool("ffprobe")?);
     let (pad, language, model) = settings();
-    let length = format_number(&ffprobe, &rec, "duration");
-    let zero = format_number(&ffprobe, &rec, "start_time").unwrap_or(0.0);
+    // Each file's length and first timestamp; with several, its end on
+    // the clock, bounded by what's in the file.
+    let probed: Vec<(Option<f64>, f64)> = recs
+        .iter()
+        .map(|(rec, ..)| {
+            let length = format_number(&ffprobe, rec, "duration");
+            (
+                length,
+                format_number(&ffprobe, rec, "start_time").unwrap_or(0.0),
+            )
+        })
+        .collect();
+    let spans: Vec<(f64, f64)> = recs
+        .iter()
+        .zip(&probed)
+        .map(|((_, start, end, _), (length, _))| {
+            let by_file = length.map(|l| start + l);
+            let end = match (end, by_file) {
+                (Some(e), Some(f)) => e.min(f),
+                (e, f) => e.or(f).unwrap_or(f64::INFINITY),
+            };
+            (*start, end)
+        })
+        .collect();
     let cuts = dir.join(CUTS);
     fs::create_dir_all(&cuts).map_err(|e| format!("can't make {}: {e}", cuts.display()))?;
     let stopped = live.record_stopped.map(|t| into_recording(t, &live));
@@ -333,17 +392,37 @@ fn prep(dir: &Path) -> Result<Value> {
     for m in &markers {
         let name = format!("{:02}", m.id);
         let at = position(m, &live);
-        let (s, label) = match cut(at, m.minutes, pad, length, stopped) {
+        // The file that holds it, where it sits in that file, the cut, why
+        // the file before it stopped when the stretch began in the gap, and
+        // why this file stopped when the stretch runs past its end.
+        let (i, at, c, late, ended) = if several.is_empty() {
+            let c = cut(at, m.minutes, pad, probed[0].0, stopped);
+            (0, at, c, None, Some(why.clone()))
+        } else if spans.is_empty() {
+            (0, at, Cut::Outside, None, Some(why.clone()))
+        } else {
+            let p = crate::recordings::place(&spans, at, m.minutes, pad);
+            let i = p.file;
+            let late =
+                (p.began_late && !matches!(p.cut, Cut::After)).then(|| recs[i - 1].3.clone());
+            let ended = (late.is_none() || p.ended_early).then(|| recs[i].3.clone());
+            (i, at - spans[i].0, p.cut, late, ended)
+        };
+        let why = ended.clone().unwrap_or_default();
+        let gap = i + 1 < recs.len();
+        let (s, label) = match c {
             Cut::Whole(s) => (s, "marked".to_string()),
             Cut::Short(s) => {
-                let lost = at - s.mark_to;
-                let label = format!(
-                    "marked, short: the recording stopped {lost:.0} s before the marker ({why})"
-                );
-                (s, label)
+                let began = late.map(|w| (s.mark_from - (at - (m.minutes * 60) as f64), w));
+                let ended = ended.map(|w| (at - s.mark_to, w));
+                (s, short_label(began, ended))
             }
             Cut::After => {
-                let reason = format!("made after the recording stopped ({why})");
+                let reason = if gap {
+                    format!("made while no encoder ran ({why})")
+                } else {
+                    format!("made after the recording stopped ({why})")
+                };
                 println!("marker {}: {reason}, no cut", m.id);
                 not_cut.push(json!({"marker": m.id, "reason": reason}));
                 continue;
@@ -353,14 +432,15 @@ fn prep(dir: &Path) -> Result<Value> {
                 continue;
             }
         };
-        let start = keyframe(&ffprobe, &rec, s.from, zero);
+        let (rec, zero) = (&recs[i].0, probed[i].1);
+        let start = keyframe(&ffprobe, rec, s.from, zero);
         let (video, text) = cut_files(&dir, m.id);
         if redo || !video.is_file() {
             whole(&video, |tmp| {
                 output(
                     Command::new(&ffmpeg)
                         .args(["-v", "error", "-y", "-ss", &start.to_string(), "-i"])
-                        .arg(file_arg(&rec))
+                        .arg(file_arg(rec))
                         .args(["-t", &(s.to - start).to_string()])
                         .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"])
                         .args(["-avoid_negative_ts", "make_zero", "-f", "mp4"])
@@ -454,6 +534,25 @@ mod tests {
             mark_from,
             mark_to,
         })
+    }
+
+    /// Gateway's review of #193: a marker that began in the gap and runs
+    /// past a short second file says both.
+    #[test]
+    fn a_short_label_says_each_end_that_was_lost() {
+        let w = |s: &str| s.to_string();
+        assert_eq!(
+            short_label(Some((20.0, w("killed"))), Some((5.0, w("disk full")))),
+            "marked, short: the recording began again 20 s into the marker (killed), and the recording stopped 5 s before the marker (disk full)"
+        );
+        assert_eq!(
+            short_label(None, Some((5.0, w("disk full")))),
+            "marked, short: the recording stopped 5 s before the marker (disk full)"
+        );
+        assert_eq!(
+            short_label(Some((20.0, w("killed"))), None),
+            "marked, short: the recording began again 20 s into the marker (killed)"
+        );
     }
 
     #[test]

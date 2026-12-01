@@ -292,13 +292,13 @@ fn last_log_line() -> String {
 pub(crate) fn preview(a: &Args, _: Via) -> Result<Value> {
     match a.opt("on").as_deref() {
         None => Ok(status()),
-        Some("yes") => start(),
+        Some("yes") => start(false),
         Some("no") => stop(),
         Some(o) => Err(format!("on should be yes or no, not {o:?}")),
     }
 }
 
-pub(crate) fn start() -> Result<Value> {
+pub(crate) fn start(during_stream: bool) -> Result<Value> {
     fs::create_dir_all(dir()).map_err(|e| format!("can't make {}: {e}", dir().display()))?;
     // Spawned under the live file's lock, which the runner takes before it
     // starts a job, and named in `starting` until the encoder holds its own
@@ -308,7 +308,7 @@ pub(crate) fn start() -> Result<Value> {
             command("preview")?;
             return Ok(pid);
         }
-        if let Some(why) = live::held() {
+        if let Some(why) = live::held().filter(|_| !during_stream) {
             return Err(format!("no preview while a stream is live: {why}"));
         }
         if let Some(why) = live::uploading() {
@@ -436,7 +436,7 @@ pub(crate) fn record(folder: &Path, chat: Value) -> Result<Value> {
 }
 
 /// The status's `recording` when it's this stream's, else Null.
-fn recording_of(s: &Value, folder: &Path) -> Value {
+pub(crate) fn recording_of(s: &Value, folder: &Path) -> Value {
     let r = &s["recording"];
     match r["folder"].as_str() {
         Some(f) if Path::new(f) == folder => r.clone(),

@@ -831,6 +831,124 @@ fn a_dead_encoder_is_reported_and_the_stream_still_ends() {
     assert!(obs.untouched(), "OBS was contacted");
 }
 
+/// Issue #153: stream_start on a stream whose encoder died starts it again.
+/// `[[recording]]` lists both files, the first ended where the dead
+/// encoder last said, with why; stream_end ends the second. A second start
+/// while the encoder runs is refused, and so is the second of two restarts
+/// at once.
+#[test]
+fn a_dead_encoder_starts_again_and_both_files_are_listed() {
+    let (home, d) = studio_stream("restart", "");
+    let _cleanup = Cleanup(home.clone());
+    let obs = NoObs::new(&home);
+    let env = [obs.env()];
+    let v = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap();
+    let first = v["encoder"]["pid"].as_u64().unwrap();
+    let e = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap_err();
+    assert!(e.contains("already live"), "{e}");
+    signal("-KILL", first);
+    wait_for("the encoder to die", 5, || lock_free(&home));
+
+    // Two restarts at once: one starts it, the other waits and is refused.
+    let both: Vec<Result<Value, String>> = std::thread::scope(|t| {
+        let start = || cli_env(&home, &["stream-start", "--project", &d], &env);
+        let (a, b) = (t.spawn(start), t.spawn(start));
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    let refused: Vec<&String> = both.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(refused.len(), 1, "{both:?}");
+    assert!(refused[0].contains("already live"), "{both:?}");
+    let v = both.into_iter().find_map(Result::ok).unwrap();
+    assert_eq!(v["restarted"], true, "{v}");
+    assert_eq!(v["encoder"]["state"], "live", "{v}");
+    assert_ne!(v["encoder"]["pid"].as_u64().unwrap(), first, "{v}");
+    assert_eq!(v["live"]["state"], "live", "{v}");
+    let list = v["recordings"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    let (a, b) = (&list[0], &list[1]);
+    assert!(time(&a["start"]) <= time(&a["end"]), "{v}");
+    assert!(time(&a["end"]) <= time(&b["start"]), "{v}");
+    assert!(a["why"].as_str().unwrap().contains("stopped"), "{v}");
+    assert!(b["end"].is_null(), "{v}");
+    // Marks keep the first file's clock.
+    let m = cli_env(&home, &["mark", "--minutes", "1"], &env).unwrap();
+    let zero = time(&v["live"]["record_zero"]);
+    let expected = (time(&m["marker"]["at"]) - zero).as_secs_f64();
+    assert!((m["marker"]["timecode"].as_f64().unwrap() - expected).abs() < 1e-3);
+
+    let v = cli_env(&home, &["stream-end", "--project", &d], &env).unwrap();
+    assert_eq!(v["live"]["state"], "ended", "{v}");
+    let list = v["recordings"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    assert!(time(&list[1]["start"]) <= time(&list[1]["end"]), "{v}");
+    assert!(list[1]["why"].is_null(), "{v}");
+    assert!(lock_free(&home));
+    assert!(obs.untouched(), "OBS was contacted");
+}
+
+/// Issue #153: a live file naming a project that has gone is said as stale
+/// on Studio's encoder too, before anything starts.
+#[test]
+fn a_stale_live_file_is_said_on_studios_encoder() {
+    let (home, d) = studio_stream("stale", "");
+    let _cleanup = Cleanup(home.clone());
+    let gone = home.join("gone");
+    fs::write(home.join("live"), gone.to_str().unwrap()).unwrap();
+    let e = cli(&home, &["stream-start", "--project", &d]).unwrap_err();
+    assert!(e.contains("which has no project.toml"), "{e}");
+    assert!(lock_free(&home), "no encoder was started");
+}
+
+/// Issue #153: the test source, its encoder killed and started again, and
+/// a marker in the first file, one across the gap, one inside it and one in
+/// the second file: three cuts, the second short, and the third not cut
+/// with its reason. Needs the GPU, VideoToolbox, ffmpeg and mockingbird on
+/// the PATH, and about three minutes.
+#[test]
+#[ignore]
+fn a_restarted_encoder_gives_cuts_from_both_files() {
+    let (home, d) = studio_stream("restart-cuts", "pad_seconds = 2\n");
+    let _cleanup = Cleanup(home.clone());
+    let test = [("MOCKINGBIRD_STUDIO_CAPTURE", "test")];
+    let v = cli_env(&home, &["stream-start", "--project", &d], &test).unwrap();
+    let mark = || cli(&home, &["mark", "--minutes", "1"]).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    mark(); // In the first file.
+    signal("-KILL", v["encoder"]["pid"].as_u64().unwrap());
+    wait_for("the encoder to die", 5, || lock_free(&home));
+    std::thread::sleep(Duration::from_secs(1));
+    mark(); // Across the gap: its minute reaches back into the first file.
+    std::thread::sleep(Duration::from_secs(62));
+    mark(); // Inside the gap: its whole minute came after the kill.
+    let v = cli_env(&home, &["stream-start", "--project", &d], &test).unwrap();
+    assert_eq!(v["restarted"], true, "{v}");
+    std::thread::sleep(Duration::from_secs(64));
+    mark(); // In the second file.
+    std::thread::sleep(Duration::from_secs(3));
+    let v = cli(&home, &["stream-end", "--project", &d]).unwrap();
+    assert!(Path::new(&d).join("recording-2.mov").is_file(), "{v}");
+    let id = v["prep"]["id"].as_str().unwrap().to_string();
+    wait_for("the prep job", 600, || {
+        let j = cli(&home, &["job", "--id", &id]).unwrap();
+        !matches!(j["state"].as_str(), Some("queued" | "running"))
+    });
+    let j = cli(&home, &["job", "--id", &id]).unwrap();
+    assert_eq!(j["state"], "done", "{j}");
+    let cuts = Path::new(&d).join("cuts");
+    for (n, cut) in [("01", true), ("02", true), ("03", false), ("04", true)] {
+        assert_eq!(cuts.join(format!("{n}.mp4")).is_file(), cut, "{n}.mp4");
+    }
+    let s = cli(&home, &["status", "--project", &d]).unwrap();
+    let step = &s["steps"][0];
+    let text = step.to_string();
+    assert!(
+        text.contains("Marker 3: made while no encoder ran"),
+        "{text}"
+    );
+    assert!(text.contains("marked, short"), "{text}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 /// Issue #148: from the test source through three marks and stream_end to
 /// three cuts with their transcripts. Needs the GPU, VideoToolbox, ffmpeg
 /// and mockingbird on the PATH.

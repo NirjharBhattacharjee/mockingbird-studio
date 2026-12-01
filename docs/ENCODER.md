@@ -484,11 +484,22 @@ leaves everything up to the last few seconds playable.
   files and that summary. A marker whose stretch crosses the end of what
   was recorded is cut from what exists, and its segment's label says it's
   short.
-- If the encoder is started again mid-stream, it writes a second file,
-  `recording-2.mov`.
-  `[[recording]]` in `project.toml` lists each file with the clock time it
-  starts and ends, and `prep` finds each marker's stretch in the right one
-  (M9-8).
+- If the encoder is started again mid-stream (`stream_start` on the live
+  stream, or the Live page's "Start the encoder again"), it writes a
+  second file, `recording-2.mov`. `[[recording]]` in `project.toml` lists
+  each file with the clock time it starts and ends (`path`, `start`,
+  `end`) and why it ended early (`why`). The first file ends where the
+  dead encoder's last status says. `prep` finds each marker's stretch in
+  the file that holds it, the last to start by the marker's time. A
+  stretch that crosses the gap is cut from what that file has, with a
+  segment that says it's short. A marker made while no encoder ran gets a
+  reason in place of a cut. A stream recorded in one file has no
+  `[[recording]]`. One restart runs at a time: a second waits, then finds
+  the encoder running and is refused. An encoder that's still running is
+  never started again, even when its recording stopped early (a full
+  disk): that stream records nothing more until `stream_end`. With
+  several files, `stream_end` takes them from `[[recording]]` and refuses
+  a `recording` argument.
 
 ### Send
 

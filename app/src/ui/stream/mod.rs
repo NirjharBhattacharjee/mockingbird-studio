@@ -41,6 +41,10 @@ pub struct State {
     start_error: Option<String>,
     /// Why End stream was refused, said by the button.
     end_error: Option<String>,
+    /// Why starting a stopped encoder again mid-stream was refused.
+    restart_error: Option<String>,
+    /// A restart was asked for and hasn't answered yet.
+    restarting: bool,
     /// End stream needs the recording picked.
     pick_recording: bool,
     /// OBS didn't start recording with the stream, or a mark said it isn't.
@@ -249,6 +253,10 @@ impl State {
                     "end" => self.end_refused(e),
                     // Read it again, so a failed write doesn't stay shown.
                     "popups" => self.popups = None,
+                    "restart" => {
+                        self.restarting = false;
+                        self.restart_error = Some(format!("Can't start it again: {}", plain(&e)))
+                    }
                     _ => {}
                 }
                 if to == "plan" && self.resave {
@@ -328,6 +336,11 @@ impl State {
                 if let Some(list) = self.view["markers"].as_array_mut() {
                     list.push(v["marker"].clone());
                 }
+            }
+            "restart" => {
+                self.restarting = false;
+                self.restart_error = None;
+                self.show(v);
             }
             "end" => {
                 self.end_error = None;
