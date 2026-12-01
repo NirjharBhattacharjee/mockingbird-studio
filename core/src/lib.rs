@@ -1,6 +1,7 @@
 //! The studio-core library: everything the app does, without the window.
 
 pub mod cli;
+pub mod encoder;
 pub mod flv;
 pub mod jobs;
 pub(crate) mod keychain;

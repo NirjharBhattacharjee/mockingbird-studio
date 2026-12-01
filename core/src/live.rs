@@ -172,10 +172,11 @@ fn stale_why(dir: &Path) -> String {
     )
 }
 
-/// Why the runner holds jobs, or None when no stream is live.
+/// Why the runner holds jobs, or None when no stream is live and the
+/// encoder isn't running.
 pub fn held() -> Option<String> {
     if !live_file().exists() {
-        return None;
+        return crate::encoder::held();
     }
     Some(match live_path() {
         Some(dir) if missing(&dir) => format!("jobs wait: {}", stale_why(&dir)),
@@ -352,7 +353,7 @@ pub(crate) fn plan_tick(a: &Args, _: Via) -> Result<Value> {
 /// A job that mustn't run during a stream and that holding the queue
 /// doesn't stop because it has already started: a post, or a render sent
 /// to the `command` backend, which may upload.
-fn uploading() -> Option<String> {
+pub(crate) fn uploading() -> Option<String> {
     jobs::list(None)
         .into_iter()
         .find(|j| {
@@ -405,6 +406,12 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
             }
             None if file.exists() => return Err(held().unwrap_or_default()),
             None => {}
+        }
+        // Nothing heavy beside a broadcast, and the encoder is.
+        if let Some(pid) = crate::encoder::busy() {
+            return Err(format!(
+                "Studio's encoder is running (pid {pid}); preview on=no stops it, then stream_start"
+            ));
         }
         // The file first: from here the runner starts nothing. Through a
         // rename, so `mark` never reads half a path.

@@ -4224,6 +4224,8 @@ version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
+ "image",
+ "jiff",
  "libc",
  "objc2 0.6.5",
  "objc2-audio-toolbox",
@@ -4238,6 +4240,8 @@ dependencies = [
  "objc2-io-surface",
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
+ "serde_json",
+ "studio-core",
 ]
 
 [[package]]

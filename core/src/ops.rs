@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
+use crate::encoder;
 use crate::jobs;
 use crate::live;
 use crate::niche;
@@ -711,6 +712,16 @@ pub const OPS: &[Op] = &[
             "The stream's folder, for the free disk. Left out: [live] folder.",
         )],
         run: platform::go_live_check,
+    },
+    Op {
+        name: "preview",
+        help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job or a render job on the command backend is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
+        args: &[opt(
+            "on",
+            Text,
+            "yes starts it, or keeps it going ten more minutes; no stops it. Left out: only the status.",
+        )],
+        run: encoder::preview,
     },
 ];
 
@@ -1540,6 +1551,7 @@ mod tests {
                 "platform_key_set",
                 "layouts",
                 "go_live_check",
+                "preview",
             ]
         );
         assert!(OPS.iter().all(|o| o.args.iter().all(|a| a.name != "via")));

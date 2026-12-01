@@ -805,8 +805,11 @@ is `connecting`, `live`, `reconnecting` or `failed`. `chat.state` is
   server the team didn't write, and `ffprobe` checks what arrived.
 - **Debug-only variables**, like the ones for Google and OBS:
   `MOCKINGBIRD_STUDIO_INGEST` points every platform at an address on
-  `127.0.0.1`, and `MOCKINGBIRD_STUDIO_CAPTURE=test` chooses the test
-  source.
+  `127.0.0.1`, `MOCKINGBIRD_STUDIO_CAPTURE=test` chooses the test
+  source, `MOCKINGBIRD_STUDIO_CAPTURE=none` runs the encoder process with
+  no capture and no encoder, so CI can drive its files, and
+  `MOCKINGBIRD_STUDIO_PREVIEW_SECONDS` shortens the ten minutes a preview
+  runs without a `preview` call.
 - **No test uses a real account, a real stream key or a real broadcast.**
   Those are the owner's checks, listed below.
 

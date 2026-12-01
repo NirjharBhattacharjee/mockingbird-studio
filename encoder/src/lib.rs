@@ -1,28 +1,35 @@
 //! studio-encoder: capture, compositing and encoding for Studio's own
 //! stream encoder (docs/ENCODER.md). macOS only.
 //!
-//! E-S1 builds the measuring half: `mockingbird-studio encoder --bench
-//! <minutes>` captures, composites both built-in layouts, encodes each with
+//! `mockingbird-studio encoder` is the encoder process (process.rs).
+//! `mockingbird-studio encoder --bench <minutes>` is E-S1's measure: it
+//! captures, composites both built-in layouts, encodes each with
 //! VideoToolbox and throws the output away. No sound, no file, no network.
 
 mod capture;
 mod compose;
 mod encode;
+mod pipeline;
+mod process;
 mod test_source;
 
+use std::ffi::c_void;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_image::CIImage;
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 
-use compose::Compositor;
-use encode::{Encoder, FPS};
+use encode::FPS;
+use pipeline::Pipeline;
 
-const USAGE: &str = "usage: mockingbird-studio encoder --bench <minutes> [--source display|test]";
+const USAGE: &str = "usage: mockingbird-studio encoder [--bench <minutes> [--source display|test]]";
 
 pub fn run(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        return process::run();
+    }
     match parse(args).and_then(|(minutes, test)| bench(minutes, test)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -48,6 +55,47 @@ fn parse(args: &[String]) -> Result<(u64, bool), String> {
     minutes.map(|m| (m, test)).ok_or(USAGE.into())
 }
 
+/// Where the picture comes from.
+enum Source {
+    Test(test_source::TestSource),
+    Display(capture::Display),
+}
+
+impl Source {
+    /// The test source, or the main display once its first frame is in.
+    fn start(test: bool) -> Result<Source, String> {
+        if test {
+            return Ok(Source::Test(test_source::TestSource::new()));
+        }
+        let d = capture::Display::start(1920)?;
+        let waited = Instant::now();
+        while d.latest().is_none() {
+            if waited.elapsed() > Duration::from_secs(5) {
+                return Err("no frame from the display in 5 seconds".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(Source::Display(d))
+    }
+
+    /// Frame `n` of the clock: the display's newest frame, new or not.
+    fn frame(&self, n: u64) -> Retained<CIImage> {
+        match self {
+            Source::Test(t) => t.frame(n),
+            Source::Display(d) => unsafe {
+                CIImage::imageWithCVPixelBuffer(&d.latest().expect("a frame"))
+            },
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Source::Test(_) => "the test source",
+            Source::Display(_) => "the main display",
+        }
+    }
+}
+
 /// The process's CPU time so far, user and system.
 fn cpu_seconds() -> f64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -56,61 +104,94 @@ fn cpu_seconds() -> f64 {
     t(u.ru_utime) + t(u.ru_stime)
 }
 
-/// The thermal state, mildest first.
+/// The system processes that do part of the work outside this one: the
+/// hardware encoder's service, ScreenCaptureKit's and the window server.
+const HELPERS: [&str; 3] = ["VTEncoderXPCService", "replayd", "WindowServer"];
+
+/// Each helper's pid that this user may read, and the names of those it
+/// can't find or may not read (the window server runs as its own user).
+fn helpers() -> (Vec<libc::c_int>, Vec<&'static str>) {
+    let mut pids = vec![0 as libc::c_int; 8192];
+    let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut c_void, bytes) };
+    pids.truncate(count.max(0) as usize);
+    let (mut readable, mut found) = (vec![], vec![]);
+    for pid in pids {
+        let mut name = [0u8; 64];
+        let len = unsafe { libc::proc_name(pid, name.as_mut_ptr() as *mut c_void, 64) };
+        let name = String::from_utf8_lossy(&name[..len.max(0) as usize]).into_owned();
+        if let Some(h) = HELPERS.iter().find(|h| **h == name)
+            && helper_cpu(pid).is_some()
+        {
+            readable.push(pid);
+            found.push(*h);
+        }
+    }
+    let missing = HELPERS.into_iter().filter(|h| !found.contains(h)).collect();
+    (readable, missing)
+}
+
+/// A process's CPU time so far, if this user may read it.
+// libc points at the mach2 crate for the timebase; one call isn't worth a crate.
+#[allow(deprecated)]
+fn helper_cpu(pid: libc::c_int) -> Option<f64> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        )
+    };
+    // The times are in Mach ticks.
+    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+    unsafe { libc::mach_timebase_info(&mut base) };
+    (ok == 0 && base.denom != 0).then(|| {
+        (info.ri_user_time + info.ri_system_time) as f64 * base.numer as f64
+            / base.denom as f64
+            / 1e9
+    })
+}
+
+fn helpers_cpu(pids: &[libc::c_int]) -> f64 {
+    pids.iter().filter_map(|&p| helper_cpu(p)).sum()
+}
+
+/// The thermal state, ranked so that the hottest wins and "unknown" never
+/// hides a real one.
 fn thermal() -> (u8, &'static str) {
     match NSProcessInfo::processInfo().thermalState() {
-        NSProcessInfoThermalState::Nominal => (0, "nominal"),
-        NSProcessInfoThermalState::Fair => (1, "fair"),
-        NSProcessInfoThermalState::Serious => (2, "serious"),
-        NSProcessInfoThermalState::Critical => (3, "critical"),
-        _ => (4, "unknown"),
+        NSProcessInfoThermalState::Nominal => (1, "nominal"),
+        NSProcessInfoThermalState::Fair => (2, "fair"),
+        NSProcessInfoThermalState::Serious => (3, "serious"),
+        NSProcessInfoThermalState::Critical => (4, "critical"),
+        _ => (0, "unknown"),
     }
 }
 
 fn bench(minutes: u64, test: bool) -> Result<(), String> {
-    let layouts = compose::built_in();
-    let compositor = Compositor::new();
-    let encoders = layouts
-        .iter()
-        .map(|l| Encoder::new(l.width, l.height, l.kbps))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pattern = test.then(test_source::TestSource::new);
-    let display = if test {
-        None
-    } else {
-        Some(capture::Display::start(1920)?)
-    };
-    if let Some(d) = &display {
-        let waited = Instant::now();
-        while d.latest().is_none() {
-            if waited.elapsed() > Duration::from_secs(5) {
-                return Err("no frame from the display in 5 seconds".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let frame_at = |n| match (&pattern, &display) {
-        (Some(p), _) => p.frame(n),
-        (_, Some(d)) => unsafe { CIImage::imageWithCVPixelBuffer(&d.latest().expect("a frame")) },
-        _ => unreachable!(),
-    };
-    // Core Image compiles its kernels on the first draw: do that before the clock starts.
-    autoreleasepool(|_| -> Result<(), String> {
-        for (layout, encoder) in layouts.iter().zip(&encoders) {
-            compositor.draw(layout, &frame_at(0), &*encoder.buffer()?);
-        }
-        Ok(())
-    })?;
-    let source = if test {
-        "the test source"
-    } else {
-        "the main display"
-    };
+    let source = Source::start(test)?;
+    let mut pipeline = Pipeline::new()?;
+    autoreleasepool(|_| pipeline.warm(&source.frame(0)))?;
+    let (helper_pids, missing) = helpers();
     println!(
-        "E-S1 bench: {minutes} min from {source}, horizontal 1920×1080 and vertical 1080×1920 at {FPS} fps"
+        "E-S1 bench: {minutes} min from {}, horizontal 1920×1080 and vertical 1080×1920 at {FPS} fps",
+        source.name()
     );
     println!(
-        "A frame is late when it reaches both encoders after its 1/{FPS} s slot ends, or its slot is skipped."
+        "A frame is drawn in its 1/{FPS} s slot and encoded in the next. It's late when it reaches both encoders after that next slot ends, or its slot is skipped."
+    );
+    println!(
+        "cpu is this process; helpers is {} (pids {helper_pids:?}){}. GPU time isn't measured.",
+        HELPERS.join(", "),
+        if missing.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", without {} (not found, or not readable by this user)",
+                missing.join(", ")
+            )
+        }
     );
 
     // The frame loop is the user-facing work: keep it on a performance core
@@ -123,9 +204,12 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
     let slot = Duration::from_secs(1) / FPS as u32;
     let start = Instant::now();
     let (mut n, mut late, mut minute_late, mut worst) = (0u64, 0u64, 0u64, Duration::ZERO);
-    let mut made_before = vec![0u64; encoders.len()];
-    let (mut cpu_before, mut minute_start) = (cpu_seconds(), start);
-    let mut hottest = thermal();
+    let mut made_before = vec![0u64; pipeline.encoders.len()];
+    // From here, so setup and the warm-up aren't counted.
+    let (cpu0, helpers0) = (cpu_seconds(), helpers_cpu(&helper_pids));
+    let (mut cpu_before, mut helpers_before, mut minute_start) = (cpu0, helpers0, start);
+    let (mut hottest, mut minute_hottest) = (thermal(), thermal());
+    let is_late = |done: u64| Instant::now() > start + slot * (done as u32 + 2);
 
     while n < total {
         let due = start + slot * n as u32;
@@ -144,32 +228,28 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
         } else {
             let began = Instant::now();
             autoreleasepool(|_| -> Result<(), String> {
-                let frame = frame_at(n);
-                for (layout, encoder) in layouts.iter().zip(&encoders) {
-                    let buffer = encoder.buffer()?;
-                    compositor.draw(layout, &frame, &buffer);
-                    encoder.encode(&buffer, n)?;
+                if let Some((done, _)) = pipeline.frame(n, &source.frame(n), false)?
+                    && is_late(done)
+                {
+                    late += 1;
+                    minute_late += 1;
                 }
                 Ok(())
             })?;
-            let end = Instant::now();
-            worst = worst.max(end - began);
-            if end > due + slot {
-                late += 1;
-                minute_late += 1;
-            }
+            worst = worst.max(began.elapsed());
             n += 1;
         }
+        minute_hottest = minute_hottest.max(thermal());
 
         if n % per_minute == 0 && n > 0 {
             let now = Instant::now();
-            let cpu = cpu_seconds();
+            let (cpu, help) = (cpu_seconds(), helpers_cpu(&helper_pids));
             let wall = (now - minute_start).as_secs_f64();
-            let state = thermal();
-            hottest = hottest.max(state);
-            let made: Vec<String> = layouts
+            hottest = hottest.max(minute_hottest);
+            let made: Vec<String> = pipeline
+                .layouts
                 .iter()
-                .zip(&encoders)
+                .zip(&pipeline.encoders)
                 .zip(&mut made_before)
                 .map(|((l, e), before)| {
                     let m = e.made();
@@ -179,34 +259,41 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
                 })
                 .collect();
             println!(
-                "minute {:>2}: made {}, late {}, cpu {:.1} s ({:.2} cores), worst frame {:.1} ms, thermal {}",
+                "minute {:>2}: made {}, late {}, cpu {:.1} s ({:.2} cores), helpers {:.1} s ({:.2} cores), worst slot {:.1} ms, hottest thermal {}",
                 n / per_minute,
                 made.join(" / "),
                 minute_late,
                 cpu - cpu_before,
                 (cpu - cpu_before) / wall,
+                help - helpers_before,
+                (help - helpers_before) / wall,
                 worst.as_secs_f64() * 1000.0,
-                state.1
+                minute_hottest.1
             );
-            (cpu_before, minute_start, minute_late, worst) = (cpu, now, 0, Duration::ZERO);
+            (cpu_before, helpers_before, minute_start) = (cpu, help, now);
+            (minute_late, worst, minute_hottest) = (0, Duration::ZERO, thermal());
         }
     }
 
-    for e in &encoders {
-        e.finish();
+    if let Some((done, _)) = autoreleasepool(|_| pipeline.finish())?
+        && is_late(done)
+    {
+        late += 1;
     }
     let wall = start.elapsed().as_secs_f64();
-    let made: Vec<String> = layouts
+    let made: Vec<String> = pipeline
+        .layouts
         .iter()
-        .zip(&encoders)
+        .zip(&pipeline.encoders)
         .map(|(l, e)| format!("{} {}", l.name, e.made()))
         .collect();
     println!(
-        "total: {total} slots, made {}, late {late} ({:.3}%), cpu {:.2} cores on average, hottest thermal state {}",
+        "total: {total} slots, made {}, late {late} ({:.3}%), cpu {:.2} cores and helpers {:.2} cores on average, hottest thermal state {}",
         made.join(" / "),
         late as f64 * 100.0 / total as f64,
-        cpu_seconds() / wall,
-        hottest.1,
+        (cpu_seconds() - cpu0) / wall,
+        (helpers_cpu(&helper_pids) - helpers0) / wall,
+        hottest.max(minute_hottest).1,
     );
     Ok(())
 }
