@@ -615,7 +615,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "live_settings",
-        help: "Read [live] in config.toml, after writing the fields given. Nothing is written unless every field checks. keys falls back to Control+Alt+1, 3 and 5; error names a key that won't register. backend is the render backend in [render], read only.",
+        help: "Read [live] in config.toml, after writing the fields given. Nothing is written unless every field checks. keys falls back to Control+Alt+1, 3 and 5, Control+Alt+Right for next and Control+Alt+0 for card; error names a key that won't register or that's given twice. backend is the render backend in [render], read only.",
         args: &[
             opt(
                 "folder",
@@ -625,7 +625,7 @@ pub const OPS: &[Op] = &[
             opt(
                 "keys",
                 Text,
-                "JSON from minutes to key, such as {\"1\": \"Control+Alt+1\", \"5\": \"Command+Shift+5\"}. Each needs Control or Command. An empty key goes back to its default.",
+                "JSON from 1, 3 or 5 minutes, next (tick the current section) or card (hide or show the plan card) to key, such as {\"1\": \"Control+Alt+1\", \"next\": \"Command+Shift+Right\"}. Each needs Control or Command, and no two are the same. An empty key goes back to its default.",
             ),
             opt(
                 "pad_seconds",

@@ -401,6 +401,23 @@ pub fn card(ctx: &Context) -> Option<Value> {
     })
 }
 
+/// What the `next` key does: ticks the section under way, as the Next
+/// button does, so the reply moves the card on at once. Nothing when no
+/// section with an id is under way.
+pub fn tick(ctx: &Context) {
+    with(ctx, |s, b| {
+        if let Some(sec) = s.live().then(|| live::section(s)).flatten()
+            && sec["id"].is_number()
+        {
+            b.send(
+                "plan_tick",
+                json!({"project": s.project(), "id": sec["id"]}),
+                "tick",
+            );
+        }
+    });
+}
+
 /// The page, and the page a link on it asks for.
 pub fn show(ui: &mut Ui) -> Option<Page> {
     let ctx = ui.ctx().clone();

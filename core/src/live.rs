@@ -877,12 +877,40 @@ fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
     Ok(crate::prep::start(dir.to_path_buf()).map_or_else(|e| json!({"error": e}), |j| json!(j)))
 }
 
-/// The mark keys when `[live] keys` doesn't set them: minutes and key.
-const KEYS: [(&str, &str); 3] = [
+/// The keys when `[live] keys` doesn't set them: the three mark keys by
+/// minutes, then the card's next section and hide or show.
+const KEYS: [(&str, &str); 5] = [
     ("1", "Control+Alt+1"),
     ("3", "Control+Alt+3"),
     ("5", "Control+Alt+5"),
+    ("next", "Control+Alt+Right"),
+    ("card", "Control+Alt+0"),
 ];
+
+/// Every key as `[live] keys` sets it, defaults filled in, the first key
+/// macOS would refuse, and the first key given twice.
+fn keys_of(live: Option<&toml::Value>) -> (Map<String, Value>, Option<String>, Option<String>) {
+    let (mut error, mut twice) = (None, None);
+    let mut keys = Map::new();
+    let mut seen: Vec<(u32, &str)> = vec![];
+    for (m, default) in KEYS {
+        let text = match live.and_then(|l| l.get("keys")).and_then(|k| k.get(m)) {
+            None => default,
+            Some(v) => v.as_str().unwrap_or_default(),
+        };
+        match key(text) {
+            Err(e) => drop(error.get_or_insert(format!("[live] keys \"{m}\" = {text:?}: {e}"))),
+            Ok(k) => match seen.iter().find(|(id, _)| *id == k.id()) {
+                Some((_, other)) => drop(twice.get_or_insert(format!(
+                    "[live] keys \"{m}\" = {text:?} is the same key as \"{other}\""
+                ))),
+                None => seen.push((k.id(), m)),
+            },
+        }
+        keys.insert(m.into(), text.into());
+    }
+    (keys, error, twice)
+}
 
 /// The `[live]` fields `live_settings` writes as text.
 const TEXTS: [&str; 4] = ["folder", "language", "model", "instructions"];
@@ -906,7 +934,9 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         .transpose()?;
     for (m, v) in keys.iter().flatten() {
         if !KEYS.iter().any(|(k, _)| k == m) {
-            return Err(format!("keys: {m:?} isn't 1, 3 or 5"));
+            return Err(format!(
+                "keys: {m:?} isn't a key: 1, 3 or 5 minutes, next or card"
+            ));
         }
         let text = v.as_str().ok_or(format!("keys \"{m}\" isn't text"))?;
         // Empty puts the key back to its default.
@@ -994,6 +1024,11 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
                         text => drop(table.insert(m, text.into())),
                     }
                 }
+                // Refused before it's written: a key given twice. A key
+                // macOS refuses that was already there doesn't block it.
+                if let (_, _, Some(e)) = keys_of(Some(&live.clone().into())) {
+                    return Err(e);
+                }
             }
             Ok(())
         })?;
@@ -1001,18 +1036,8 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
     let config = store::read_config()?;
     let live = config.rest.get("live");
     let field = |k: &str| live.and_then(|l| l.get(k)).and_then(|v| v.as_str());
-    let mut error = None;
-    let mut keys = Map::new();
-    for (m, default) in KEYS {
-        let text = match live.and_then(|l| l.get("keys")).and_then(|k| k.get(m)) {
-            None => default,
-            Some(v) => v.as_str().unwrap_or_default(),
-        };
-        if let Err(e) = key(text) {
-            error.get_or_insert(format!("[live] keys \"{m}\" = {text:?}: {e}"));
-        }
-        keys.insert(m.into(), text.into());
-    }
+    let (keys, error, twice) = keys_of(live);
+    let error = error.or(twice);
     let mut v = json!({
         "folder": field("folder"),
         "keys": keys,

@@ -1,7 +1,9 @@
-//! The global keys that mark the last 1, 3 or 5 minutes, ported from
+//! The global keys that mark the last 1, 3 or 5 minutes, tick the current
+//! section (`next`) and hide or show the plan card (`card`), ported from
 //! `app/src/keys.rs` to `global-hotkey`. Registered while a stream is live
 //! and dropped when it ends, so they work with OBS or a game in front.
-//! Each press calls `mark`, recorded as coming from the window.
+//! A mark key calls `mark` and `next` calls `plan_tick` as the Stream
+//! page's Next button does, both recorded as coming from the window.
 //!
 //! Two faults of the old keys are fixed here. A press that fails is a toast
 //! and a line on the Stream page, not only a line on stderr. And the keys
@@ -18,8 +20,8 @@ use serde_json::{Value, json};
 use studio_core::live;
 
 use super::backend::{self, page};
-use super::settings::{self, MINUTES};
-use super::stream;
+use super::settings::{self, KEYS};
+use super::{card, stream};
 
 /// How often a registration macOS refused is tried again while live.
 const RETRY: Duration = Duration::from_secs(2);
@@ -30,34 +32,34 @@ pub type Register = fn(&[HotKey]) -> Result<(), String>;
 
 #[derive(Default)]
 pub struct State {
-    /// The keys registered, as minutes and the text from `config.toml`.
-    pub on: Vec<(u64, String)>,
+    /// The keys registered, as their name in `[live] keys` (`1`, `3`, `5`,
+    /// `next`, `card`) and the text from `config.toml`.
+    pub on: Vec<(&'static str, String)>,
     /// Why the keys are off, when a stream is live or the live file is
     /// stale. None while they're on or no stream is live.
     pub off: Option<String>,
     /// Why the last press didn't mark. A good press clears it.
     pub failed: Option<String>,
-    /// The hotkey ids registered, with their minutes.
-    ids: Vec<(u32, u64)>,
+    /// The hotkey ids registered, with their names.
+    ids: Vec<(u32, &'static str)>,
     /// What was last asked for, so it registers once per change.
-    wanted: Option<Result<Vec<(u64, String)>, String>>,
+    wanted: Option<Result<Vec<(&'static str, String)>, String>>,
     tried: Option<Instant>,
 }
 
 /// The keys wanted now: the live stream's, or why there are none.
 /// `stream` is the stream poll's verdict (see [`stream::State::keys`]) and
 /// `live` the last `live_settings` reply.
-fn wanted(stream: Result<(), String>, live: &Value) -> Result<Vec<(u64, String)>, String> {
+fn wanted(stream: Result<(), String>, live: &Value) -> Result<Vec<(&'static str, String)>, String> {
     stream?;
     if let Some(e) = live["error"].as_str() {
         return Err(e.into());
     }
-    MINUTES
-        .iter()
-        .map(|m| {
+    KEYS.iter()
+        .map(|(m, _)| {
             let text = live["keys"][m].as_str().unwrap_or_default();
             live::key(text).map_err(|e| format!("[live] keys \"{m}\" = {text:?}: {e}"))?;
-            Ok((m.parse().unwrap(), text.to_string()))
+            Ok((*m, text.to_string()))
         })
         .collect()
 }
@@ -120,8 +122,8 @@ pub fn with<R>(ctx: &Context, f: impl FnOnce(&State) -> R) -> R {
     f(&page::<State>(ctx).lock().unwrap().state)
 }
 
-/// What a key press does: `mark` off the UI thread, since it may wait on
-/// OBS. A refusal is a toast and stays on the Stream page.
+/// What a mark key's press does: `mark` off the UI thread, since it may
+/// wait on OBS. A refusal is a toast and stays on the Stream page.
 pub fn press(ctx: &Context, minutes: u64) {
     let to = match minutes {
         1 => "1",
@@ -137,6 +139,15 @@ pub fn press(ctx: &Context, minutes: u64) {
 thread_local! {
     /// The manager and the keys it holds. macOS wants it on the main thread.
     static MANAGER: RefCell<Option<(GlobalHotKeyManager, Vec<HotKey>)>> = const { RefCell::new(None) };
+}
+
+/// What a registered key's press does, by its name in `[live] keys`.
+pub fn pressed(ctx: &Context, name: &str) {
+    match name {
+        "next" => stream::tick(ctx),
+        "card" => card::toggle(ctx),
+        m => press(ctx, m.parse().unwrap_or(5)),
+    }
 }
 
 /// Registers `keys` with macOS in place of the ones before. Main thread.
@@ -166,11 +177,11 @@ pub fn listen(ctx: &Context) {
         if e.state != HotKeyState::Pressed {
             return;
         }
-        let minutes = with(&ctx, |s| {
+        let name = with(&ctx, |s| {
             s.ids.iter().find(|(id, _)| *id == e.id).map(|k| k.1)
         });
-        if let Some(m) = minutes {
-            press(&ctx, m);
+        if let Some(name) = name {
+            pressed(&ctx, name);
             ctx.request_repaint();
         }
     }));
@@ -186,13 +197,17 @@ mod tests {
     use super::*;
 
     fn keys() -> Value {
-        json!({"keys": {"1": "Control+Alt+1", "3": "Control+Alt+3", "5": "Control+Alt+5"}, "error": null})
+        json!({"keys": {"1": "Control+Alt+1", "3": "Control+Alt+3", "5": "Control+Alt+5",
+            "next": "Control+Alt+Right", "card": "Control+Alt+0"}, "error": null})
     }
 
     #[test]
     fn keys_only_while_the_stream_is_found() {
         let on = wanted(Ok(()), &keys()).unwrap();
-        assert_eq!(on.iter().map(|k| k.0).collect::<Vec<_>>(), [1, 3, 5]);
+        assert_eq!(
+            on.iter().map(|k| k.0).collect::<Vec<_>>(),
+            ["1", "3", "5", "next", "card"]
+        );
         let why = "live names /gone, which has no project.toml".to_string();
         assert_eq!(wanted(Err(why.clone()), &keys()), Err(why));
         let refused = json!({"keys": {"1": "Alt+1"}, "error": "[live] keys \"1\": no"});

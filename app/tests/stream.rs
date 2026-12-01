@@ -13,7 +13,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 #[cfg(feature = "snapshots")]
 use mockingbird_studio::ui::stream::live::Tab;
-use mockingbird_studio::ui::{App, PAGES, Page, backend, keys, settings, stream};
+use mockingbird_studio::ui::{App, PAGES, Page, backend, card, keys, settings, stream};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
 
@@ -548,6 +548,51 @@ fn a_key_press_marks_via_the_window_and_a_failed_one_is_shown() {
             .is_some()
     });
     assert!(h.state().toasts.iter().any(|(t, _)| t == "OBS fell over"));
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn next_ticks_the_current_section_via_the_window_and_card_hides_it() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Intro", "minutes": 5}, {"title": "Q&A"}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    static TICKS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    fn ticks(name: &str, args: &Value) -> Result<Value, String> {
+        if name == "plan_tick" {
+            TICKS.lock().unwrap().push(args.clone());
+        }
+        // backend::window runs it as the window, Via::Window.
+        obs_check_up(name, args)
+    }
+    ops::dispatch("live_settings", &json!({"card": "on"}), Via::Mcp).unwrap();
+    let mut h = open(ticks);
+    until(&mut h, "the keys on", keys_on);
+    let title = |h: &Harness<App>| stream::card(&h.ctx).map(|c| c["title"].clone());
+    keys::pressed(&h.ctx, "next");
+    // The tick's reply moves the card on, without waiting for the poll.
+    until(&mut h, "the card on Q&A", |h| {
+        title(h) == Some("Q&A".into())
+    });
+    keys::pressed(&h.ctx, "next");
+    until(&mut h, "both ticked", |_| {
+        toml().matches("done = ").count() == 2
+    });
+    // Intro is id 1, Q&A id 2: two presses, two sections.
+    let ticks = TICKS.lock().unwrap().clone();
+    let ids: Vec<_> = ticks.iter().map(|t| t["id"].clone()).collect();
+    assert_eq!(ids, [1, 2], "{ticks:?}");
+    until(&mut h, "the card on", |h| {
+        settings::with(&h.ctx, |s, _| s.live["card"] == true)
+    });
+    assert!(!card::hidden());
+    keys::pressed(&h.ctx, "card");
+    assert!(card::hidden());
+    keys::pressed(&h.ctx, "card");
+    assert!(!card::hidden());
+    // With [live] card off, the key does nothing.
+    settings::with(&h.ctx, |s, _| s.live["card"] = false.into());
+    keys::pressed(&h.ctx, "card");
+    assert!(!card::hidden());
     fs::remove_file(home().join("live")).unwrap();
 }
 

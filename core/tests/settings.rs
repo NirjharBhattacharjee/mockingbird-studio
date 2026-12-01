@@ -62,7 +62,8 @@ fn live_settings_round_trips_and_keeps_the_rest() {
     assert_eq!(v["folder"], "/Users/me/streams");
     assert_eq!(
         v["keys"],
-        json!({"1": "Command+Shift+1", "3": "Control+Alt+3", "5": "Control+Alt+9"})
+        json!({"1": "Command+Shift+1", "3": "Control+Alt+3", "5": "Control+Alt+9",
+            "next": "Control+Alt+Right", "card": "Control+Alt+0"})
     );
     assert_eq!(v["pad_seconds"], 4.5);
     assert_eq!(v["language"], "bn");
@@ -210,4 +211,51 @@ fn a_gone_folder_comes_off_the_list_under_its_real_path() {
     run("project_remove", json!({"project": link})).unwrap();
     let text = fs::read_to_string(config()).unwrap();
     assert!(!text.contains("gone"), "{text}");
+}
+
+#[test]
+fn the_same_key_given_twice_changes_nothing() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n\n[live]\nlanguage = \"en\"\n").unwrap();
+    let before = fs::read_to_string(config()).unwrap();
+    for keys in [
+        "{\"next\": \"Control+Alt+1\"}",
+        "{\"3\": \"Command+Shift+3\", \"card\": \"Command+Shift+3\"}",
+    ] {
+        let e = run("live_settings", json!({"keys": keys})).unwrap_err();
+        assert!(e.contains("is the same key as"), "{e}");
+        assert_eq!(fs::read_to_string(config()).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_config_with_only_the_three_mark_keys_gets_the_card_keys_default() {
+    let _one = setup();
+    fs::write(
+        config(),
+        "projects = []\n\n[live]\nkeys = { \"1\" = \"Command+Shift+1\", \"3\" = \"Control+Alt+3\", \"5\" = \"Control+Alt+5\" }\n",
+    )
+    .unwrap();
+    let v = run("live_settings", json!({})).unwrap();
+    assert!(v["error"].is_null(), "{v}");
+    assert_eq!(v["keys"]["1"], "Command+Shift+1");
+    assert_eq!(v["keys"]["next"], "Control+Alt+Right");
+    assert_eq!(v["keys"]["card"], "Control+Alt+0");
+}
+
+#[test]
+fn a_refused_key_already_there_doesnt_block_saving_another() {
+    let _one = setup();
+    fs::write(
+        config(),
+        "projects = []\n\n[live]\nkeys = { \"1\" = \"Alt+1\" }\n",
+    )
+    .unwrap();
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"3\": \"Command+Shift+3\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["3"], "Command+Shift+3", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("keys \"1\""), "{v}");
 }
