@@ -208,7 +208,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "redo",
-        help: "Send a step back with a note saying what to change. On an ended stream's cuts step, also removes the cuts and queues the prep job to make them again (held while a stream is live); refused while a prep job is queued or running.",
+        help: "Send a step back with a note saying what to change. On a stream's cuts step, also removes the cuts and, once the stream has ended, queues the prep job to make them again; refused while any job of the stream is queued or running.",
         args: &[PROJECT, STEP, req("note", Text, "What to change.")],
         run: redo,
     },
@@ -1134,35 +1134,25 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
     Ok(v)
 }
 
-/// A redo of a stream's `cuts` then re-cuts every marker: the prep job is
-/// queued again, and the runner holds it while a stream is live.
+/// A redo of a stream's `cuts` also re-cuts every marker (see
+/// [`crate::prep::recut`]); any failure there leaves the redo unsaved.
 fn redo(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     let dir = a.project()?;
-    let mut v = store::update_project(&dir, |p| {
+    store::update_project(&dir, |p| {
         // The cascade sends later steps back too, so none may be sending.
         for s in p.later(&step) {
             upload::check_idle(p, &s)?;
         }
-        if step == "cuts"
-            && let Some(j) = crate::prep::busy(&dir)
-        {
-            return Err(format!(
-                "the prep job {} is cutting the markers; wait for it or job_cancel it",
-                j.id
-            ));
-        }
         p.redo(&step, &a.text("note"), via, Timestamp::now())?;
-        Ok(json!(p.last_decision(&step)))
-    })?;
-    if step == "cuts" {
-        match crate::prep::recut(&dir) {
-            Ok(Some(job)) => v["prep_job"] = json!(job),
-            Ok(None) => {}
-            Err(e) => v["not_queued"] = e.into(),
+        let mut v = json!(p.last_decision(&step));
+        if step == "cuts"
+            && let Some(job) = crate::prep::recut(&dir, p)?
+        {
+            v["prep_job"] = json!(job);
         }
-    }
-    Ok(v)
+        Ok(v)
+    })
 }
 
 fn short_decide(a: &Args, via: Via) -> Result<Value> {

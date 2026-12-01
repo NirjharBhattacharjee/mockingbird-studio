@@ -1,6 +1,7 @@
 //! A redo of an ended stream's `cuts` re-cuts every marker: it removes the
 //! cuts and transcripts, queues the prep job, sends `edits` back, and is
-//! written to project.toml. Refused while a prep job is queued or running.
+//! written to project.toml. Refused while any job of the stream is queued or
+//! running, and when prep can't be queued: then nothing is saved.
 
 use std::fs;
 
@@ -59,7 +60,36 @@ fn a_redo_of_cuts_queues_prep_again() {
     let done = fs::read_to_string(&job)
         .unwrap()
         .replace("state = \"queued\"", "state = \"done\"");
-    fs::write(&job, done).unwrap();
+    fs::write(&job, done.clone()).unwrap();
+
+    // A render is reading the cuts.
+    let toml = || fs::read_to_string(dir.join("project.toml")).unwrap();
+    let before = toml();
+    let render = home.join("jobs").join("render-1");
+    fs::create_dir_all(&render).unwrap();
+    let running = done
+        .replace(&first, "render-1")
+        .replace("state = \"done\"", "state = \"running\"")
+        .replace("tool = \"prep\"", "tool = \"render\"");
+    fs::write(render.join("job.toml"), &running).unwrap();
+    let e = run("redo", redo.clone()).unwrap_err();
+    assert!(e.contains("render"), "{e}");
+    assert_eq!(toml(), before);
+    assert!(cuts.join("01.mp4").exists());
+    fs::remove_dir_all(&render).unwrap();
+
+    // Prep can't be queued: the jobs folder is a file.
+    let jobs = home.join("jobs");
+    let aside = home.join("jobs-aside");
+    fs::rename(&jobs, &aside).unwrap();
+    fs::write(&jobs, "").unwrap();
+    run("redo", redo.clone()).unwrap_err();
+    assert_eq!(toml(), before);
+    fs::remove_file(&jobs).unwrap();
+    fs::rename(&aside, &jobs).unwrap();
+    for f in files {
+        assert!(cuts.join(f).exists(), "{f} was removed");
+    }
 
     let v = run("redo", redo).unwrap();
     assert_eq!(v["decision"], "redo", "{v}");
@@ -73,6 +103,5 @@ fn a_redo_of_cuts_queues_prep_again() {
     let s = run("status", json!({"project": dir})).unwrap();
     assert_eq!(s["steps"][0]["state"], "redo", "{s}");
     assert_eq!(s["steps"][1]["state"], "redo", "edits goes back too: {s}");
-    let toml = fs::read_to_string(dir.join("project.toml")).unwrap();
-    assert!(toml.contains("wider pad"), "{toml}");
+    assert!(toml().contains("wider pad"));
 }

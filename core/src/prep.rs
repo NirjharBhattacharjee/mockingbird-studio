@@ -115,16 +115,31 @@ pub fn start(dir: PathBuf) -> Result<Job> {
     )
 }
 
-/// After a redo of `cuts`: removes each marker's cut and transcript, so the
-/// prep job makes them all again, then queues it. Answers None for a project
-/// that isn't a stream that has ended: nothing to re-cut.
-pub(crate) fn recut(dir: &Path) -> Result<Option<Job>> {
-    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
-    let ended = table::<Live>(&p, "live")?.is_some_and(|l| l.state == LiveState::Ended);
-    if !ended {
-        return Ok(None);
+/// A redo of `cuts`, called with the project locked and `p` already sent
+/// back: refuses while any job of this stream is queued or running (a render
+/// may be reading the cuts), queues prep if the stream has ended
+/// (`stream_end` queues it otherwise), then removes each marker's cut and
+/// transcript so prep makes them all again. Prep reads the project under the
+/// same lock, so it runs only after this. An error leaves `p` unsaved; a
+/// prep queued before a failed removal finds `cuts` done and skips.
+pub(crate) fn recut(dir: &Path, p: &Project) -> Result<Option<Job>> {
+    if let Some(j) = jobs::list(Some(dir))
+        .into_iter()
+        .find(|j| matches!(j.state, JobState::Queued | JobState::Running))
+    {
+        return Err(format!(
+            "the {} job {} is {:?}; wait for it or job_cancel it",
+            j.tool, j.id, j.state
+        )
+        .to_lowercase());
     }
-    for m in table::<Vec<Marker>>(&p, "marker")?.unwrap_or_default() {
+    let ended = table::<Live>(p, "live")?.is_some_and(|l| l.state == LiveState::Ended);
+    let job = if ended {
+        Some(start(dir.to_path_buf())?)
+    } else {
+        None
+    };
+    for m in table::<Vec<Marker>>(p, "marker")?.unwrap_or_default() {
         let (video, text) = cut_files(dir, m.id);
         for f in [video, text] {
             match fs::remove_file(&f) {
@@ -135,7 +150,7 @@ pub(crate) fn recut(dir: &Path) -> Result<Option<Job>> {
             }
         }
     }
-    start(dir.to_path_buf()).map(Some)
+    Ok(job)
 }
 
 /// `mockingbird-studio prep <project>`, run by the runner.
@@ -249,7 +264,9 @@ fn prep(dir: &Path) -> Result<Value> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    // Under the lock: a redo of `cuts` queues this job before it saves.
+    let path = dir.join(PROJECT_FILE);
+    let p: Project = store::locked(&path, || store::read(&path))?;
     let live: Live = table(&p, "live")?.ok_or("this stream hasn't started")?;
     if live.state != LiveState::Ended {
         return Err("the stream is still live; prep runs after stream_end".into());
