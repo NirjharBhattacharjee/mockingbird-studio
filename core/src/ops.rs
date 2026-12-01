@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::jobs;
 use crate::live;
 use crate::niche;
+use crate::platform;
 use crate::project::{Kind, NoteState, Output, Project, Result, State, Via};
 use crate::rounds;
 use crate::scan;
@@ -30,6 +31,8 @@ pub enum ArgKind {
     /// A list of JSON objects. On the command line, one JSON list.
     Objects,
     Flag,
+    /// Text the CLI reads from stdin, never from its command line.
+    Secret,
 }
 
 pub struct Arg {
@@ -643,8 +646,71 @@ pub const OPS: &[Op] = &[
                 Text,
                 "What the agent is told during a stream. Empty clears it.",
             ),
+            opt(
+                "encoder",
+                Text,
+                "obs or studio. Studio's own encoder isn't in this build yet, so studio is refused.",
+            ),
+            opt(
+                "upload_mbps",
+                Number,
+                "Your line's upload in Mbps, from your own speed test. go_live_check warns over 75% of it.",
+            ),
         ],
         run: live::live_settings,
+    },
+    Op {
+        name: "platforms",
+        help: "List the platforms in config.toml: name, url, layout, on, chat, whether there's a stream key and when it was set. Never the key.",
+        args: &[],
+        run: platform::platforms,
+    },
+    Op {
+        name: "platform_set",
+        help: "Add a platform, or change the fields given. A new one needs url, and is on, with the horizontal layout, unless set. Refused over MCP.",
+        args: &[
+            req("name", Text, "Letters, digits, - or _, such as youtube."),
+            opt("url", Text, "The ingest address, starting with rtmps://."),
+            opt("layout", Text, "A name from layouts, such as vertical."),
+            opt("on", Text, "yes or no."),
+            opt(
+                "chat",
+                Text,
+                "youtube to read that platform's chat. Empty clears it.",
+            ),
+        ],
+        run: platform::platform_set,
+    },
+    Op {
+        name: "platform_remove",
+        help: "Remove a platform from config.toml and delete its stream key. Refused over MCP.",
+        args: &[req("name", Text, "The platform's name.")],
+        run: platform::platform_remove,
+    },
+    Op {
+        name: "platform_key_set",
+        help: "Put a platform's stream key in the Keychain. The reply says only that it's there. The CLI reads the key from stdin. Refused over MCP.",
+        args: &[
+            req("name", Text, "The platform's name."),
+            req("key", Secret, "The stream key."),
+        ],
+        run: platform::platform_key_set,
+    },
+    Op {
+        name: "layouts",
+        help: "The built-in layouts (horizontal, vertical), as [[layout]] in config.toml changes them, and the ones it adds.",
+        args: &[],
+        run: platform::layouts,
+    },
+    Op {
+        name: "go_live_check",
+        help: "What going live needs, short of the encoder: the platforms that are on and whether each has a key, the layouts in use, the upload needed against upload_mbps, and the free disk where the stream is recorded. problems stop a stream; warnings don't.",
+        args: &[opt(
+            "project",
+            Text,
+            "The stream's folder, for the free disk. Left out: [live] folder.",
+        )],
+        run: platform::go_live_check,
     },
 ];
 
@@ -668,7 +734,7 @@ pub fn dispatch(name: &str, args: &Value, via: Via) -> Result<Value> {
             .ok_or_else(|| format!("{name} takes no argument {key:?}"))?;
         let ok = match arg.kind {
             _ if value.is_null() => true,
-            Text => value.is_string(),
+            Text | Secret => value.is_string(),
             Number => value.is_number(),
             Integer => value.is_u64(),
             TextList => value
@@ -1468,6 +1534,12 @@ mod tests {
                 "stream_end",
                 "obs_check",
                 "live_settings",
+                "platforms",
+                "platform_set",
+                "platform_remove",
+                "platform_key_set",
+                "layouts",
+                "go_live_check",
             ]
         );
         assert!(OPS.iter().all(|o| o.args.iter().all(|a| a.name != "via")));

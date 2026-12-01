@@ -1,0 +1,472 @@
+//! Where a stream goes: `[[platform]]` and `[[layout]]` in config.toml, the
+//! two built-in layouts, the stream keys in the Keychain, and the go-live
+//! check. A key is never returned, written to a file or put in an error.
+//! Over MCP, the operations that change a platform or its key are refused.
+
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::keychain::{self, STREAM_KEYS};
+use crate::ops::Args;
+use crate::project::{Result, Via};
+use crate::store::{self, Config};
+
+/// Sound, per output, in kbps.
+const SOUND_KBPS: u64 = 128;
+/// The upload share over which the check warns.
+const LINE_SHARE: f64 = 0.75;
+/// Free disk under which the check warns: about three hours of 6 Mbps.
+// ponytail: a fixed floor; work it out from the layouts and a planned length if it misleads.
+const LOW_DISK: u64 = 10_000_000_000;
+
+/// A `[[platform]]` in config.toml. The key is in the Keychain, not here.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Platform {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "horizontal")]
+    pub layout: String,
+    #[serde(default = "yes")]
+    pub on: bool,
+    /// Whose chat API to read. Left out: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// When the key was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set: Option<String>,
+}
+
+fn horizontal() -> String {
+    "horizontal".into()
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Source {
+    pub kind: String,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub name: String,
+    pub width: u64,
+    pub height: u64,
+    pub fps: f64,
+    pub kbps: u64,
+    pub source: Vec<Source>,
+}
+
+/// A `[[layout]]`: a field left out keeps the built-in's.
+#[derive(Deserialize)]
+struct LayoutEntry {
+    name: String,
+    width: Option<u64>,
+    height: Option<u64>,
+    fps: Option<f64>,
+    kbps: Option<u64>,
+    source: Option<Vec<Source>>,
+}
+
+fn src(kind: &str, x: i64, y: i64, w: i64, h: i64) -> Source {
+    Source {
+        kind: kind.into(),
+        x,
+        y,
+        w,
+        h,
+    }
+}
+
+fn builtins() -> Vec<Layout> {
+    vec![
+        Layout {
+            name: "horizontal".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            kbps: 6000,
+            source: vec![
+                src("screen", 0, 0, 1920, 1080),
+                src("camera", 1504, 832, 384, 216),
+                src("chat", 32, 760, 640, 288),
+                src("poll", 1240, 32, 648, 240),
+            ],
+        },
+        Layout {
+            name: "vertical".into(),
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            kbps: 4500,
+            source: vec![
+                src("screen", 0, 0, 1080, 608),
+                src("camera", 0, 608, 1080, 1312),
+                src("chat", 32, 1440, 1016, 400),
+            ],
+        },
+    ]
+}
+
+/// The built-in layouts, changed or added to by `[[layout]]`.
+pub fn layouts_of(c: &Config) -> Result<Vec<Layout>> {
+    let mut all = builtins();
+    let entries: Vec<LayoutEntry> = match c.rest.get("layout") {
+        Some(v) => v
+            .clone()
+            .try_into()
+            .map_err(|e| format!("[[layout]] in config.toml isn't valid: {e}"))?,
+        None => vec![],
+    };
+    for e in entries {
+        let i = match all.iter().position(|l| l.name == e.name) {
+            Some(i) => i,
+            None => {
+                let (Some(width), Some(height), Some(kbps)) = (e.width, e.height, e.kbps) else {
+                    return Err(format!(
+                        "[[layout]] {:?} is new, so it needs width, height and kbps",
+                        e.name
+                    ));
+                };
+                all.push(Layout {
+                    name: e.name.clone(),
+                    width,
+                    height,
+                    fps: 30.0,
+                    kbps,
+                    source: vec![],
+                });
+                all.len() - 1
+            }
+        };
+        let l = &mut all[i];
+        l.width = e.width.unwrap_or(l.width);
+        l.height = e.height.unwrap_or(l.height);
+        l.fps = e.fps.unwrap_or(l.fps);
+        l.kbps = e.kbps.unwrap_or(l.kbps);
+        if let Some(s) = e.source {
+            l.source = s;
+        }
+        if l.width == 0 || l.height == 0 || l.kbps == 0 || l.fps <= 0.0 {
+            return Err(format!(
+                "[[layout]] {:?}: width, height, fps and kbps are more than 0",
+                l.name
+            ));
+        }
+    }
+    Ok(all)
+}
+
+pub fn platforms_of(c: &Config) -> Result<Vec<Platform>> {
+    match c.rest.get("platform") {
+        Some(v) => v
+            .clone()
+            .try_into()
+            .map_err(|e| format!("[[platform]] in config.toml isn't valid: {e}")),
+        None => Ok(vec![]),
+    }
+}
+
+fn put_platforms(c: &mut Config, list: &[Platform]) -> Result<()> {
+    if list.is_empty() {
+        c.rest.remove("platform");
+    } else {
+        let v = toml::Value::try_from(list).map_err(|e| e.to_string())?;
+        c.rest.insert("platform".into(), v);
+    }
+    Ok(())
+}
+
+fn not_over_mcp(via: Via, op: &str) -> Result<()> {
+    if via == Via::Mcp {
+        Err(format!(
+            "{op} is refused over MCP: change platforms and keys in the window or the CLI"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// `rtmps://` and a host. A debug build also takes `rtmp://127.0.0.1`, for
+/// a test server.
+fn check_url(url: &str) -> Result<()> {
+    let host = |rest: &str| !rest.is_empty() && !rest.starts_with('/');
+    let local = url
+        .strip_prefix("rtmp://127.0.0.1")
+        .is_some_and(|r| r.is_empty() || r.starts_with(':') || r.starts_with('/'));
+    match url.strip_prefix("rtmps://") {
+        Some(rest) if host(rest) => Ok(()),
+        _ if cfg!(debug_assertions) && local => Ok(()),
+        _ => Err(format!(
+            "url should start with rtmps:// and a host, not {url:?}"
+        )),
+    }
+}
+
+fn has_key(name: &str) -> Result<bool> {
+    Ok(keychain::load(STREAM_KEYS, name)?.is_some())
+}
+
+fn listing(p: &Platform) -> Result<Value> {
+    Ok(json!({
+        "name": p.name,
+        "url": p.url,
+        "layout": p.layout,
+        "on": p.on,
+        "chat": p.chat,
+        "key": has_key(&p.name)?,
+        "key_set": p.key_set,
+    }))
+}
+
+/// `platforms`: each platform, and whether it has a key. Never the key.
+pub(crate) fn platforms(_: &Args, _: Via) -> Result<Value> {
+    let c = store::read_config()?;
+    let list = platforms_of(&c)?
+        .iter()
+        .map(listing)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({ "platforms": list }))
+}
+
+/// `platform_set`: adds a platform or changes the fields given.
+pub(crate) fn platform_set(a: &Args, via: Via) -> Result<Value> {
+    not_over_mcp(via, "platform_set")?;
+    let name = a.text("name");
+    crate::youtube::check_label(&name)
+        .map_err(|_| format!("name {name:?} should be letters, digits, - or _, such as youtube"))?;
+    if let Some(u) = a.opt("url") {
+        check_url(&u)?;
+    }
+    let chat = a.opt("chat");
+    if let Some(c) = chat.as_deref().filter(|c| !c.is_empty() && *c != "youtube") {
+        return Err(format!(
+            "chat {c:?}: only youtube has a chat this app can read"
+        ));
+    }
+    let on = match a.opt("on").as_deref() {
+        None => None,
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        Some(o) => return Err(format!("on should be yes or no, not {o:?}")),
+    };
+    let p = store::update_config(|c| {
+        let layouts = layouts_of(c)?;
+        if let Some(l) = a.opt("layout")
+            && !layouts.iter().any(|x| x.name == l)
+        {
+            let names: Vec<_> = layouts.iter().map(|x| x.name.as_str()).collect();
+            return Err(format!("no layout {l:?}; there's {}", names.join(", ")));
+        }
+        let mut list = platforms_of(c)?;
+        let i = match list.iter().position(|p| p.name == name) {
+            Some(i) => i,
+            None => {
+                let url = a
+                    .opt("url")
+                    .ok_or(format!("{name} is new, so it needs url"))?;
+                list.push(Platform {
+                    name: name.clone(),
+                    url,
+                    layout: horizontal(),
+                    on: yes(),
+                    chat: None,
+                    key_set: None,
+                });
+                list.len() - 1
+            }
+        };
+        let p = &mut list[i];
+        if let Some(u) = a.opt("url") {
+            p.url = u;
+        }
+        if let Some(l) = a.opt("layout") {
+            p.layout = l;
+        }
+        if let Some(on) = on {
+            p.on = on;
+        }
+        match chat.as_deref() {
+            Some("") => p.chat = None,
+            Some(c) => p.chat = Some(c.into()),
+            None => {}
+        }
+        let p = p.clone();
+        put_platforms(c, &list)?;
+        Ok(p)
+    })?;
+    listing(&p)
+}
+
+/// `platform_remove`: takes it out of config.toml and deletes its key.
+pub(crate) fn platform_remove(a: &Args, via: Via) -> Result<Value> {
+    not_over_mcp(via, "platform_remove")?;
+    let name = a.text("name");
+    store::update_config(|c| {
+        let mut list = platforms_of(c)?;
+        let before = list.len();
+        list.retain(|p| p.name != name);
+        if list.len() == before {
+            return Err(format!("no platform {name:?}"));
+        }
+        put_platforms(c, &list)
+    })?;
+    keychain::delete(STREAM_KEYS, &name)?;
+    Ok(json!({ "removed": name }))
+}
+
+/// `platform_key_set`: the key goes into the Keychain. The reply says only
+/// that it's there.
+pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
+    not_over_mcp(via, "platform_key_set")?;
+    let name = a.text("name");
+    let key = a.text("key");
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("the key is empty".into());
+    }
+    let p = store::update_config(|c| {
+        let mut list = platforms_of(c)?;
+        let p = list.iter_mut().find(|p| p.name == name).ok_or(format!(
+            "no platform {name:?}; add it with platform_set first"
+        ))?;
+        p.key_set = Some(Timestamp::now().to_string());
+        let p = p.clone();
+        put_platforms(c, &list)?;
+        Ok(p)
+    })?;
+    // After the config is written, so the Keychain isn't asked while the
+    // config lock is held.
+    keychain::save(STREAM_KEYS, &name, key.as_bytes())?;
+    listing(&p)
+}
+
+/// `layouts`: the built-ins and config.toml's.
+pub(crate) fn layouts(_: &Args, _: Via) -> Result<Value> {
+    let c = store::read_config()?;
+    Ok(json!({ "layouts": layouts_of(&c)? }))
+}
+
+/// One output's upload in kbps: the layout's video, the sound, and 5% for
+/// the protocol. Each platform is its own connection, even on one layout.
+fn output_kbps(l: &Layout) -> f64 {
+    (l.kbps + SOUND_KBPS) as f64 * 1.05
+}
+
+/// Free bytes on the disk that holds `dir`, or its nearest folder that exists.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let dir = dir.ancestors().find(|d| d.exists())?;
+    let c = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path and `s` a zeroed statvfs.
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * s.f_frsize)
+}
+
+/// `go_live_check`: what Set up shows that needs no encoder. `problems`
+/// stop a stream; `warnings` don't.
+pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
+    let c = store::read_config()?;
+    let layouts = layouts_of(&c)?;
+    let mut problems = vec![];
+    let mut warnings = vec![];
+    let mut rows = vec![];
+    let mut used: Vec<&str> = vec![];
+    let mut kbps = 0.0;
+    for p in platforms_of(&c)?.iter().filter(|p| p.on) {
+        let key = has_key(&p.name)?;
+        if !key {
+            problems.push(format!("{} has no stream key", p.name));
+        }
+        match layouts.iter().find(|l| l.name == p.layout) {
+            Some(l) => {
+                kbps += output_kbps(l);
+                if !used.contains(&l.name.as_str()) {
+                    used.push(&l.name);
+                }
+            }
+            None => problems.push(format!("{} uses no layout {:?}", p.name, p.layout)),
+        }
+        rows.push(json!({ "name": p.name, "layout": p.layout, "key": key }));
+    }
+    if rows.is_empty() {
+        warnings.push("no platform is on, so the stream would only record".to_string());
+    }
+    let live = c.rest.get("live");
+    let line = live
+        .and_then(|l| l.get("upload_mbps"))
+        .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64)));
+    let mbps = kbps / 1000.0;
+    let share = line.map(|l| mbps / l);
+    match share {
+        Some(s) if s > LINE_SHARE => warnings.push(format!(
+            "the upload needs {mbps:.1} Mbps, {:.0}% of your {} Mbps line; over 75% may drop frames",
+            s * 100.0,
+            line.unwrap_or_default()
+        )),
+        None if !rows.is_empty() => {
+            warnings.push("set upload_mbps in live_settings, from your own speed test".into())
+        }
+        _ => {}
+    }
+    let folder: Option<PathBuf> = match a.opt("project") {
+        Some(p) => Some(crate::ops::project_dir(&p)?),
+        None => live
+            .and_then(|l| l.get("folder"))
+            .and_then(|v| v.as_str())
+            .filter(|f| !f.is_empty())
+            .map(PathBuf::from),
+    };
+    let free = folder.as_deref().and_then(free_bytes);
+    match (&folder, free) {
+        (None, _) => warnings.push("no folder for streams yet: set one in live_settings".into()),
+        (Some(f), None) => warnings.push(format!("can't read the free disk at {}", f.display())),
+        (Some(f), Some(b)) if b < LOW_DISK => {
+            warnings.push(format!("{:.1} GB free at {}", b as f64 / 1e9, f.display()))
+        }
+        _ => {}
+    }
+    Ok(json!({
+        "platforms": rows,
+        "layouts": used,
+        "upload": { "mbps": mbps, "line_mbps": line, "share": share },
+        "disk": { "folder": folder, "free_bytes": free },
+        "problems": problems,
+        "warnings": warnings,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_rtmps_with_a_host() {
+        assert!(check_url("rtmps://a.rtmps.youtube.com/live2").is_ok());
+        assert!(check_url("rtmp://a.rtmp.youtube.com/live2").is_err());
+        assert!(check_url("rtmps://").is_err());
+        assert!(check_url("https://example.com").is_err());
+        // Tests are debug builds: a server on this Mac.
+        assert!(check_url("rtmp://127.0.0.1:1935/live").is_ok());
+        assert!(check_url("rtmp://127.0.0.1.evil.com/live").is_err());
+    }
+
+    #[test]
+    fn upload_adds_up_per_output() {
+        let b = builtins();
+        // Two on horizontal: two connections, though one encode.
+        let two_on_one = 2.0 * output_kbps(&b[0]);
+        assert!((two_on_one - 2.0 * 6128.0 * 1.05).abs() < 1e-6);
+        let two_on_two = output_kbps(&b[0]) + output_kbps(&b[1]);
+        assert!((two_on_two - (6128.0 + 4628.0) * 1.05).abs() < 1e-6);
+    }
+}

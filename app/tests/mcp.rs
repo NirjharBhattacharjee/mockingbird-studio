@@ -56,6 +56,15 @@ fn every_operation_is_an_mcp_tool_with_a_schema() {
         submit["inputSchema"]["properties"]["files"]["type"],
         "array"
     );
+    // A stream key is never asked for over MCP.
+    let key_set = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "platform_key_set")
+        .unwrap();
+    assert_eq!(key_set["inputSchema"]["required"], json!(["name"]));
+    assert!(key_set["inputSchema"]["properties"].get("key").is_none());
 }
 
 #[test]

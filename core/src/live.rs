@@ -835,7 +835,26 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
     {
         return Err("folder: write the full path, starting with /".into());
     }
-    if keys.is_some() || pad.is_some() || TEXTS.iter().any(|k| a.opt(k).is_some()) {
+    let encoder = a.opt("encoder");
+    match encoder.as_deref() {
+        None | Some("obs") => {}
+        Some("studio") => {
+            return Err(
+                "encoder: Studio's own encoder isn't in this build yet, so it stays obs".into(),
+            );
+        }
+        Some(e) => return Err(format!("encoder should be obs or studio, not {e:?}")),
+    }
+    let upload = a.number("upload_mbps");
+    if upload.is_some_and(|u| u <= 0.0) {
+        return Err("upload_mbps is more than 0".into());
+    }
+    if keys.is_some()
+        || pad.is_some()
+        || encoder.is_some()
+        || upload.is_some()
+        || TEXTS.iter().any(|k| a.opt(k).is_some())
+    {
         store::update_config(|c| {
             let not_table = |t: &str| format!("{t} in config.toml isn't a table");
             let live = c
@@ -854,6 +873,12 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
             }
             if let Some(p) = pad {
                 live.insert("pad_seconds".into(), p.into());
+            }
+            if let Some(e) = &encoder {
+                live.insert("encoder".into(), e.as_str().into());
+            }
+            if let Some(u) = upload {
+                live.insert("upload_mbps".into(), u.into());
             }
             if let Some(keys) = keys {
                 let table = live
@@ -893,6 +918,10 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         "language": field("language"),
         "model": field("model"),
         "instructions": field("instructions"),
+        "encoder": field("encoder").unwrap_or("obs"),
+        "upload_mbps": live
+            .and_then(|l| l.get("upload_mbps"))
+            .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))),
         "error": error,
     });
     match crate::render::RenderBackend::from_config() {

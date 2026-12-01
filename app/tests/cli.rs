@@ -119,3 +119,51 @@ fn a_usage_error_exits_with_2() {
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-usage");
     assert_eq!(run(&home, &["status"]).status.code(), Some(2));
 }
+
+#[test]
+fn the_cli_reads_a_stream_key_from_stdin_and_never_prints_it() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-key-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let keychain = root.join("keychain");
+    fs::create_dir_all(&keychain).unwrap();
+    let key = "live-key-never-shown";
+    ok(
+        &home,
+        &[
+            "platform-set",
+            "--name",
+            "yt",
+            "--url",
+            "rtmps://a.example/live2",
+        ],
+    );
+    // No --key flag: it would land in shell history and the process list.
+    let flag = run(&home, &["platform-key-set", "--name", "yt", "--key", key]);
+    assert!(!flag.status.success());
+    let mut child = Command::new(BIN)
+        .args(["platform-key-set", "--name", "yt", "--json"])
+        .env("MOCKINGBIRD_STUDIO_HOME", &home)
+        .env("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", &keychain)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = format!("{out:?}");
+    assert!(said.contains("\\\"key\\\":true"), "{said}");
+    assert!(!said.contains(key), "{said}");
+    assert!(
+        !fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .contains(key)
+    );
+    let item = keychain.join("mockingbird-studio-stream-key/yt");
+    assert_eq!(fs::read_to_string(item).unwrap(), key);
+}
