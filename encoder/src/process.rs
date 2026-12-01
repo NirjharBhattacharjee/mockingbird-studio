@@ -22,11 +22,11 @@ use jiff::Timestamp;
 use objc2::rc::autoreleasepool;
 use serde_json::{Value, json};
 use studio_core::chat::Chat;
+use studio_core::platform::{self, Layout};
 use studio_core::{encoder, sources};
 
 use crate::Source;
 use crate::camera::Camera;
-use crate::compose;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
 use crate::record::Recording;
@@ -78,6 +78,18 @@ fn chosen() -> (sources::Chosen, String) {
     }
 }
 
+/// The layouts to encode, the recorded one first. Without a readable
+/// config.toml, or with a `[[layout]]` that isn't valid, only the built-in
+/// recorded layout, and the log says why.
+fn layouts() -> Vec<Layout> {
+    studio_core::store::read_config()
+        .and_then(|c| platform::in_use(&c))
+        .unwrap_or_else(|e| {
+            eprintln!("encoder: only the {} layout: {e}", platform::RECORDED);
+            platform::in_use(&Default::default()).expect("the built-in layouts")
+        })
+}
+
 /// The sound failed mid-way: it's dropped, said in the status, and the
 /// picture carries on.
 fn lost_sound(heard: &mut Option<(Sound, Option<Mic>)>, sources: [&mut Value; 2], e: String) {
@@ -92,12 +104,12 @@ fn lost_sound(heard: &mut Option<(Sound, Option<Mic>)>, sources: [&mut Value; 2]
 /// A flat grey that steps every picture: no capture, but a picture that
 /// changes. A tenth of the real width, so a debug build's JPEG encoder
 /// doesn't take a core.
-fn stand_in(layout: &compose::Layout, n: u64) -> Picture {
+fn stand_in(layout: &Layout, n: u64) -> Picture {
     let width = PREVIEW_WIDTH / 10;
-    let height = (layout.height * width / layout.width) & !1;
+    let height = (layout.height as usize * width / layout.width as usize) & !1;
     let grey = (n / PICTURE_EVERY * 16 % 256) as u8;
     Picture {
-        layout: layout.name,
+        layout: layout.name.clone(),
         width,
         height,
         rgba: vec![grey; width * height * 4],
@@ -108,7 +120,7 @@ fn stand_in(layout: &compose::Layout, n: u64) -> Picture {
 /// window never reads half of one. On the writer thread: the frame thread
 /// only hands the bytes over.
 fn write_picture(p: &Picture) -> Result<(), String> {
-    let path = encoder::preview_path(p.layout);
+    let path = encoder::preview_path(&p.layout);
     let tmp = path.with_extension("jpg.tmp");
     let io = |e: std::io::Error| format!("can't write {}: {e}", path.display());
     let rgb: Vec<u8> = p
@@ -176,6 +188,7 @@ fn serve() -> Result<(), String> {
         }
     };
 
+    let layouts = layouts();
     let mut feed = match mode {
         "none" => None,
         m => {
@@ -188,7 +201,7 @@ fn serve() -> Result<(), String> {
                 system["error"] = json!(e);
             }
             let window = m == "display" && chose.screen.starts_with("window:");
-            let pipeline = Pipeline::new(window)?;
+            let pipeline = Pipeline::new(layouts.clone(), window)?;
             // With a camera chosen, its kernels too, from the screen's frame.
             let with_camera = m == "display" && chose.camera.is_some();
             autoreleasepool(|_| {
@@ -260,13 +273,13 @@ fn serve() -> Result<(), String> {
             v["level"] = json!((l * 100.0).round() / 100.0);
             v
         };
-        let layouts: Vec<Value> = compose::built_in()
+        let layouts: Vec<Value> = layouts
             .iter()
             .map(|l| {
                 json!({
                     "name": l.name, "width": l.width, "height": l.height,
                     "fps": fps, "late": late,
-                    "preview": encoder::preview_path(l.name),
+                    "preview": encoder::preview_path(&l.name),
                 })
             })
             .collect();
@@ -355,8 +368,8 @@ fn serve() -> Result<(), String> {
                 None => {
                     made += 1;
                     if picture {
-                        for l in compose::built_in() {
-                            let _ = pictures.try_send(stand_in(&l, n));
+                        for l in &layouts {
+                            let _ = pictures.try_send(stand_in(l, n));
                         }
                     }
                 }

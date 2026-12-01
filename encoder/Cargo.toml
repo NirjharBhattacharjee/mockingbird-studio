@@ -32,3 +32,6 @@ studio-core = { path = "../core" }
 serde_json = "1"
 jiff = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[dev-dependencies]
+toml = "1"

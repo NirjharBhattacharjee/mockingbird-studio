@@ -229,7 +229,8 @@ fn thermal() -> (u8, &'static str) {
 fn bench(minutes: u64, test: bool) -> Result<(), String> {
     let screen = studio_core::sources::MAIN_DISPLAY;
     let source = Source::start((!test).then_some(screen), None)?;
-    let mut pipeline = Pipeline::new(false)?;
+    let both = studio_core::platform::layouts_of(&Default::default())?;
+    let mut pipeline = Pipeline::new(both, false)?;
     // The camera's rectangle is drawn from the screen too, to cost what
     // the camera will.
     autoreleasepool(|_| {
