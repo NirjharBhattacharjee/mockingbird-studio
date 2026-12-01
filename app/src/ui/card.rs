@@ -65,22 +65,28 @@ fn content(ctx: &Context) -> Option<Value> {
     stream::card(ctx)
 }
 
-/// `3:05 / 12:00`, and amber once the section runs over.
-pub fn clock(spent: i64, planned: Option<i64>) -> (String, Color32) {
+/// `3:05 / 12:00` in `calm`, and amber once the section runs over. The
+/// card and the live page's Now share it.
+pub fn clock(spent: i64, planned: Option<i64>, calm: Color32) -> (String, Color32) {
     let ms = |s: i64| format!("{}:{:02}", s / 60, s % 60);
     let of = planned.map_or(String::new(), |p| format!(" / {}", ms(p)));
     let over = planned.is_some_and(|p| spent > p);
-    let colour = if over {
-        theme::WARN
-    } else {
-        Color32::LIGHT_GRAY
-    };
+    let colour = if over { theme::WARN } else { calm };
     (format!("{}{of}", ms(spent.max(0))), colour)
 }
 
 /// Called every frame from the main window.
 pub fn show(ctx: &Context) {
     static NATIVE: AtomicBool = AtomicBool::new(false);
+    static LIVE: AtomicBool = AtomicBool::new(false);
+    // Read `[live] card` again as a stream goes live, so an agent's
+    // live_settings card=on|off counts without reopening Settings. The
+    // "card" reply resets no typed field.
+    let live = stream::live_for(ctx).is_some();
+    if live && !LIVE.swap(live, Ordering::Relaxed) {
+        settings::with(ctx, |_, b| b.quiet("live_settings", json!({}), "card"));
+    }
+    LIVE.store(live, Ordering::Relaxed);
     let Some(card) = content(ctx) else {
         // A new card is a new AppKit window, set up again.
         NATIVE.store(false, Ordering::Relaxed);
@@ -96,34 +102,34 @@ pub fn show(ctx: &Context) {
         .with_active(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_mouse_passthrough(true);
-    ctx.show_viewport_deferred(
-        ViewportId::from_hash_of("card"),
-        builder,
-        move |ctx, class| {
-            // Headless (tests), the card is a window inside the main one, and
-            // there's no AppKit window.
-            let frame = Frame::new()
-                .fill(Color32::from_black_alpha(190))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(14);
-            if class == ViewportClass::Embedded {
-                let inner = egui::vec2(SIZE[0] as f32 - 28.0, SIZE[1] as f32 - 28.0);
-                egui::Window::new(TITLE)
-                    .title_bar(false)
-                    .frame(frame)
-                    .fixed_size(inner)
-                    .anchor(egui::Align2::RIGHT_TOP, [-MARGIN as f32, MARGIN as f32])
-                    .show(ctx, |ui| body(ui, &card));
-                return;
-            }
-            CentralPanel::default()
+    let id = ViewportId::from_hash_of("card");
+    ctx.show_viewport_deferred(id, builder, move |ctx, class| {
+        // Headless (tests), the card is a window inside the main one, and
+        // there's no AppKit window.
+        let frame = Frame::new()
+            .fill(Color32::from_black_alpha(190))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(14);
+        if class == ViewportClass::Embedded {
+            let inner = egui::vec2(SIZE[0] as f32 - 28.0, SIZE[1] as f32 - 28.0);
+            egui::Window::new(TITLE)
+                .title_bar(false)
                 .frame(frame)
+                .fixed_size(inner)
+                .anchor(egui::Align2::RIGHT_TOP, [-MARGIN as f32, MARGIN as f32])
                 .show(ctx, |ui| body(ui, &card));
-            if !NATIVE.load(Ordering::Relaxed) {
-                NATIVE.store(native(ctx, mode().unwrap_or_default()), Ordering::Relaxed);
-            }
-        },
-    );
+            return;
+        }
+        CentralPanel::default()
+            .frame(frame)
+            .show(ctx, |ui| body(ui, &card));
+        if !NATIVE.load(Ordering::Relaxed) {
+            NATIVE.store(native(ctx, mode().unwrap_or_default()), Ordering::Relaxed);
+        }
+    });
+    // egui paints a deferred viewport only when asked: follow the main
+    // window's repaints, so the clock moves and native() gets its retries.
+    ctx.request_repaint_of(id);
 }
 
 fn body(ui: &mut egui::Ui, card: &Value) {
@@ -139,6 +145,7 @@ fn body(ui: &mut egui::Ui, card: &Value) {
     let (time, colour) = clock(
         card["spent"].as_i64().unwrap_or(0),
         card["planned"].as_i64(),
+        Color32::LIGHT_GRAY,
     );
     ui.horizontal(|ui| {
         ui.label(
@@ -215,13 +222,14 @@ mod tests {
 
     #[test]
     fn the_clock_turns_amber_once_over() {
+        let calm = Color32::LIGHT_GRAY;
+        assert_eq!(clock(185, Some(720), calm), ("3:05 / 12:00".into(), calm));
+        assert_eq!(clock(720, Some(720), calm).1, calm);
         assert_eq!(
-            clock(185, Some(720)),
-            ("3:05 / 12:00".into(), Color32::LIGHT_GRAY)
+            clock(721, Some(720), calm),
+            ("12:01 / 12:00".into(), theme::WARN)
         );
-        assert_eq!(clock(720, Some(720)).1, Color32::LIGHT_GRAY);
-        assert_eq!(clock(721, Some(720)), ("12:01 / 12:00".into(), theme::WARN));
         // No minutes planned: never over.
-        assert_eq!(clock(9000, None), ("150:00".into(), Color32::LIGHT_GRAY));
+        assert_eq!(clock(9000, None, calm), ("150:00".into(), calm));
     }
 }

@@ -9,6 +9,7 @@ use eframe::egui::{Button, Color32, ComboBox, Frame, Label, RichText, Sense, Tex
 use serde_json::{Value, json};
 
 use super::super::backend::Backend;
+use super::super::card;
 use super::super::keys;
 use super::super::settings;
 use super::super::theme;
@@ -431,11 +432,6 @@ pub(super) fn section(s: &State) -> Option<Value> {
     None
 }
 
-/// `12:10`.
-fn ms(s: i64) -> String {
-    format!("{}:{:02}", s / 60, s % 60)
-}
-
 /// Now and Next, as the card shows them, and Next to tick the section.
 fn now_next(s: &mut State, b: &Backend, ui: &mut Ui) {
     let Some(sec) = section(s) else { return };
@@ -446,10 +442,8 @@ fn now_next(s: &mut State, b: &Backend, ui: &mut Ui) {
         ui.label(
             RichText::new(sec["title"].as_str().unwrap_or_default()).text_style(theme::section()),
         );
-        let of = planned.map_or(String::new(), |p| format!(" / {}", ms(p)));
-        let over = planned.is_some_and(|p| spent > p);
-        let colour = if over { theme::WARN } else { theme::DIM };
-        ui.label(RichText::new(format!("{}{of}", ms(spent))).color(colour));
+        let (time, colour) = card::clock(spent, planned, theme::DIM);
+        ui.label(RichText::new(time).color(colour));
     });
     for p in sec["points"].as_array().into_iter().flatten() {
         ui.label(format!("• {}", p.as_str().unwrap_or_default()));
