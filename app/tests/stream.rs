@@ -140,7 +140,7 @@ fn plan_set_up_go_live_and_clip_three_minutes() {
     let mut h = open(obs_check_up);
     h.get_by_label("No stream planned yet");
     type_in(&mut h, "Title", "Building live");
-    press(&mut h, "+ Add an item");
+    press(&mut h, "+ Add a section");
     type_in(&mut h, "1", "Show the new build");
     press(&mut h, "Set up the stream →");
     // Set up shows OBS, the clips folder and the keys.
@@ -190,7 +190,7 @@ fn go_live_refused_beside_a_live_stream_is_said_by_the_button() {
     planned(json!([{"title": "Q&A", "minutes": 20}]));
     let mut h = open(other_live);
     until(&mut h, "the planned stream", |h| {
-        h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+        h.query_by_label("Sections").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
     });
     press(&mut h, "Set up the stream →");
     press(&mut h, "● Go live");
@@ -298,10 +298,10 @@ fn a_late_plan_reply_after_a_move_puts_no_id_on_the_wrong_item() {
     until(&mut h, "the planned stream", |h| {
         stream::with(&h.ctx, |s, _| s.view.is_object())
     });
-    press(&mut h, "+ Add an item");
+    press(&mut h, "+ Add a section");
     type_in(&mut h, "1", "A");
     // Adding the next item saves [A], which answers late.
-    press(&mut h, "+ Add an item");
+    press(&mut h, "+ Add a section");
     type_in(&mut h, "2", "B");
     h.get_all_by_label("↓").next().unwrap().click();
     h.run_steps(2);
@@ -315,12 +315,77 @@ fn a_late_plan_reply_after_a_move_puts_no_id_on_the_wrong_item() {
     });
     // A third save sends the ids the page holds now.
     type_in(&mut h, "1", "!");
-    press(&mut h, "+ Add an item");
+    press(&mut h, "+ Add a section");
     until(&mut h, "the third save", |_| plan()[0]["title"] == "B!");
     let p = plan();
     assert_eq!(p[1]["title"], "A");
     // A's first id, from the late reply, never went onto B.
     assert_ne!(p[0]["id"], 1, "{p:?}");
+}
+
+/// Types `text` into the last point field on the page.
+fn type_point(h: &mut Harness<App>, text: &str) {
+    h.get_all_by_role_and_label(Role::TextInput, "•")
+        .last()
+        .unwrap()
+        .focus();
+    h.run_steps(1);
+    h.get_all_by_role_and_label(Role::TextInput, "•")
+        .last()
+        .unwrap()
+        .type_text(text);
+    h.run_steps(1);
+}
+
+#[test]
+fn plan_sections_points_starts_and_a_ninth_point() {
+    let _one = setup();
+    planned(json!([
+        {"title": "Show the new build", "minutes": 15},
+        {"title": "Q&A"},
+        {"title": "Tease next week", "minutes": 5},
+    ]));
+    let mut h = open(obs_check_up);
+    until(&mut h, "the planned stream", |h| {
+        h.query_by_label("Sections").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    h.get_by_label("total 20 min");
+    h.get_by_label("starts 0:00");
+    // Q&A has no minutes: no start, and the one after it follows it.
+    assert!(h.query_by_label("starts 0:15").is_none());
+    h.get_by_label("after the previous one");
+    // A section with two points.
+    press(&mut h, "+ Add a section");
+    type_in(&mut h, "4", "Wrap up");
+    h.get_all_by_label("+ point").last().unwrap().click();
+    h.run_steps(2);
+    type_point(&mut h, "thank the regulars");
+    h.get_all_by_label("+ point").last().unwrap().click();
+    h.run_steps(2);
+    type_point(&mut h, "say when the next stream is");
+    // The card shows the section being typed.
+    h.get_by_label("• thank the regulars");
+    snap(&mut h, "stream-plan-points");
+    // The first two swap.
+    h.get_all_by_label("↓").next().unwrap().click();
+    h.run_steps(2);
+    until(&mut h, "both changes saved", |_| {
+        let t = toml();
+        let at = |x: &str| t.find(x).unwrap_or(usize::MAX);
+        at("Q&A") < at("Show the new build")
+            && t.contains("\"thank the regulars\"")
+            && t.contains("\"say when the next stream is\"")
+    });
+    assert!(h.query_by_label_contains("starts ").is_none());
+    assert_eq!(h.get_all_by_label("after the previous one").count(), 3);
+    // Six more fill Wrap up; a ninth is refused in plain words.
+    for _ in 0..7 {
+        h.get_all_by_label("+ point").last().unwrap().click();
+        h.run_steps(2);
+    }
+    assert_eq!(h.get_all_by_role_and_label(Role::TextInput, "•").count(), 8);
+    h.get_by_label("A section holds at most 8 points. Delete one to add another.");
+    snap(&mut h, "stream-plan-full");
 }
 
 /// Core's refusal to go live while an upload runs.
@@ -482,7 +547,8 @@ fn snapshots_stream() {
             .unwrap();
     };
     let project = planned(json!([
-        {"title": "Show the new build", "minutes": 15},
+        {"title": "Show the new build", "minutes": 15,
+         "points": ["the marker bug from last week", "demo: redo a cut"]},
         // A line of Bangla, to see whether its conjuncts join (E-S9).
         {"title": "দর্শকদের প্রশ্ন: স্ক্রিপ্ট আর ক্ষমতা", "minutes": 20},
         {"title": "Tease next week", "minutes": 5},
@@ -490,14 +556,14 @@ fn snapshots_stream() {
     // Clicks are off at 2x, so Set up is reached at 1x.
     let mut h = open(obs_live);
     until(&mut h, "the plan", |h| {
-        h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+        h.query_by_label("Sections").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
     });
     press(&mut h, "Set up the stream →");
     snap(&mut h, "stream-setup");
     drop(h);
     let mut h = open_at(obs_live, 2.0);
     until(&mut h, "the plan", |h| {
-        h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+        h.query_by_label("Sections").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
     });
     snap(&mut h, "stream-plan");
     // Clicks are off at 2x, so the stream is driven with the operations.
