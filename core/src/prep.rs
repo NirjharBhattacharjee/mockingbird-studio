@@ -3,6 +3,7 @@
 //! re-encode (D11), have mockingbird transcribe it, then submit `cuts` with a
 //! `marked` segment per video. `stream_end` queues it; `job_start` with kind
 //! `prep` runs it again after a failure, and it skips what's already there.
+//! A redo of `cuts` removes the cuts and queues it again ([`recut`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,29 @@ pub fn start(dir: PathBuf) -> Result<Job> {
         Default::default(),
         None,
     )
+}
+
+/// After a redo of `cuts`: removes each marker's cut and transcript, so the
+/// prep job makes them all again, then queues it. Answers None for a project
+/// that isn't a stream that has ended: nothing to re-cut.
+pub(crate) fn recut(dir: &Path) -> Result<Option<Job>> {
+    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    let ended = table::<Live>(&p, "live")?.is_some_and(|l| l.state == LiveState::Ended);
+    if !ended {
+        return Ok(None);
+    }
+    for m in table::<Vec<Marker>>(&p, "marker")?.unwrap_or_default() {
+        let (video, text) = cut_files(dir, m.id);
+        for f in [video, text] {
+            match fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("can't remove {}: {e}", f.display()));
+                }
+                _ => {}
+            }
+        }
+    }
+    start(dir.to_path_buf()).map(Some)
 }
 
 /// `mockingbird-studio prep <project>`, run by the runner.
@@ -230,7 +254,7 @@ fn prep(dir: &Path) -> Result<Value> {
     if live.state != LiveState::Ended {
         return Err("the stream is still live; prep runs after stream_end".into());
     }
-    if p.step(CUTS)?.state != State::Todo {
+    if !matches!(p.step(CUTS)?.state, State::Todo | State::Redo) {
         return Ok(json!({"skipped": "cuts is already submitted"}));
     }
     let rec = PathBuf::from(
