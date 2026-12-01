@@ -72,14 +72,15 @@ impl Amf {
 
     /// Reads every value in `b`. Stops at the first type it doesn't know,
     /// keeping what came before: a server's reply may end in types the
-    /// client never needs.
-    pub fn decode_all(mut b: &[u8]) -> Vec<Amf> {
+    /// client never needs. Objects nested deeper than `MAX_DEPTH` are an
+    /// error, so a hostile server can't exhaust the stack.
+    pub fn decode_all(mut b: &[u8]) -> Result<Vec<Amf>, String> {
         let mut out = Vec::new();
-        while let Some((v, rest)) = decode(b) {
+        while let Some((v, rest)) = decode(b, 0)? {
             out.push(v);
             b = rest;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -124,47 +125,51 @@ fn read_string(b: &[u8], long: bool) -> Option<(String, &[u8])> {
 
 type Properties = Vec<(String, Amf)>;
 
-fn read_properties(mut b: &[u8]) -> Option<(Properties, &[u8])> {
+/// How deep objects and arrays may nest.
+pub const MAX_DEPTH: usize = 32;
+
+/// `Ok(None)` is the end of what can be read.
+type Decoded<'a, T> = Result<Option<(T, &'a [u8])>, String>;
+
+fn read_properties(mut b: &[u8], depth: usize) -> Decoded<'_, Properties> {
+    if depth >= MAX_DEPTH {
+        return Err(format!("AMF objects nest deeper than {MAX_DEPTH}"));
+    }
     let mut p = Vec::new();
     loop {
         if b.starts_with(&[0, 0, 0x09]) {
-            return Some((p, &b[3..]));
+            return Ok(Some((p, &b[3..])));
         }
-        let (k, rest) = read_string(b, false)?;
-        let (v, rest) = decode(rest)?;
+        let Some((k, rest)) = read_string(b, false) else {
+            return Ok(None);
+        };
+        let Some((v, rest)) = decode(rest, depth + 1)? else {
+            return Ok(None);
+        };
         p.push((k, v));
         b = rest;
     }
 }
 
-fn decode(b: &[u8]) -> Option<(Amf, &[u8])> {
-    let (&t, b) = b.split_first()?;
-    Some(match t {
-        0x00 => {
-            let (n, b) = take(b, 8)?;
-            (Amf::Number(f64::from_be_bytes(n.try_into().ok()?)), b)
-        }
-        0x01 => {
-            let (v, b) = take(b, 1)?;
-            (Amf::Bool(v[0] != 0), b)
-        }
-        0x02 | 0x0C => {
-            let (s, b) = read_string(b, t == 0x0C)?;
-            (Amf::String(s), b)
-        }
-        0x03 => {
-            let (p, b) = read_properties(b)?;
-            (Amf::Object(p), b)
-        }
-        0x05 => (Amf::Null, b),
-        0x06 => (Amf::Undefined, b),
-        0x08 => {
-            let (_, b) = take(b, 4)?;
-            let (p, b) = read_properties(b)?;
-            (Amf::Array(p), b)
-        }
-        _ => return None,
-    })
+fn decode(b: &[u8], depth: usize) -> Decoded<'_, Amf> {
+    let Some((&t, b)) = b.split_first() else {
+        return Ok(None);
+    };
+    match t {
+        0x00 => Ok(
+            take(b, 8).map(|(n, b)| (Amf::Number(f64::from_be_bytes(n.try_into().unwrap())), b))
+        ),
+        0x01 => Ok(take(b, 1).map(|(v, b)| (Amf::Bool(v[0] != 0), b))),
+        0x02 | 0x0C => Ok(read_string(b, t == 0x0C).map(|(s, b)| (Amf::String(s), b))),
+        0x03 => Ok(read_properties(b, depth)?.map(|(p, b)| (Amf::Object(p), b))),
+        0x05 => Ok(Some((Amf::Null, b))),
+        0x06 => Ok(Some((Amf::Undefined, b))),
+        0x08 => match take(b, 4) {
+            Some((_, b)) => Ok(read_properties(b, depth)?.map(|(p, b)| (Amf::Array(p), b))),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// FLV's audio tag type.
@@ -302,16 +307,36 @@ mod tests {
             Amf::Array(vec![("w".into(), Amf::Number(1280.0))]),
             Amf::Undefined,
         ];
-        assert_eq!(Amf::decode_all(&encode_all(&v)), v);
+        assert_eq!(Amf::decode_all(&encode_all(&v)).unwrap(), v);
     }
 
     #[test]
     fn amf_stops_at_unknown_type_and_cut_input() {
         let mut b = encode_all(&[Amf::str("a"), Amf::Number(2.0)]);
         b.push(0x11);
-        assert_eq!(Amf::decode_all(&b).len(), 2);
+        assert_eq!(Amf::decode_all(&b).unwrap().len(), 2);
         let b = encode_all(&[Amf::str("a"), Amf::Number(2.0)]);
-        assert_eq!(Amf::decode_all(&b[..b.len() - 1]), vec![Amf::str("a")]);
+        assert_eq!(
+            Amf::decode_all(&b[..b.len() - 1]).unwrap(),
+            vec![Amf::str("a")]
+        );
+    }
+
+    #[test]
+    fn amf_refuses_deep_nesting() {
+        let mut v = Amf::Null;
+        for _ in 0..MAX_DEPTH {
+            v = Amf::Object(vec![("a".into(), v)]);
+        }
+        assert!(Amf::decode_all(&encode_all(&[v.clone()])).is_ok());
+        let deeper = Amf::Array(vec![("a".into(), v)]);
+        let e = Amf::decode_all(&encode_all(&[deeper])).unwrap_err();
+        assert!(e.contains("deeper"), "{e}");
+        // Far deeper than the stack would take, as bytes alone.
+        let b: Vec<u8> = std::iter::repeat_n([0x03, 0, 1, b'a'], 1_000_000)
+            .flatten()
+            .collect();
+        assert!(Amf::decode_all(&b).is_err());
     }
 
     #[test]
@@ -335,7 +360,7 @@ mod tests {
             sample_rate: 48000,
             stereo: true,
         });
-        let v = Amf::decode_all(&m);
+        let v = Amf::decode_all(&m).unwrap();
         assert_eq!(v[0], Amf::str("@setDataFrame"));
         assert_eq!(v[1], Amf::str("onMetaData"));
         assert_eq!(v[2].get("videocodecid"), Some(&Amf::Number(7.0)));

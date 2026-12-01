@@ -303,15 +303,13 @@ fn io_error(e: std::io::Error) -> String {
     }
 }
 
-/// The `code` and `description` of a command's info object.
-fn describe(cmd: &[Amf]) -> String {
-    let info = cmd.iter().find(|v| v.get("code").is_some());
-    let field = |k| info.and_then(|i| i.get(k)).and_then(Amf::as_str);
-    match (field("code"), field("description")) {
-        (Some(c), Some(d)) if !d.is_empty() => format!("{c} ({d})"),
-        (Some(c), _) => c.to_string(),
-        _ => "no reason given".into(),
-    }
+/// The `code` of a command's info object. Never its `description`: a
+/// server may quote the key there, whole, cut short or URL-encoded.
+fn code(cmd: &[Amf]) -> &str {
+    cmd.iter()
+        .find_map(|v| v.get("code"))
+        .and_then(Amf::as_str)
+        .unwrap_or("no reason given")
 }
 
 fn level(cmd: &[Amf]) -> Option<&str> {
@@ -425,14 +423,13 @@ impl Publisher {
         let txn = self.command(self.stream, "publish", vec![Amf::Null, s(key), s("live")])?;
         self.wait(|cmd| {
             let name = cmd.first().and_then(Amf::as_str);
-            let code = cmd.iter().find_map(|v| v.get("code")).and_then(Amf::as_str);
             let id = cmd.get(1).and_then(Amf::as_f64);
-            if name == Some("onStatus") && code == Some("NetStream.Publish.Start") {
+            if name == Some("onStatus") && code(cmd) == "NetStream.Publish.Start" {
                 Some(Ok(()))
             } else if (name == Some("onStatus") && level(cmd) == Some("error"))
                 || (name == Some("_error") && id == Some(txn))
             {
-                Some(Err(format!("refused the stream key: {}", describe(cmd))))
+                Some(Err(format!("refused the stream key: {}", code(cmd))))
             } else {
                 None
             }
@@ -494,7 +491,7 @@ impl Publisher {
             match cmd.first().and_then(Amf::as_str) {
                 Some("_result") if id == Some(txn) => Some(Ok(cmd.to_vec())),
                 Some("_error") if id == Some(txn) => {
-                    Some(Err(format!("refused the {what}: {}", describe(cmd))))
+                    Some(Err(format!("refused the {what}: {}", code(cmd))))
                 }
                 _ => None,
             }
@@ -571,8 +568,8 @@ impl Publisher {
                 pong.extend_from_slice(&p[2..6]);
                 self.write(2, USER_CONTROL, 0, 0, &pong)?;
             }
-            COMMAND => return Ok(Some(Amf::decode_all(p))),
-            COMMAND_AMF3 if !p.is_empty() => return Ok(Some(Amf::decode_all(&p[1..]))),
+            COMMAND => return Amf::decode_all(p).map(Some),
+            COMMAND_AMF3 if !p.is_empty() => return Amf::decode_all(&p[1..]).map(Some),
             _ => {}
         }
         Ok(None)
@@ -609,20 +606,15 @@ impl Publisher {
                 && cmd.first().and_then(Amf::as_str) == Some("onStatus")
                 && level(&cmd) == Some("error")
             {
-                // Only the code: a description might quote the key.
-                let code = cmd.iter().find_map(|v| v.get("code")).and_then(Amf::as_str);
-                return Err(format!(
-                    "the server stopped the stream: {}",
-                    code.unwrap_or("no reason given")
-                ));
+                return Err(format!("the server stopped the stream: {}", code(&cmd)));
             }
         }
         self.ack()
     }
 
     /// Unpublishes (deleteStream), closes the TLS session, and waits up
-    /// to 2 seconds for the server to close its side, so it reads every
-    /// byte that was sent.
+    /// to 2 seconds in all for the server to close its side, so it reads
+    /// every byte that was sent.
     pub fn close(mut self) -> Result<()> {
         self.finish().map_err(|e| format!("{}: {e}", self.platform))
     }
@@ -635,8 +627,14 @@ impl Publisher {
             s.flush().map_err(io_error)?;
         }
         let _ = self.tcp.shutdown(Shutdown::Write);
-        let _ = self.tcp.set_read_timeout(Some(Duration::from_secs(2)));
-        while self.fill(true).is_ok() {}
+        // A server that keeps sending (pings, say) never closes: stop
+        // waiting after 2 seconds all the same.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(left) = deadline.checked_duration_since(Instant::now())
+            && !left.is_zero()
+            && self.tcp.set_read_timeout(Some(left)).is_ok()
+            && self.fill(true).is_ok()
+        {}
         Ok(())
     }
 }

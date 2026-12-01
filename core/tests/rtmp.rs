@@ -22,6 +22,8 @@ struct Rules {
     refuse: bool,
     /// Drop the connection after this many audio, video or data messages.
     cut_after: Option<usize>,
+    /// After deleteStream, send pings until the client goes, never closing.
+    ping_forever: bool,
 }
 
 #[derive(Default)]
@@ -89,7 +91,7 @@ fn serve<S: Read + Write>(mut s: S, rules: Rules) -> Got {
                 rtmp::ACK => got.acks += 1,
                 rtmp::USER_CONTROL if p[..2] == [0, 7] => got.pongs += 1,
                 rtmp::COMMAND => {
-                    let cmd = Amf::decode_all(p);
+                    let cmd = Amf::decode_all(p).unwrap();
                     let txn = cmd[1].clone();
                     let result = |v: Vec<Amf>| {
                         let mut all = vec![Amf::str("_result"), txn.clone()];
@@ -122,6 +124,16 @@ fn serve<S: Read + Write>(mut s: S, rules: Rules) -> Got {
                             };
                             let v = [Amf::str("onStatus"), Amf::Number(0.0), Amf::Null, i];
                             reply(&mut s, rtmp::COMMAND, &encode_all(&v));
+                        }
+                        "deleteStream" if rules.ping_forever => {
+                            got.commands.push(cmd);
+                            let mut out = Vec::new();
+                            let ping = [0, 6, 0, 0, 0, 1];
+                            chunk_message(&mut out, 2, rtmp::USER_CONTROL, 0, 0, &ping, 128);
+                            while s.write_all(&out).and_then(|_| s.flush()).is_ok() {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            return got;
                         }
                         _ => {}
                     }
@@ -272,6 +284,21 @@ fn publishes_over_tls_with_a_certificate_made_here() {
 }
 
 #[test]
+fn close_gives_up_on_a_server_that_never_stops_sending() {
+    let (url, srv) = server(Rules {
+        ping_forever: true,
+        ..Rules::default()
+    });
+    let p = Publisher::connect("YouTube", &url, KEY).unwrap();
+    let start = Instant::now();
+    p.close().unwrap();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    let got = srv.join().unwrap();
+    assert_eq!(got.commands.last().unwrap()[0], Amf::str("deleteStream"));
+}
+
+#[test]
 fn a_refused_publish_names_the_platform_and_never_the_key() {
     let (url, srv) = server(Rules {
         refuse: true,
@@ -279,8 +306,8 @@ fn a_refused_publish_names_the_platform_and_never_the_key() {
     });
     let e = Publisher::connect("YouTube", &url, KEY).err().unwrap();
     assert!(e.starts_with("YouTube: refused the stream key"), "{e}");
-    assert!(e.contains("NetStream.Publish.BadName"), "{e}");
-    assert!(!e.contains(KEY), "{e}");
+    assert!(e.ends_with("NetStream.Publish.BadName"), "{e}");
+    assert!(!e.contains(KEY) && !e.contains("SECRET"), "{e}");
     srv.join().unwrap();
 }
 
