@@ -73,17 +73,22 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     let not_recording =
         !studio && obs.is_object() && obs["error"].is_null() && obs["recording"] != true;
     // On a line of its own: OBS's errors can be long.
-    let warning = s.warning.clone().or_else(|| {
-        let e = obs["error"]
-            .as_str()
-            .filter(|_| !studio)
-            .map(|e| format!("OBS doesn't answer: {e}"));
-        e.or_else(|| obs["warning"].as_str().map(str::to_string))
-            .or_else(|| {
-                not_recording
-                    .then(|| "OBS isn't recording. Clip marks get the clock time only.".into())
+    // With Studio's encoder, OBS has nothing to say.
+    let warning = (!studio)
+        .then(|| {
+            s.warning.clone().or_else(|| {
+                let e = obs["error"]
+                    .as_str()
+                    .map(|e| format!("OBS doesn't answer: {e}"));
+                e.or_else(|| obs["warning"].as_str().map(str::to_string))
+                    .or_else(|| {
+                        not_recording.then(|| {
+                            "OBS isn't recording. Clip marks get the clock time only.".into()
+                        })
+                    })
             })
-    });
+        })
+        .flatten();
     if let Some(w) = warning {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
@@ -130,7 +135,12 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     } else {
         tabs(s, b, &enc, ui);
     }
-    ui.add_space(16.0);
+}
+
+/// The clip buttons, Now and Next, and End stream: pinned under the page.
+pub(super) fn controls(s: &mut State, b: &Backend, ui: &mut Ui) {
+    let project = s.project();
+    ui.add_space(8.0);
     ui.columns(3, |c| {
         for (ui, m) in c.iter_mut().zip([1u64, 3, 5]) {
             let lit = s
@@ -147,7 +157,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
             }
         }
     });
-    ui.add_space(16.0);
+    ui.add_space(8.0);
     now_next(s, b, ui);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -169,6 +179,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
             );
         }
     });
+    ui.add_space(4.0);
 }
 
 /// A platform's name as people write it.
@@ -256,12 +267,13 @@ fn previews(enc: &Value, ui: &mut Ui) {
             let verb = if gets.len() > 1 { "get" } else { "gets" };
             title = format!("{title} · what {} {verb}", gets.join(" and "));
         }
-        // Height over width.
+        // Height over width, kept off zero so a frame has a width.
         let tall = (l["height"].as_f64().unwrap_or(9.0)
-            / l["width"].as_f64().unwrap_or(16.0).max(1.0)) as f32;
+            / l["width"].as_f64().unwrap_or(16.0).max(1.0))
+        .max(0.1) as f32;
         let size = if main {
-            let w = ui.available_width();
-            vec2(w, (w * tall).min(260.0))
+            let h = (ui.available_width() * tall).min(260.0);
+            vec2(h / tall, h)
         } else {
             vec2(120.0 / tall, 120.0)
         };
@@ -395,8 +407,9 @@ fn chat(s: &State, enc: &Value, ui: &mut Ui) {
 /// The section under way: `stream_status`'s `section`, or worked out from
 /// the plan when it doesn't say (OBS before M11-1).
 fn section(s: &State) -> Option<Value> {
-    if s.view["section"].is_object() {
-        return Some(s.view["section"].clone());
+    // Null: nothing is under way.
+    if let Some(sec) = s.view.get("section") {
+        return sec.is_object().then(|| sec.clone());
     }
     let plan = s.view["plan"].as_array()?;
     let mut since = s.started();
@@ -446,7 +459,7 @@ fn now_next(s: &mut State, b: &Backend, ui: &mut Ui) {
             ui.label(RichText::new("Next").color(theme::DIM));
             ui.label(next);
         }
-        if ui.button("Next").clicked() {
+        if sec["id"].is_number() && ui.button("Next").clicked() {
             let args = json!({"project": s.project(), "id": sec["id"]});
             b.send("plan_tick", args, "tick");
         }

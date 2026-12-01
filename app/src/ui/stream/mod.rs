@@ -11,7 +11,9 @@ mod setup;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, Context, Label, RichText, ScrollArea, Sense, Stroke, Ui, vec2};
+use eframe::egui::{
+    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, vec2,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -149,10 +151,19 @@ impl State {
             self.items = plan::items(&v);
             self.labels.clear();
             self.status = Value::Null;
-        } else if v.get("obs").is_none()
-            && let Some(obs) = self.view.get("obs")
-        {
-            v["obs"] = obs.clone();
+            self.chat.clear();
+            self.chat_asked = None;
+        } else {
+            // A tick's or a mark's reply doesn't say OBS's or the encoder's
+            // state. `section` isn't carried: without it Now is worked out
+            // from the plan the reply has, which is newer.
+            for k in ["obs", "encoder"] {
+                if v.get(k).is_none()
+                    && let Some(x) = self.view.get(k)
+                {
+                    v[k] = x.clone();
+                }
+            }
         }
         // A label typed here goes once core has it, or its mark is gone.
         let markers = v["markers"].as_array().cloned().unwrap_or_default();
@@ -223,6 +234,8 @@ impl State {
                         self.start_error = Some(format!("Can't go live: {}", plain(&e)));
                     }
                     "end" => self.end_refused(e),
+                    // Asked again on the next frame.
+                    "chat" => self.chat_asked = None,
                     _ => {}
                 }
                 if to == "plan" && self.resave {
@@ -378,6 +391,13 @@ pub fn live_for(ctx: &Context) -> Option<i64> {
 pub fn show(ui: &mut Ui) -> Option<Page> {
     let ctx = ui.ctx().clone();
     with(&ctx, |s, b| {
+        // The clip buttons, Now and End stream stay in view however long
+        // the lists above get.
+        if s.live() {
+            TopBottomPanel::bottom("live controls")
+                .frame(Frame::new())
+                .show_inside(ui, |ui| live::controls(s, b, ui));
+        }
         ScrollArea::vertical()
             .show(ui, |ui| {
                 steps(s, b, ui);

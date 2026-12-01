@@ -546,13 +546,44 @@ fn studio_health_line_tabs_chat_and_next() {
     assert!(h.query_by_role(Role::Link).is_none());
     // Next ticks the section under way.
     h.get_by_label("• ask what to build next");
-    // Tall enough that Next is on screen.
-    h.set_size(eframe::egui::vec2(1200.0, 1400.0));
-    h.run_steps(2);
     h.get_by_role_and_label(Role::Button, "Next").click();
     h.run_steps(2);
     until(&mut h, "the tick", |_| toml().contains("done = "));
+    // The tick's reply keeps the encoder: still Studio's layout and tab.
+    h.get_by_label("Chat 2");
+    h.get_by_label("rifat");
     fs::remove_file(home().join("live")).unwrap();
+}
+
+/// However long the plan and the marks, the clip buttons, Next and End
+/// stream stay on a 1200x900 window, with OBS and with Studio's encoder.
+#[test]
+fn end_stream_stays_in_view() {
+    for dispatch in [obs_check_up as backend::Dispatch, studio] {
+        let _one = setup();
+        let items: Vec<Value> = (1..=30)
+            .map(|i| json!({"title": format!("Item {i}"), "minutes": 5}))
+            .collect();
+        let dir = planned(json!(items));
+        ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+        for _ in 0..30 {
+            ops::dispatch("mark", &json!({"minutes": 1, "project": dir}), Via::Mcp).unwrap();
+        }
+        let mut h = open(dispatch);
+        until(&mut h, "the marks", |h| {
+            h.query_by_label("Marks 30").is_some()
+        });
+        for tab in ["Plan", "Marks 30"] {
+            press(&mut h, tab);
+            for label in ["End stream", "Clip 5 min", "Next"] {
+                let r = h.get_by_role_and_label(Role::Button, label).rect();
+                assert!(r.max.y <= 900.0, "{label} at {r:?} with {tab}");
+            }
+        }
+        // The list itself runs off the window.
+        assert!(h.get_by_label("#1").rect().min.y > 900.0);
+        fs::remove_file(home().join("live")).unwrap();
+    }
 }
 
 /// The OBS fake for the PR's images: recording and broadcasting.
