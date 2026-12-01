@@ -72,7 +72,8 @@ pub fn cut(at: f64, minutes: u64, pad: f64, length: Option<f64>, stopped: Option
     let end = length.map_or(stop, |l| l.min(stop));
     match stretch(at, minutes, pad, Some(end)) {
         None => Cut::Outside,
-        Some(s) if at > stop => Cut::Short(s),
+        // Against the file's end: it may end a little before the stop.
+        Some(s) if at > end => Cut::Short(s),
         Some(s) => Cut::Whole(s),
     }
 }
@@ -401,10 +402,23 @@ fn prep(dir: &Path) -> Result<Value> {
             )
         })
         .collect::<String>();
+    if files.is_empty() && not_cut.is_empty() {
+        return Err("no marker falls inside the recording.".into());
+    }
     if files.is_empty() {
-        return Err(format!(
-            "no marker falls inside the recording.{not_cut_line}"
-        ));
+        // Every marker came after the recording stopped: the step is done
+        // with no cut, and says why.
+        let step = store::update_project(&dir, |p| {
+            p.submit(
+                CUTS,
+                vec![],
+                Some(format!("No cuts.{not_cut_line}")),
+                Via::Cli,
+                jiff::Timestamp::now(),
+            )?;
+            Ok(json!(p.step(CUTS)?))
+        })?;
+        return Ok(json!({"step": step, "not_cut": not_cut}));
     }
     let mut v = ops::dispatch(
         "submit",
@@ -481,6 +495,11 @@ mod tests {
         assert_eq!(
             cut(1100.0, 3, 20.0, Some(998.0), stop),
             Cut::Short(s(900.0, 998.0, 920.0, 998.0).unwrap())
+        );
+        // A marker between the file's end and the stop is short too.
+        assert_eq!(
+            cut(999.0, 3, 20.0, Some(998.0), stop),
+            Cut::Short(s(799.0, 998.0, 819.0, 998.0).unwrap())
         );
         // After it: no cut, whatever the pad reaches.
         assert_eq!(cut(1100.0, 1, 20.0, Some(1000.0), stop), Cut::After);

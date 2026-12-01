@@ -402,14 +402,17 @@ fn an_unreadable_config_is_the_microphones_error() {
     wait_for("the preview to stop", 5, || lock_free(&home));
 }
 
-/// Leaves a command for the encoder, as core's `command_with` does.
+/// Leaves a command for the encoder, as core's `command_with` does:
+/// through a temp file and a rename, so it's never read half written.
 fn command(home: &Path, name: &str, body: Value) {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let path = home.join(format!("encoder/commands/{n:020}-{name}.json"));
-    fs::write(path, body.to_string()).unwrap();
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body.to_string()).unwrap();
+    fs::rename(tmp, path).unwrap();
 }
 
 fn newer_status(home: &Path) -> Value {

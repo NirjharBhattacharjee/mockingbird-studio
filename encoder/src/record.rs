@@ -4,10 +4,12 @@
 //! leaves everything but the last few seconds playable. Nothing is encoded
 //! twice: the writer passes the samples through.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -37,6 +39,8 @@ pub const RESERVE: u64 = 256 << 20;
 const PACKET: u64 = 1024;
 /// Packets held while the first keyframe is awaited: about two seconds.
 const HELD: usize = 100;
+/// Frames held while the writer is busy: two seconds.
+const QUEUED: usize = 60;
 
 /// Whether the recording must stop: under `RESERVE` free, or (debug builds,
 /// for tests) past a quota of bytes written.
@@ -147,13 +151,18 @@ impl Writer {
     }
 
     /// Appends a sample, or drops it if the writer can't take it now.
-    /// Answers whether it was dropped.
+    /// Answers whether it was dropped. Sound only: a dropped frame would
+    /// break the frames that follow it.
     fn append(&self, input: &AVAssetWriterInput, s: &CMSampleBuffer) -> Result<bool, String> {
         if !unsafe { input.isReadyForMoreMediaData() } {
             return Ok(true);
         }
+        self.put(input, s).map(|()| false)
+    }
+
+    fn put(&self, input: &AVAssetWriterInput, s: &CMSampleBuffer) -> Result<(), String> {
         if unsafe { input.appendSampleBuffer(s) } {
-            Ok(false)
+            Ok(())
         } else {
             Err(self.error())
         }
@@ -173,6 +182,59 @@ impl Writer {
             AVAssetWriterStatus::Completed => Ok(()),
             _ => Err(self.error()),
         }
+    }
+}
+
+/// A writer handed to another thread to finish. AVAssetWriter may be
+/// finished from any thread, and nothing else touches it once it's here.
+struct Finishing(Writer);
+
+// SAFETY: see above; the frame thread has given the writer up.
+unsafe impl Send for Finishing {}
+
+/// Frames on their way to the writer: held while it's busy. Past `QUEUED`,
+/// what's held is dropped and so is every frame up to the next keyframe, so
+/// no frame is written without the frames it depends on.
+struct Queue<T> {
+    held: VecDeque<T>,
+    skipping: bool,
+    dropped: u64,
+}
+
+impl<T> Queue<T> {
+    fn new() -> Queue<T> {
+        Queue {
+            held: VecDeque::new(),
+            skipping: false,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, frame: T, key: bool) {
+        if self.held.len() >= QUEUED {
+            self.dropped += self.held.len() as u64;
+            self.held.clear();
+            self.skipping = true;
+        }
+        if self.skipping && !key {
+            self.dropped += 1;
+            return;
+        }
+        self.skipping = false;
+        self.held.push_back(frame);
+    }
+
+    /// Writes what's held, oldest first, while `ready` says the writer can
+    /// take more.
+    fn drain(
+        &mut self,
+        mut ready: impl FnMut() -> bool,
+        mut write: impl FnMut(T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        while !self.held.is_empty() && ready() {
+            write(self.held.pop_front().expect("not empty"))?;
+        }
+        Ok(())
     }
 }
 
@@ -262,30 +324,52 @@ pub struct Recorder {
     last: f64,
     /// (packet number, packet) held until the first keyframe.
     held: Vec<(u64, Vec<u8>)>,
-    /// Samples the writer couldn't take in time.
-    pub dropped: u64,
+    /// Frames waiting for the writer.
+    queue: Queue<CFRetained<CMSampleBuffer>>,
+    /// Sound packets the writer couldn't take in time.
+    dropped: u64,
+}
+
+/// `recording.mov`, or for the `n`th file of a stream `recording-n.mov`.
+fn name(n: usize) -> String {
+    match n {
+        1 => FILE.into(),
+        n => format!("recording-{n}.mov"),
+    }
+}
+
+/// The first of `recording.mov`, `recording-2.mov`, … that isn't in
+/// `folder` yet: an encoder started again mid-stream writes a new file.
+fn free_path(folder: &Path) -> PathBuf {
+    (1..)
+        .map(|n| folder.join(name(n)))
+        .find(|p| !p.exists())
+        .expect("a free name")
 }
 
 impl Recorder {
     /// A recording in `folder`, with sound if `cookie` (the AAC encoder's)
-    /// is given. Refused if the folder already has one.
+    /// is given. A folder that has one already gets `recording-2.mov`, and
+    /// so on.
     pub fn new(folder: &Path, cookie: Option<&[u8]>) -> Result<Recorder, String> {
-        let path = folder.join(FILE);
         if !folder.is_dir() {
             return Err(format!("{} isn't a folder", folder.display()));
         }
-        if path.exists() {
-            return Err(format!("{} is already there", path.display()));
-        }
         Ok(Recorder {
-            path,
+            path: free_path(folder),
             audio_format: cookie.map(audio_format).transpose()?,
             writer: None,
             first: None,
             last: 0.0,
             held: vec![],
+            queue: Queue::new(),
             dropped: 0,
         })
+    }
+
+    /// Samples the writer couldn't take in time, frames and sound.
+    pub fn dropped(&self) -> u64 {
+        self.dropped + self.queue.dropped
     }
 
     /// The first frame's time on the encoder's clock, once it's written.
@@ -302,12 +386,13 @@ impl Recorder {
         std::fs::metadata(&self.path).map_or(0, |m| m.len())
     }
 
-    /// Writes one encoded frame of the main layout. Frames before the
-    /// first keyframe are skipped.
-    pub fn video(&mut self, s: &CMSampleBuffer) -> Result<(), String> {
+    /// Writes one encoded frame of the main layout, or holds it while the
+    /// writer is busy. Frames before the first keyframe are skipped.
+    pub fn video(&mut self, s: CFRetained<CMSampleBuffer>) -> Result<(), String> {
         let at = unsafe { s.presentation_time_stamp() };
+        let key = keyframe(&s);
         if self.writer.is_none() {
-            if !keyframe(s) {
+            if !key {
                 return Ok(());
             }
             let format = unsafe { s.format_description() }.ok_or("a frame with no format")?;
@@ -322,8 +407,6 @@ impl Recorder {
                 self.audio(k, &p)?;
             }
         }
-        let w = self.writer.as_ref().expect("started above");
-        self.dropped += w.append(&w.video, s)? as u64;
         let length = unsafe { s.duration() };
         let length = if length.timescale > 0 {
             seconds(length)
@@ -331,7 +414,16 @@ impl Recorder {
             0.0
         };
         self.last = self.last.max(seconds(at) + length);
-        Ok(())
+        self.queue.push(s, key);
+        self.write_held()
+    }
+
+    fn write_held(&mut self) -> Result<(), String> {
+        let Some(w) = &self.writer else { return Ok(()) };
+        self.queue.drain(
+            || unsafe { w.video.isReadyForMoreMediaData() },
+            |s| w.put(&w.video, &s),
+        )
     }
 
     /// Writes AAC packet number `k` of the encoder's sound.
@@ -361,8 +453,22 @@ impl Recorder {
 
     /// Finishes the file. A recording that never got its first keyframe
     /// leaves no file.
-    pub fn finish(self) -> Result<(), String> {
+    // ponytail: frames the writer still can't take at the end are dropped,
+    // two seconds at most.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.write_held()?;
         self.writer.map_or(Ok(()), Writer::finish)
+    }
+
+    /// Finishes the file on a thread of its own, so the frame loop doesn't
+    /// wait the seconds a writer can take.
+    pub fn finish_later(mut self) -> JoinHandle<Result<(), String>> {
+        let held = self.write_held();
+        let writer = self.writer.take().map(Finishing);
+        std::thread::spawn(move || {
+            let done = writer.map_or(Ok(()), |w| w.0.finish());
+            held.and(done)
+        })
     }
 }
 
@@ -374,12 +480,16 @@ pub struct Recording {
     rec: Option<Recorder>,
     /// The clock time of frame 0 of the encoder's clock.
     clock: Timestamp,
+    /// The clock time of the `record` command.
+    began: Timestamp,
     zero: Option<Timestamp>,
     seconds: f64,
     bytes: u64,
     dropped: u64,
     /// When and why it stopped before the stream ended.
     stopped: Option<(Timestamp, String)>,
+    /// The file being finished after an early stop.
+    finishing: Option<JoinHandle<Result<(), String>>>,
     quota: Option<u64>,
 }
 
@@ -397,11 +507,13 @@ impl Recording {
             path: rec.path.clone(),
             rec: Some(rec),
             clock,
+            began: Timestamp::now(),
             zero: None,
             seconds: 0.0,
             bytes: 0,
             dropped: 0,
             stopped: None,
+            finishing: None,
             quota: quota(),
         })
     }
@@ -409,7 +521,7 @@ impl Recording {
     /// Writes frames of the main layout; a failure stops the recording.
     pub fn video(&mut self, frames: Vec<CFRetained<CMSampleBuffer>>) {
         let Some(rec) = &mut self.rec else { return };
-        let r = frames.iter().try_for_each(|s| rec.video(s));
+        let r = frames.into_iter().try_for_each(|s| rec.video(s));
         if self.zero.is_none()
             && let Some(first) = rec.first()
         {
@@ -427,11 +539,20 @@ impl Recording {
         }
     }
 
+    /// Whether the file is still being written.
+    pub fn writing(&self) -> bool {
+        self.rec.is_some()
+    }
+
     /// Once a second: the length and size, and a clean stop before the
-    /// disk fills.
+    /// disk fills. Notes the end of a file finished after an early stop.
     pub fn check(&mut self) {
+        if self.finishing.as_ref().is_some_and(|h| h.is_finished()) {
+            // Said in the log; the stop is already in the status.
+            let _ = self.finished();
+        }
         let Some(rec) = &self.rec else { return };
-        (self.seconds, self.bytes, self.dropped) = (rec.seconds(), rec.bytes(), rec.dropped);
+        (self.seconds, self.bytes, self.dropped) = (rec.seconds(), rec.bytes(), rec.dropped());
         let free = free(&self.folder).unwrap_or(u64::MAX);
         if too_full(free, self.bytes, self.quota) {
             let why = format!(
@@ -447,24 +568,43 @@ impl Recording {
 
     /// Stops the recording before the stream ends, and writes when and why
     /// to the stream's `[live]`. The encoder carries on.
+    /// The file is finished on its own thread; `check` notes when.
     fn stop_early(&mut self, why: String) {
         eprintln!("encoder: the recording stops: {why}");
-        if let Err(e) = self.finish() {
-            eprintln!("encoder: {e}");
+        if let Some(rec) = self.rec.take() {
+            (self.seconds, self.dropped) = (rec.seconds(), rec.dropped());
+            self.finishing = Some(rec.finish_later());
         }
-        let at = self.zero.unwrap_or(self.clock) + SignedDuration::from_secs_f64(self.seconds);
+        // With no frame written, the stop is the record command's time.
+        let at = self.zero.unwrap_or(self.began) + SignedDuration::from_secs_f64(self.seconds);
         if let Err(e) = studio_core::live::recording_stopped(&self.folder, at, &why) {
             eprintln!("encoder: can't write the stop to the stream's [live]: {e}");
         }
         self.stopped = Some((at, why));
     }
 
-    /// Finishes the file, if it's still being written.
-    pub fn finish(&mut self) -> Result<(), String> {
-        let Some(rec) = self.rec.take() else {
+    /// The early stop's file is finished: its size, and its error if any.
+    fn finished(&mut self) -> Result<(), String> {
+        let Some(h) = self.finishing.take() else {
             return Ok(());
         };
-        (self.seconds, self.dropped) = (rec.seconds(), rec.dropped);
+        let done = h
+            .join()
+            .unwrap_or_else(|_| Err("finishing the recording panicked".into()));
+        if let Err(e) = &done {
+            eprintln!("encoder: {e}");
+        }
+        self.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        done
+    }
+
+    /// Finishes the file, if it's still being written, or waits for an
+    /// early stop's to be finished.
+    pub fn finish(&mut self) -> Result<(), String> {
+        let Some(rec) = self.rec.take() else {
+            return self.finished();
+        };
+        (self.seconds, self.dropped) = (rec.seconds(), rec.dropped());
         let done = rec.finish();
         self.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         done
@@ -498,5 +638,62 @@ mod tests {
         // A test's quota stands in for the disk.
         assert!(!too_full(RESERVE * 4, 999, Some(1000)));
         assert!(too_full(RESERVE * 4, 1000, Some(1000)));
+    }
+
+    /// The gateway's review of #187: a frame the writer can't take yet is
+    /// held, not dropped; past the queue, every frame up to the next
+    /// keyframe goes, so nothing is written without its keyframe.
+    #[test]
+    fn a_busy_writer_loses_no_frame_a_later_one_needs() {
+        let mut q = Queue::new();
+        let mut written = vec![];
+        let write = |ready: bool, q: &mut Queue<u32>, written: &mut Vec<u32>| {
+            q.drain(
+                || ready,
+                |f| {
+                    written.push(f);
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        // Busy for three frames, then ready: all four go, in order.
+        for f in 0..3 {
+            q.push(f, f == 0);
+            write(false, &mut q, &mut written);
+        }
+        q.push(3, false);
+        write(true, &mut q, &mut written);
+        assert_eq!(written, [0, 1, 2, 3]);
+        assert_eq!(q.dropped, 0);
+
+        // Busy past the queue: what's held goes, and so does every frame
+        // until the next keyframe.
+        written.clear();
+        for f in 4..(4 + QUEUED as u32) {
+            q.push(f, false);
+        }
+        q.push(70, false);
+        q.push(71, false);
+        q.push(90, true);
+        q.push(91, false);
+        write(true, &mut q, &mut written);
+        assert_eq!(written, [90, 91]);
+        assert_eq!(q.dropped, QUEUED as u64 + 2);
+    }
+
+    /// The gateway's review of #187: an encoder started again mid-stream
+    /// writes `recording-2.mov`, never over the first.
+    #[test]
+    fn a_second_recording_gets_a_name_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("record-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir), dir.join("recording.mov"));
+        std::fs::write(dir.join("recording.mov"), "").unwrap();
+        assert_eq!(free_path(&dir), dir.join("recording-2.mov"));
+        std::fs::write(dir.join("recording-2.mov"), "").unwrap();
+        assert_eq!(free_path(&dir), dir.join("recording-3.mov"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

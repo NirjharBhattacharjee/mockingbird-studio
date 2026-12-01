@@ -315,8 +315,14 @@ fn serve() -> Result<(), String> {
                         }
                         pics.into_iter().for_each(|p| drop(pictures.try_send(p)));
                     }
-                    if let Some(r) = &mut recording {
+                    if let Some(r) = &mut recording
+                        && r.writing()
+                    {
                         r.video(pipeline.encoders[0].take());
+                        if !r.writing() {
+                            // Stopped early: nothing more to keep.
+                            pipeline.encoders[0].keep(false);
+                        }
                     }
                     Ok(())
                 })?,
@@ -356,26 +362,25 @@ fn serve() -> Result<(), String> {
                     "record" => {
                         let folder = body["folder"].as_str().unwrap_or_default();
                         let cookie = heard.as_ref().map(|(s, _)| s.aac.cookie());
-                        match &feed {
-                            // Nothing is captured, so nothing is recorded.
-                            None => state = "live",
-                            Some((_, pipeline)) => {
-                                match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
-                                    Ok(r) => {
-                                        pipeline.encoders[0].keep(true);
-                                        recording = Some(r);
-                                        record_error = None;
-                                        state = "live";
-                                    }
-                                    Err(e) => {
-                                        eprintln!("encoder: can't record: {e}");
-                                        record_error = Some(e);
-                                    }
+                        // Live either way: a recording that can't start is
+                        // said in the status, and the stream goes on.
+                        state = "live";
+                        // Nothing captured means nothing recorded.
+                        if let Some((_, pipeline)) = &feed {
+                            match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
+                                Ok(r) => {
+                                    pipeline.encoders[0].keep(true);
+                                    recording = Some(r);
+                                    record_error = None;
+                                    eprintln!("encoder: live, recording into {folder}");
+                                }
+                                Err(e) => {
+                                    eprintln!("encoder: live, but can't record: {e}");
+                                    record_error = Some(e);
                                 }
                             }
-                        }
-                        if state == "live" {
-                            eprintln!("encoder: live, recording into {folder}");
+                        } else {
+                            eprintln!("encoder: live, with nothing captured to record");
                         }
                     }
                     "stop" => stop = true,
@@ -407,6 +412,11 @@ fn serve() -> Result<(), String> {
             }
             if let Some(r) = &mut recording {
                 r.check();
+                if !r.writing()
+                    && let Some((_, pipeline)) = &feed
+                {
+                    pipeline.encoders[0].keep(false);
+                }
             }
             if let Err(e) = encoder::write_status(status(
                 state,
