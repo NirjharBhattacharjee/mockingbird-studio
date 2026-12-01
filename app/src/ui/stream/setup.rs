@@ -47,6 +47,10 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
     let new = s.view.is_null();
     settings::group(ui, "OBS", |ui| {
         ui.label(RichText::new(format!("● {word}")).color(colour));
+        if live["card"] == true {
+            let text = RichText::new(super::super::card::WARNING).color(theme::WARN);
+            ui.add(Label::new(text).wrap());
+        }
     });
     settings::group(ui, "Clips folder", |ui| {
         if new {

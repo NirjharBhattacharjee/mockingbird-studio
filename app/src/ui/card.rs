@@ -1,51 +1,91 @@
-//! The plan card's window (E-S5 spike): no title bar, translucent, top
-//! right, above full-screen windows, on every Space, transparent to the
-//! mouse, with its sharing type set to none. It shows sample text. Until
-//! M11-2 it shows only in a debug build with `MOCKINGBIRD_STUDIO_CARD` set:
-//! `1` shows it. Add `minimise` to minimise the main window, `hide` to hide
-//! the app, and `shared` to leave the sharing type alone (the control): for
-//! example `shared,hide`. `tests/card.rs` captures the screen in each case.
+//! The plan card (M11-2): a second window with no title bar, translucent,
+//! top right, above full-screen windows, on every Space, transparent to the
+//! mouse, with its sharing type set to none. While a stream is live and
+//! `[live] card` is on, it shows `stream_status`'s `section` and the agent's
+//! latest suggestion. `live_settings` says whether it's on: unset, it's on
+//! with Studio's encoder and off with OBS (docs/ENCODER.md).
+//!
+//! In a debug build `MOCKINGBIRD_STUDIO_CARD` shows it with sample text,
+//! live or not, for `tests/card.rs`: `1` shows it. Add `minimise` to
+//! minimise the main window, `hide` to hide the app, and `shared` to leave
+//! the sharing type alone (the control): for example `shared,hide`.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{
     self, CentralPanel, Color32, Context, CornerRadius, Frame, RichText, ViewportBuilder,
-    ViewportCommand, ViewportId, WindowLevel,
+    ViewportClass, ViewportCommand, ViewportId, WindowLevel,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
+use serde_json::{Value, json};
+
+use super::{settings, stream, theme};
 
 const TITLE: &str = "mockingbird studio plan card";
-const SIZE: [f64; 2] = [360.0, 150.0];
+const SIZE: [f64; 2] = [360.0, 240.0];
 const MARGIN: f64 = 24.0;
-/// The stripe tests/card.rs looks for in a capture.
+/// The stripe tests/card.rs looks for in a capture, drawn in the debug
+/// mode only.
 pub const MARKER: Color32 = Color32::from_rgb(255, 0, 255);
 
-/// Whether the card will show, so the main window is made transparent too.
-pub fn wanted() -> bool {
-    mode().is_some()
-}
+/// Said before the card is turned on with OBS as the encoder, and by Set up
+/// while it's on.
+pub const WARNING: &str = "Viewers may see the card: OBS captures the screen in a way that can't leave it out. Look at OBS's preview before you go live.";
 
 /// What `MOCKINGBIRD_STUDIO_CARD` asks for, in a debug build only.
-fn mode() -> Option<String> {
-    if !cfg!(debug_assertions) {
+fn mode() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("MOCKINGBIRD_STUDIO_CARD")
+            .ok()
+            .filter(|m| cfg!(debug_assertions) && !m.is_empty())
+    })
+    .as_deref()
+}
+
+/// What the card shows: `section`'s fields and `suggestion`. None when
+/// there's no card.
+fn content(ctx: &Context) -> Option<Value> {
+    if mode().is_some() {
+        return Some(json!({
+            "title": "Intro",
+            "points": ["Say what we're building", "Show yesterday's bug"],
+            "spent": 180,
+            "planned": 720,
+            "next": "The fix",
+        }));
+    }
+    if !settings::with(ctx, |s, _| s.live["card"] == true) {
         return None;
     }
-    std::env::var("MOCKINGBIRD_STUDIO_CARD")
-        .ok()
-        .filter(|m| !m.is_empty())
+    stream::card(ctx)
+}
+
+/// `3:05 / 12:00`, and amber once the section runs over.
+pub fn clock(spent: i64, planned: Option<i64>) -> (String, Color32) {
+    let ms = |s: i64| format!("{}:{:02}", s / 60, s % 60);
+    let of = planned.map_or(String::new(), |p| format!(" / {}", ms(p)));
+    let over = planned.is_some_and(|p| spent > p);
+    let colour = if over {
+        theme::WARN
+    } else {
+        Color32::LIGHT_GRAY
+    };
+    (format!("{}{of}", ms(spent.max(0))), colour)
 }
 
 /// Called every frame from the main window.
 pub fn show(ctx: &Context) {
-    let Some(mode) = mode() else { return };
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    // Hiding goes through AppKit once the card is up (see `native`).
-    if mode.contains("minimise") && !ONCE.swap(true, Ordering::Relaxed) {
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-    }
+    static NATIVE: AtomicBool = AtomicBool::new(false);
+    let Some(card) = content(ctx) else {
+        // A new card is a new AppKit window, set up again.
+        NATIVE.store(false, Ordering::Relaxed);
+        return;
+    };
     let builder = ViewportBuilder::default()
         .with_title(TITLE)
         .with_inner_size([SIZE[0] as f32, SIZE[1] as f32])
@@ -56,42 +96,77 @@ pub fn show(ctx: &Context) {
         .with_active(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_mouse_passthrough(true);
-    ctx.show_viewport_deferred(ViewportId::from_hash_of("card"), builder, move |ctx, _| {
-        CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_black_alpha(190))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(14),
-            )
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(SIZE[0] as f32, 10.0)),
-                    0.0,
-                    MARKER,
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Intro · 3 of 12 min")
-                        .color(Color32::WHITE)
-                        .strong(),
-                );
-                ui.label(RichText::new("• Say what we're building").color(Color32::WHITE));
-                ui.label(RichText::new("• Show yesterday's bug").color(Color32::WHITE));
-                ui.label(RichText::new("Next: The fix").color(Color32::LIGHT_GRAY));
-            });
-        native(&mode);
+    ctx.show_viewport_deferred(
+        ViewportId::from_hash_of("card"),
+        builder,
+        move |ctx, class| {
+            // Headless (tests), the card is a window inside the main one, and
+            // there's no AppKit window.
+            let frame = Frame::new()
+                .fill(Color32::from_black_alpha(190))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(14);
+            if class == ViewportClass::Embedded {
+                let inner = egui::vec2(SIZE[0] as f32 - 28.0, SIZE[1] as f32 - 28.0);
+                egui::Window::new(TITLE)
+                    .title_bar(false)
+                    .frame(frame)
+                    .fixed_size(inner)
+                    .anchor(egui::Align2::RIGHT_TOP, [-MARGIN as f32, MARGIN as f32])
+                    .show(ctx, |ui| body(ui, &card));
+                return;
+            }
+            CentralPanel::default()
+                .frame(frame)
+                .show(ctx, |ui| body(ui, &card));
+            if !NATIVE.load(Ordering::Relaxed) {
+                NATIVE.store(native(ctx, mode().unwrap_or_default()), Ordering::Relaxed);
+            }
+        },
+    );
+}
+
+fn body(ui: &mut egui::Ui, card: &Value) {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if mode().is_some() {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(SIZE[0] as f32, 10.0)),
+            0.0,
+            MARKER,
+        );
+        ui.add_space(8.0);
+    }
+    let (time, colour) = clock(
+        card["spent"].as_i64().unwrap_or(0),
+        card["planned"].as_i64(),
+    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(text(&card["title"]))
+                .color(Color32::WHITE)
+                .strong(),
+        );
+        ui.label(RichText::new(time).color(colour));
     });
+    for p in card["points"].as_array().into_iter().flatten() {
+        ui.label(RichText::new(format!("• {}", text(p))).color(Color32::WHITE));
+    }
+    if card["next"].is_string() {
+        let next = format!("Next: {}", text(&card["next"]));
+        ui.label(RichText::new(next).color(Color32::LIGHT_GRAY));
+    }
+    if card["suggestion"].is_string() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(text(&card["suggestion"])).color(theme::ACCENT));
+    }
 }
 
 /// What egui can't say: sharing type none, a level above full-screen
-/// windows, every Space, no hiding with the app. Done once, when AppKit
-/// has the window.
-fn native(mode: &str) {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.load(Ordering::Relaxed) {
-        return;
-    }
+/// windows, every Space, no hiding with the app. Done once per card, when
+/// AppKit has the window: false until then. The debug mode's minimise and
+/// hide follow.
+fn native(ctx: &Context, mode: &str) -> bool {
+    let mut found = false;
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let windows: Retained<NSArray<AnyObject>> = msg_send![app, windows];
@@ -100,6 +175,7 @@ fn native(mode: &str) {
             if title.to_string() != TITLE {
                 continue;
             }
+            found = true;
             if !mode.contains("shared") {
                 // NSWindowSharingNone.
                 let _: () = msg_send![&*window, setSharingType: 0usize];
@@ -122,10 +198,30 @@ fn native(mode: &str) {
                 );
                 let _: () = msg_send![&*window, setFrameOrigin: origin];
             }
-            DONE.store(true, Ordering::Relaxed);
+            if mode.contains("minimise") {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(true));
+            }
             if mode.contains("hide") {
                 let _: () = msg_send![app, hide: std::ptr::null::<AnyObject>()];
             }
         }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_turns_amber_once_over() {
+        assert_eq!(
+            clock(185, Some(720)),
+            ("3:05 / 12:00".into(), Color32::LIGHT_GRAY)
+        );
+        assert_eq!(clock(720, Some(720)).1, Color32::LIGHT_GRAY);
+        assert_eq!(clock(721, Some(720)), ("12:01 / 12:00".into(), theme::WARN));
+        // No minutes planned: never over.
+        assert_eq!(clock(9000, None), ("150:00".into(), Color32::LIGHT_GRAY));
     }
 }

@@ -1,8 +1,9 @@
-//! E-S5: is the plan card in a capture of the screen? Opens the window with
-//! the card (src/ui/card.rs), captures the main display three ways and
-//! looks for the card's magenta stripe in the top right. The pictures go to
-//! target/card/. Needs Screen Recording for the terminal and a screen
-//! someone can spare for a few seconds, so it's ignored:
+//! The plan card (src/ui/card.rs). Headless: what it shows, and when it
+//! doesn't show. Ignored, E-S5's check: is the card in a capture of the
+//! screen? It opens the window with the card, captures the main display
+//! three ways and looks for the card's magenta stripe in the top right. The
+//! pictures go to target/card/. It needs Screen Recording for the terminal
+//! and a screen someone can spare for a few seconds:
 //! `cargo test --test card -- --ignored --nocapture`.
 
 use std::path::{Path, PathBuf};
@@ -11,7 +12,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use block2::RcBlock;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use image::RgbaImage;
+use mockingbird_studio::ui::App;
+use mockingbird_studio::ui::backend::Dispatch;
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
@@ -20,6 +25,111 @@ use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
+use serde_json::{Value, json};
+
+/// A live stream with its section, as `stream_status` says it.
+fn live(name: &str, _: &Value) -> Result<Value, String> {
+    reply(name, true, json!(true))
+}
+
+fn reply(name: &str, live: bool, card: Value) -> Result<Value, String> {
+    Ok(match name {
+        "stream_status" => json!({
+            "project": "/streams/s",
+            "live": {"state": if live { "live" } else { "ended" }, "started": "2026-12-02T10:00:00Z"},
+            "plan": [],
+            "section": {
+                "id": 1,
+                "title": "Intro",
+                "points": ["Say what we're building"],
+                "spent": 185,
+                "planned": 720,
+                "next": "The fix",
+            },
+            "suggestions": [{"text": "old"}, {"text": "Show the bug now"}],
+        }),
+        "live_settings" => json!({
+            "folder": "/streams",
+            "keys": {"1": "Ctrl+Alt+1", "3": "Ctrl+Alt+3", "5": "Ctrl+Alt+5"},
+            "encoder": "obs",
+            "card": card,
+        }),
+        _ => json!({}),
+    })
+}
+
+fn card_shown(dispatch: Dispatch) -> bool {
+    let mut h = Harness::builder()
+        .with_size([1200.0, 800.0])
+        .build_eframe(move |cc| {
+            // The card's window drawn inside the main one, where kittest
+            // sees it.
+            cc.egui_ctx.set_embed_viewports(true);
+            App::new(&cc.egui_ctx, dispatch)
+        });
+    // Replies come back on other threads: a few frames for the poll, the
+    // live stream's own status and the settings.
+    for _ in 0..50 {
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(10));
+        if h.query_by_label("Next: The fix").is_some() {
+            // The Live page says the section too: the card is the second.
+            for text in ["Intro", "3:05 / 12:00", "• Say what we're building"] {
+                assert_eq!(h.query_all_by_label(text).count(), 2, "{text}");
+            }
+            h.get_by_label("Show the bug now");
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn the_card_shows_the_section_and_the_latest_suggestion() {
+    assert!(card_shown(live));
+}
+
+/// The card for the PR, at 2x, into `target/snapshots/`. Not run in CI.
+#[cfg(feature = "snapshots")]
+#[test]
+fn snapshot() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let over = |n: &str, _: &Value| {
+        let mut v = reply(n, true, json!(true))?;
+        if n == "stream_status" {
+            v["section"]["spent"] = json!(790);
+        }
+        Ok(v)
+    };
+    for (name, dispatch) in [("card", live as Dispatch), ("card-over", over)] {
+        let mut h = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .with_pixels_per_point(2.0)
+            .build_eframe(move |cc| {
+                cc.egui_ctx.set_embed_viewports(true);
+                App::new(&cc.egui_ctx, dispatch)
+            });
+        for _ in 0..50 {
+            h.run_steps(2);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.render()
+            .unwrap()
+            .save(out.join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+#[test]
+fn no_card_when_no_stream_is_live() {
+    assert!(!card_shown(|n, _| reply(n, false, json!(true))));
+}
+
+#[test]
+fn no_card_with_the_switch_off() {
+    assert!(!card_shown(|n, _| reply(n, true, json!(false))));
+}
 
 #[test]
 #[ignore = "opens a window and captures the screen"]
@@ -81,6 +191,7 @@ fn the_card_in_each_capture() {
         let card = if *card { "IN the picture" } else { "not in it" };
         println!("{how}: card {card}");
     }
+    // Only these three decide; the rest are reported for the owner.
     let seen = |i: usize| report[i].1;
     assert!(!seen(0), "the card is in Studio's own capture");
     assert!(
@@ -139,7 +250,8 @@ fn seen(img: &RgbaImage, out: &Path, name: &str) -> bool {
             p[0] > 200 && p[1] < 80 && p[2] > 200
         })
         .count();
-    // The stripe is 360 by 10 points.
+    // The stripe is 10 points high and about 330 wide inside the card's
+    // margin: over 3000 pixels at 1x.
     magenta > 1000
 }
 
