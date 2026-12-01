@@ -530,7 +530,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_status",
-        help: "A stream's state, how long it has run, its plan, its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer.",
+        help: "A stream's state, how long it has run, its plan with each section's planned start (starts, in seconds), the current section while live (section: id, title, points, spent and planned seconds, next title; null once every section is ticked), its markers and the latest suggestions. With no project, the live stream; says so when the live file names a project that has gone. While live, obs says whether OBS is recording and broadcasting; once OBS has stopped both and its file is found, the stream ends and the prep job is queued. Never ends it when OBS doesn't answer.",
         args: &[opt(
             "project",
             Text,
