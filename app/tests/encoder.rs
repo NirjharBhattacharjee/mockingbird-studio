@@ -1079,3 +1079,121 @@ fn chat_asks_google_nothing_without_a_youtube_output() {
         fs::remove_dir_all(&home).unwrap();
     }
 }
+
+/// How late each tick sounds against where it shows, in seconds, over the
+/// `secs` seconds of `file` from `from`: positive is sound behind picture.
+/// The picture's tick is the first frame whose white square is lit (the
+/// test source's, a pixel inside it); the sound's is where the 1 kHz burst
+/// ends the silence. Both are the file's own times.
+fn tick_offsets(file: &Path, from: f64, secs: f64) -> Vec<f64> {
+    let ffmpeg = |filter: [&str; 3]| {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "info",
+                "-nostats",
+                "-copyts",
+                "-ss",
+                &from.to_string(),
+            ])
+            .args(["-t", &secs.to_string(), "-i"])
+            .arg(file)
+            .args(filter)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let field = |line: &str, key: &str| {
+        let rest = &line[line.find(key).unwrap() + key.len()..];
+        rest.trim_start_matches([' ', '['])
+            .split([' ', ']'])
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let mut was_lit = true;
+    let mut shown = vec![];
+    for line in ffmpeg(["-an", "-vf", "crop=2:2:120:120,showinfo"])
+        .lines()
+        .filter(|l| l.contains("pts_time:"))
+    {
+        let lit = field(line, "mean:").parse::<f64>().unwrap() > 220.0;
+        if lit && !was_lit {
+            shown.push(field(line, "pts_time:").parse::<f64>().unwrap());
+        }
+        was_lit = lit;
+    }
+    let heard: Vec<f64> = ffmpeg(["-vn", "-af", "silencedetect=n=-30dB:d=0.5"])
+        .lines()
+        .filter(|l| l.contains("silence_end:"))
+        .map(|l| field(l, "silence_end:").parse().unwrap())
+        .collect();
+    shown
+        .iter()
+        .filter_map(|s| heard.iter().map(|h| h - s).find(|d| d.abs() < 0.4))
+        .collect()
+}
+
+/// Issue #149 (E-S6): the test source recorded for two hours
+/// (`MOCKINGBIRD_STUDIO_DRIFT_SECONDS` shortens it), then how late the
+/// tick sounds against where it shows, over the minute after the first two
+/// seconds and the minute before the last two. Sound is behind picture by
+/// the AAC priming (44 ms) until the recording trims it, so both ends are
+/// printed as they are and with that taken off. The budget is 40 ms at
+/// each end, after the priming; the test fails only when the two ends
+/// differ by more than that, because the offset itself is a finding to
+/// report, not a bug this spike fixes.
+#[test]
+#[ignore]
+fn sound_and_picture_stay_together_over_two_hours() {
+    const PRIMING: f64 = 2112.0 / 48000.0;
+    let secs: f64 =
+        std::env::var("MOCKINGBIRD_STUDIO_DRIFT_SECONDS").map_or(7200.0, |s| s.parse().unwrap());
+    let home = home("drift");
+    let _cleanup = Cleanup(home.clone());
+    let folder = record_test_source(&home, secs, &[]);
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 60, || lock_free(&home));
+    let file = folder.join("recording.mov");
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+        .trim()
+        .parse()
+        .unwrap();
+    eprintln!("recorded {length:.3} s of {secs}");
+    // The median, so one tick the filter caught early doesn't move it.
+    let mean = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let mut at = vec![];
+    for (name, from) in [("start", 2.0), ("end", length - 62.0)] {
+        let v = tick_offsets(&file, from, 60.0);
+        assert!(v.len() >= 50, "{name}: only {} ticks matched", v.len());
+        let (lo, hi) = v
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &d| (l.min(d), h.max(d)));
+        eprintln!(
+            "{name}: {} ticks from {from:.0} s, sound is a median {:.1} ms behind (min {:.1}, max {:.1}); {:.1} ms with the priming taken off",
+            v.len(),
+            mean(&v) * 1e3,
+            lo * 1e3,
+            hi * 1e3,
+            (mean(&v) - PRIMING) * 1e3,
+        );
+        at.push(mean(&v));
+    }
+    let drift = at[1] - at[0];
+    eprintln!("drift over {length:.0} s: {:.1} ms", drift * 1e3);
+    for (name, a) in ["start", "end"].iter().zip(&at) {
+        let over = (a - PRIMING).abs() > 0.040;
+        eprintln!(
+            "{name}: {} the 40 ms budget",
+            if over { "OVER" } else { "within" }
+        );
+    }
+    assert!(drift.abs() < 0.040, "drifted {:.1} ms", drift * 1e3);
+    fs::remove_dir_all(&home).unwrap();
+}
