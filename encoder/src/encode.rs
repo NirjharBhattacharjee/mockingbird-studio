@@ -1,5 +1,6 @@
 //! One VideoToolbox H.264 session per layout: hardware, real time, no
-//! B-frames, a keyframe every 2 seconds. What comes out is counted, and
+//! B-frames, a keyframe every 2 seconds, and one on demand when an output
+//! connects. What comes out is counted, and
 //! kept for the recording when asked (`keep`); otherwise thrown away.
 
 use std::ffi::c_void;
@@ -19,7 +20,8 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ExpectedFrameRate,
     kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_RealTime, kVTProfileLevel_H264_High_AutoLevel,
+    kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    kVTProfileLevel_H264_High_AutoLevel,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
@@ -57,6 +59,8 @@ pub struct Encoder {
     pool: CFRetained<CVPixelBufferPool>,
     /// Boxed so the callback's pointer stays put.
     out: Box<Out>,
+    /// The next frame is to be a keyframe.
+    key_next: AtomicBool,
 }
 
 unsafe extern "C-unwind" fn on_frame(
@@ -157,7 +161,12 @@ impl Encoder {
         }
         let pool =
             unsafe { session.pixel_buffer_pool() }.ok_or("the session has no pixel buffer pool")?;
-        Ok(Encoder { session, pool, out })
+        Ok(Encoder {
+            session,
+            pool,
+            out,
+            key_next: AtomicBool::new(false),
+        })
     }
 
     /// A buffer from the session's own pool, so the encoder takes it without a copy.
@@ -172,14 +181,25 @@ impl Encoder {
             .ok_or(format!("no pixel buffer ({status})"))
     }
 
+    /// Makes the next frame handed over a keyframe.
+    pub fn key_next(&self) {
+        self.key_next.store(true, Ordering::Relaxed);
+    }
+
     /// Hands frame `n` (on the 30 fps clock) to the encoder.
     pub fn encode(&self, buffer: &CVPixelBuffer, n: u64) -> Result<(), String> {
+        let key = self.key_next.swap(false, Ordering::Relaxed).then(|| {
+            CFDictionary::<CFString, CFType>::from_slices(
+                &[unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }],
+                &[CFBoolean::new(true).as_ref()],
+            )
+        });
         let status = unsafe {
             self.session.encode_frame(
                 buffer,
                 CMTime::new(n as i64, FPS),
                 CMTime::new(1, FPS),
-                None,
+                key.as_ref().map(|k| k.as_opaque()),
                 null_mut(),
                 null_mut(),
             )

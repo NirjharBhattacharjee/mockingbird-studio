@@ -1,0 +1,247 @@
+//! Issue #154: the outputs against the test ingest on 127.0.0.1. A stream
+//! is fed in real time: a frame every 33 ms, a keyframe every 2 seconds or
+//! when an output asks, and a sound packet with each frame.
+
+mod ingest;
+
+use std::fs;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ingest::{Rules, ingest, of};
+use studio_core::flv::{self, Metadata};
+use studio_core::output::{self, Output, Packet, Target};
+
+const A: &str = "key-A-SECRET";
+const B: &str = "key-B-SECRET";
+
+fn target(url: &str, platform: &str, key: &str) -> Target {
+    Target {
+        platform: platform.into(),
+        url: url.into(),
+        key: key.into(),
+        layout: "horizontal".into(),
+        chat: false,
+    }
+}
+
+fn head() -> Vec<Packet> {
+    let meta = Metadata {
+        width: 640,
+        height: 360,
+        fps: 30.0,
+        video_kbps: 1500,
+        audio_kbps: 128,
+        sample_rate: 48000,
+        stereo: true,
+    };
+    vec![
+        Packet::new(flv::SCRIPT, 0, flv::metadata(&meta), false),
+        Packet::new(flv::VIDEO, 0, flv::avc_sequence_header(&[1, 0x64]), false),
+        Packet::new(
+            flv::AUDIO,
+            0,
+            flv::aac_sequence_header(&[0x11, 0x90]),
+            false,
+        ),
+    ]
+}
+
+/// Feeds `outs` the same packets for `secs` seconds, frames of `bytes`.
+fn feed(outs: &[&Output], secs: f64, bytes: usize) {
+    for o in outs {
+        o.set_head(head());
+    }
+    let start = Instant::now();
+    let mut n = 0u32;
+    while start.elapsed().as_secs_f64() < secs {
+        let asked = outs.iter().fold(false, |any, o| o.wants_key() || any);
+        let key = n % 60 == 0 || asked;
+        let v = Packet::new(
+            flv::VIDEO,
+            n * 33,
+            flv::avc_frame(key, 0, &vec![n as u8; bytes]),
+            key,
+        );
+        let a = Packet::new(
+            flv::AUDIO,
+            n * 33 + 1,
+            flv::aac_frame(&[n as u8; 300]),
+            false,
+        );
+        for o in outs {
+            o.push(v.clone());
+            o.push(a.clone());
+        }
+        n += 1;
+        let due = start + Duration::from_millis(33 * n as u64);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            thread::sleep(wait);
+        }
+    }
+}
+
+/// The video frames a connection got, as (time, body), without the
+/// sequence header.
+fn frames(tags: &[(u8, u32, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
+    tags.iter()
+        .filter(|(k, _, b)| *k == flv::VIDEO && b[1] == 1)
+        .map(|(_, t, b)| (*t, b.clone()))
+        .collect()
+}
+
+fn no_gap(frames: &[(u32, Vec<u8>)]) {
+    for w in frames.windows(2) {
+        assert_eq!(w[1].0 - w[0].0, 33, "a gap after {} ms", w[0].0);
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "waited 10 s for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn two_platforms_share_packets_and_one_reconnects_without_holding_the_other() {
+    let (url, conns) = ingest(|key, before| Rules {
+        cut_after: (key == A && before == 0).then_some(40),
+        ..Rules::default()
+    });
+    let a = Output::start(target(&url, "youtube", A));
+    let b = Output::start(target(&url, "instagram", B));
+    feed(&[&a, &b], 5.0, 2000);
+    assert_eq!(a.view()["state"], "live", "{}", a.view());
+    a.close();
+    b.close();
+    wait_for("both to close", || {
+        conns.lock().unwrap().iter().all(|g| g.lock().unwrap().done)
+    });
+
+    let (ga, gb) = (of(&conns, A), of(&conns, B));
+    assert!(ga.len() >= 2, "A connected again");
+    assert_eq!(gb.len(), 1, "B never dropped");
+    let gb = gb[0].lock().unwrap();
+    let fb = frames(&gb.tags);
+    assert!(fb.len() > 120, "{} frames", fb.len());
+    no_gap(&fb);
+    // A's first connection got the very packets B got.
+    let first = frames(&ga[0].lock().unwrap().tags);
+    assert!(first.len() > 5);
+    assert!(first.iter().all(|f| fb.contains(f)), "different packets");
+    // The second starts with the metadata, both sequence headers, then a
+    // keyframe, and runs without a gap from there.
+    let again = ga[1].lock().unwrap();
+    let kinds: Vec<(u8, u8)> = again.tags[..4].iter().map(|t| (t.0, t.2[1])).collect();
+    assert_eq!(
+        kinds,
+        [
+            (flv::SCRIPT, 0),
+            (flv::VIDEO, 0),
+            (flv::AUDIO, 0),
+            (flv::VIDEO, 1)
+        ]
+    );
+    assert_eq!(again.tags[3].2[0], 0x17, "a keyframe first");
+    no_gap(&frames(&again.tags));
+    // Closing unpublishes.
+    for g in [&gb, &again] {
+        let last = g.commands.last().unwrap();
+        assert_eq!(last[0].as_str(), Some("deleteStream"));
+    }
+}
+
+#[test]
+fn an_ingest_that_stops_reading_drops_frames_and_holds_up_nobody() {
+    let (url, conns) = ingest(|key, before| Rules {
+        stall_after: (key == A && before == 0).then_some(20),
+        ..Rules::default()
+    });
+    let a = Output::start(target(&url, "youtube", A));
+    let b = Output::start(target(&url, "instagram", B));
+    feed(&[&a, &b], 7.0, 60_000);
+    let (va, vb) = (a.view(), b.view());
+    assert!(va["dropped_frames"].as_u64().unwrap() > 30, "{va}");
+    assert!(va["dropped"].as_f64().unwrap() > 0.1, "{va}");
+    assert_eq!(vb["dropped_frames"], 0, "{vb}");
+    assert_eq!(vb["state"], "live", "{vb}");
+    a.close();
+    b.close();
+    let gb = of(&conns, B);
+    no_gap(&frames(&gb[0].lock().unwrap().tags));
+}
+
+#[test]
+fn outputs_open_from_config_and_say_why_one_cant() {
+    let (url, conns) = ingest(|key, _| Rules {
+        refuse: key.contains("refused"),
+        ..Rules::default()
+    });
+    let root = tempfile::tempdir().unwrap();
+    let (home, keys) = (root.path().join("home"), root.path().join("keychain"));
+    fs::create_dir_all(keys.join("mockingbird-studio-stream-key")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        r#"
+[[platform]]
+name = "youtube"
+url = "rtmps://a.rtmps.youtube.com/live2"
+
+[[platform]]
+name = "tiktok"
+url = "rtmps://example.com/live"
+on = false
+
+[[platform]]
+name = "x"
+url = "rtmps://example.com/x"
+
+[[platform]]
+name = "instagram"
+url = "rtmps://example.com/ig"
+layout = "vertical"
+"#,
+    )
+    .unwrap();
+    for (name, key) in [("youtube", "refused-SECRET"), ("instagram", "ig-SECRET")] {
+        fs::write(keys.join("mockingbird-studio-stream-key").join(name), key).unwrap();
+    }
+    // SAFETY: no other test in this file reads these.
+    unsafe {
+        std::env::set_var("MOCKINGBIRD_STUDIO_HOME", &home);
+        std::env::set_var("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", &keys);
+        std::env::set_var("MOCKINGBIRD_STUDIO_INGEST", &url);
+    }
+    let names = ["youtube", "tiktok", "x", "instagram", "nope"].map(String::from);
+    let outs = output::open(&names, &["horizontal"]);
+    // YouTube's address is the ingest's: the override reached it.
+    wait_for("youtube to fail", || outs[0].view()["state"] == "failed");
+    let errors: Vec<String> = outs
+        .iter()
+        .map(|o| {
+            let v = o.view();
+            assert!(!v.to_string().contains("SECRET"), "{v}");
+            assert_eq!(v["state"], "failed", "{v}");
+            v["error"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "youtube: refused the stream key: NetStream.Publish.BadName",
+            "tiktok: it's turned off",
+            "x: it has no stream key",
+            "instagram: no layout \"vertical\" is drawn",
+            "nope: no such platform",
+        ]
+    );
+    assert_eq!(
+        of(&conns, "refused-SECRET").len(),
+        1,
+        "a refusal isn't retried"
+    );
+    outs.into_iter().for_each(Output::close);
+}

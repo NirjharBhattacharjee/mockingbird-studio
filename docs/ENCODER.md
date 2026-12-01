@@ -519,6 +519,20 @@ and video messages, and the acknowledgements a server expects.
   so it's refused, except to `127.0.0.1` in a debug build for tests.
 - An output connects only to the URL of a platform that's on, and only
   between `stream_start` and `stream_end`.
+- The `record` command names them: `{"folder": …, "platforms": ["youtube"]}`.
+  The encoder reads each one's URL and layout from `config.toml` and its
+  key from the Keychain, and keeps the key in memory only. A platform that
+  isn't there, is off, has no key or uses a layout that isn't drawn is a
+  `failed` output that says why. A refused key is `failed` too, and isn't
+  tried again. Each output's status line also has `dropped_frames`, and
+  `dropped` is their share of the video frames it was given. Frames before
+  its first keyframe aren't counted.
+- A connection whose server stops sending, though it acknowledged before,
+  is dropped once it owes two acknowledgement windows and has said nothing
+  for 10 seconds. A server that never acknowledges is caught by the 5
+  second write timeout instead.
+- `MOCKINGBIRD_STUDIO_INGEST` (debug builds) sends every platform to an
+  address on `127.0.0.1` instead of its own.
 
 ### Platforms and keys
 

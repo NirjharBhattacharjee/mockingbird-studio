@@ -23,6 +23,10 @@ use crate::project::Result;
 /// How long a read or a write may block before the connection counts as
 /// dropped.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// A server that acknowledges what it's sent, then owes two windows'
+/// worth and has sent nothing for this long, has dropped the connection
+/// without saying so (issue #154).
+pub const SILENT: Duration = Duration::from_secs(10);
 /// The chunk size this client sends with.
 const CHUNK: usize = 4096;
 const HANDSHAKE: usize = 1536;
@@ -242,6 +246,13 @@ struct Target {
     tc_url: String,
 }
 
+/// Whether `url` is an address this client publishes to: `rtmps://`, or
+/// plain `rtmp://` to 127.0.0.1 in a debug build. The error never quotes
+/// it.
+pub fn check(url: &str) -> Result<()> {
+    parse(url).map(drop)
+}
+
 /// Errors here never quote the address: a user may have pasted the key
 /// onto its end.
 fn parse(url: &str) -> Result<Target> {
@@ -329,6 +340,14 @@ pub struct Publisher {
     received: u64,
     acked: u64,
     txn: f64,
+    /// Bytes written since the handshake.
+    sent: u64,
+    /// The acknowledgement window this client asked the server for.
+    asked: u32,
+    /// The server's last acknowledgement: its count of bytes, and when.
+    server_ack: Option<u32>,
+    /// When the server last sent anything.
+    heard: Instant,
 }
 
 impl Publisher {
@@ -391,6 +410,10 @@ impl Publisher {
             received: 0,
             acked: 0,
             txn: 0.0,
+            sent: 0,
+            asked: 0,
+            server_ack: None,
+            heard: Instant::now(),
         })
     }
 
@@ -472,6 +495,7 @@ impl Publisher {
         let mut out = Vec::with_capacity(payload.len() + 16 + payload.len() / CHUNK * 5);
         chunk_message(&mut out, csid, kind, stream, time, payload, CHUNK);
         self.conn.write_all(&out).map_err(io_error)?;
+        self.sent += out.len() as u64;
         self.conn.flush().map_err(io_error)
     }
 
@@ -529,6 +553,7 @@ impl Publisher {
                 Ok(0) => break Err("the server closed the connection".to_string()),
                 Ok(n) => {
                     self.received += n as u64;
+                    self.heard = Instant::now();
                     self.reader.push(&buf[..n]);
                     if block {
                         break Ok(());
@@ -557,9 +582,11 @@ impl Publisher {
                 self.reader.chunk = n.max(1) as usize;
             }
             WINDOW => self.window = word.unwrap_or(0),
+            ACK => self.server_ack = word,
             PEER_BANDWIDTH => {
                 if let Some(w) = word {
                     self.write(2, WINDOW, 0, 0, &w.to_be_bytes())?;
+                    self.asked = w;
                 }
             }
             // Ping request: answer with the same timestamp.
@@ -609,7 +636,23 @@ impl Publisher {
                 return Err(format!("the server stopped the stream: {}", code(&cmd)));
             }
         }
-        self.ack()
+        self.ack()?;
+        // Its count wraps at 4 GB, as this one does as a u32.
+        let owed = self.server_ack.map(|a| (self.sent as u32).wrapping_sub(a));
+        if owed.is_some_and(|o| self.asked > 0 && o > self.asked.saturating_mul(2))
+            && self.heard.elapsed() > SILENT
+        {
+            return Err(format!(
+                "the server has sent nothing for {} seconds",
+                SILENT.as_secs()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bytes sent since the handshake.
+    pub fn sent(&self) -> u64 {
+        self.sent
     }
 
     /// Unpublishes (deleteStream), closes the TLS session, and waits up

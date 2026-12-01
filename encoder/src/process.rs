@@ -8,7 +8,9 @@
 //! (sound.rs). The `record` command (`{"folder": …}`) makes it live: the
 //! main layout and the sound go to `recording.mov` in that folder
 //! (record.rs), and live chat is read on its own thread (core's chat.rs).
-//! Sending comes with M10.
+//! The `record` command's `platforms` are sent to as well, each on its own
+//! connection (core's output.rs), and YouTube's chat is read while the
+//! output that reads it is connected.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -22,6 +24,7 @@ use jiff::Timestamp;
 use objc2::rc::autoreleasepool;
 use serde_json::{Value, json};
 use studio_core::chat::Chat;
+use studio_core::output::{self, Output};
 use studio_core::platform::{self, Layout};
 use studio_core::{encoder, sources};
 
@@ -30,6 +33,7 @@ use crate::camera::Camera;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
 use crate::record::Recording;
+use crate::send;
 use crate::sound::{self, Mic, Sound};
 
 const PICTURE_EVERY: u64 = FPS as u64 / 5;
@@ -257,6 +261,13 @@ fn serve() -> Result<(), String> {
     let mut into: Option<(String, Timestamp)> = None;
     // Live chat, read while the YouTube output is connected.
     let mut chat: Option<Chat> = None;
+    // The outputs while live; the clock's seconds when it went live, which
+    // their times count from; the sound's configuration; and which
+    // layouts' outputs have been given their head.
+    let mut outputs: Vec<Output> = vec![];
+    let mut base = 0.0;
+    let mut aac: Option<Vec<u8>> = None;
+    let mut heads: Vec<bool> = vec![];
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -340,6 +351,7 @@ fn serve() -> Result<(), String> {
             let picture = n % PICTURE_EVERY == 0;
             match &mut feed {
                 Some((source, pipeline)) => autoreleasepool(|_| -> Result<(), String> {
+                    let kept = keep(pipeline, &outputs, &recording);
                     let cam = camera
                         .as_ref()
                         .and_then(Camera::latest)
@@ -354,13 +366,31 @@ fn serve() -> Result<(), String> {
                         }
                         pics.into_iter().for_each(|p| drop(pictures.try_send(p)));
                     }
-                    if let Some(r) = &mut recording
-                        && r.writing()
-                    {
-                        r.video(pipeline.encoders[0].take());
-                        if !r.writing() {
-                            // Stopped early: nothing more to keep.
-                            pipeline.encoders[0].keep(false);
+                    for (i, l) in pipeline.layouts.iter().enumerate() {
+                        if !kept[i] {
+                            continue;
+                        }
+                        let frames = pipeline.encoders[i].take();
+                        let to: Vec<&Output> =
+                            outputs.iter().filter(|o| o.layout == l.name).collect();
+                        for f in frames.iter().filter(|_| !to.is_empty()) {
+                            let Some(p) = send::video(f, base) else {
+                                continue;
+                            };
+                            if !heads[i]
+                                && p.key
+                                && let Some(h) = send::head(l, f, aac.as_deref())
+                            {
+                                to.iter().for_each(|o| o.set_head(h.clone()));
+                                heads[i] = true;
+                            }
+                            to.iter().for_each(|o| o.push(p.clone()));
+                        }
+                        if i == 0
+                            && let Some(r) = &mut recording
+                            && r.writing()
+                        {
+                            r.video(frames);
                         }
                     }
                     Ok(())
@@ -377,11 +407,11 @@ fn serve() -> Result<(), String> {
             n += 1;
         }
 
-        // Sound for every slot, skipped or not, to the recording. The
-        // outputs (M10) will take it too.
+        // Sound for every slot, skipped or not, to the recording and the
+        // outputs.
         match heard.as_mut().map(|(s, _)| s.until(n)) {
             Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
-            Some(Ok(out)) => record_sound(&mut recording, &mut packets, out),
+            Some(Ok(out)) => record_sound(&mut recording, &mut packets, out, &outputs, base),
             None => {}
         }
 
@@ -405,14 +435,38 @@ fn serve() -> Result<(), String> {
                         // said in the status, and the stream goes on.
                         state = "live";
                         into = Some((folder.to_string(), Timestamp::now()));
-                        // Nothing is sent before M10-1, so it never reads
-                        // yet: M10-1 tells it when YouTube's output connects.
+                        // It reads while YouTube's output is connected.
                         chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
+                        let names: Vec<String> = body["platforms"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        base = n as f64 / FPS as f64;
+                        aac = cookie.clone();
+                        outputs = match &feed {
+                            Some((_, pipeline)) => {
+                                let names_drawn: Vec<&str> =
+                                    pipeline.layouts.iter().map(|l| l.name.as_str()).collect();
+                                heads = vec![false; names_drawn.len()];
+                                output::open(&names, &names_drawn)
+                            }
+                            None => names
+                                .iter()
+                                .map(|p| {
+                                    Output::failed(
+                                        p,
+                                        "",
+                                        &format!("{p}: nothing is captured to send"),
+                                    )
+                                })
+                                .collect(),
+                        };
                         // Nothing captured means nothing recorded.
-                        if let Some((_, pipeline)) = &feed {
+                        if feed.is_some() {
                             match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
                                 Ok(r) => {
-                                    pipeline.encoders[0].keep(true);
                                     recording = Some(r);
                                     record_error = None;
                                     eprintln!("encoder: live, recording into {folder}");
@@ -427,7 +481,6 @@ fn serve() -> Result<(), String> {
                         }
                     }
                     "stop" => stop = true,
-                    // Sending comes with M10.
                     other => eprintln!("encoder: no command {other:?}, left alone"),
                 }
             }
@@ -462,11 +515,6 @@ fn serve() -> Result<(), String> {
             }
             if let Some(r) = &mut recording {
                 r.check();
-                if !r.writing()
-                    && let Some((_, pipeline)) = &feed
-                {
-                    pipeline.encoders[0].keep(false);
-                }
             }
             let mut s = status(
                 state,
@@ -478,7 +526,11 @@ fn serve() -> Result<(), String> {
                 &system,
                 recording_view(&recording, &record_error, &into),
             );
+            if let Some(c) = &chat {
+                c.sending(outputs.iter().any(Output::chat_live));
+            }
             s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
+            s["outputs"] = outputs.iter().map(Output::view).collect();
             if let Err(e) = encoder::write_status(s) {
                 eprintln!("encoder: {e}");
             }
@@ -490,6 +542,14 @@ fn serve() -> Result<(), String> {
     if let Some(c) = &chat {
         c.stop();
     }
+    // Each output unpublishes and closes, all at once, before the
+    // recording is finished.
+    let sent: Vec<Value> = outputs.iter().map(Output::view).collect();
+    std::thread::scope(|t| {
+        for o in outputs.drain(..) {
+            t.spawn(move || o.close());
+        }
+    });
     if let Some((_, pipeline)) = &mut feed {
         autoreleasepool(|_| pipeline.finish())?;
         if let Some(r) = &mut recording {
@@ -498,7 +558,7 @@ fn serve() -> Result<(), String> {
     }
     match heard.as_mut().map(|(s, _)| s.finish()) {
         Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
-        Some(Ok(out)) => record_sound(&mut recording, &mut packets, out),
+        Some(Ok(out)) => record_sound(&mut recording, &mut packets, out, &[], base),
         None => {}
     }
     drop(heard);
@@ -519,14 +579,51 @@ fn serve() -> Result<(), String> {
         recording_view(&recording, &record_error, &into),
     );
     s["chat"] = chat.map_or(Value::Null, Chat::finish);
+    s["outputs"] = sent.into();
     encoder::write_status(s)
 }
 
-/// Numbers the sound's packets and hands them to the recording.
-fn record_sound(recording: &mut Option<Recording>, packets: &mut u64, out: Vec<Vec<u8>>) {
+/// Keeps each layout's encode while an output sends it, or, for the main
+/// layout, while the recording writes, and answers which are kept. An
+/// output that has just connected makes its layout's next frame a
+/// keyframe.
+fn keep(pipeline: &Pipeline, outputs: &[Output], recording: &Option<Recording>) -> Vec<bool> {
+    let writing = recording.as_ref().is_some_and(Recording::writing);
+    let layouts = pipeline.layouts.iter().zip(&pipeline.encoders);
+    layouts
+        .enumerate()
+        .map(|(i, (l, e))| {
+            let mut sending = false;
+            for o in outputs.iter().filter(|o| o.layout == l.name) {
+                sending = true;
+                if o.wants_key() {
+                    e.key_next();
+                }
+            }
+            let on = sending || (i == 0 && writing);
+            e.keep(on);
+            on
+        })
+        .collect()
+}
+
+/// Numbers the sound's packets and hands them to the recording and the
+/// outputs, which share each packet.
+fn record_sound(
+    recording: &mut Option<Recording>,
+    packets: &mut u64,
+    out: Vec<Vec<u8>>,
+    outputs: &[Output],
+    base: f64,
+) {
     for p in out {
         if let Some(r) = recording {
             r.audio(*packets, &p);
+        }
+        if !outputs.is_empty()
+            && let Some(a) = send::audio(*packets, &p, base)
+        {
+            outputs.iter().for_each(|o| o.push(a.clone()));
         }
         *packets += 1;
     }
