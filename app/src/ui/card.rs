@@ -36,6 +36,20 @@ pub const MARKER: Color32 = Color32::from_rgb(255, 0, 255);
 /// while it's on.
 pub const WARNING: &str = "Viewers may see the card: OBS captures the screen in a way that can't leave it out. Look at OBS's preview before you go live.";
 
+/// Hidden by the `card` key until it's pressed again or the next stream
+/// goes live.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// What the `card` key does: hides the card, or shows it again.
+pub fn toggle() {
+    HIDDEN.fetch_xor(true, Ordering::Relaxed);
+}
+
+/// Whether the `card` key has hidden the card.
+pub fn hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
 /// What `MOCKINGBIRD_STUDIO_CARD` asks for, in a debug build only.
 fn mode() -> Option<&'static str> {
     static MODE: OnceLock<Option<String>> = OnceLock::new();
@@ -59,7 +73,7 @@ fn content(ctx: &Context) -> Option<Value> {
             "next": "The fix",
         }));
     }
-    if !settings::with(ctx, |s, _| s.live["card"] == true) {
+    if hidden() || !settings::with(ctx, |s, _| s.live["card"] == true) {
         return None;
     }
     stream::card(ctx)
@@ -84,6 +98,7 @@ pub fn show(ctx: &Context) {
     // "card" reply resets no typed field.
     let live = stream::live_for(ctx).is_some();
     if live && !LIVE.swap(live, Ordering::Relaxed) {
+        HIDDEN.store(false, Ordering::Relaxed);
         settings::with(ctx, |_, b| b.quiet("live_settings", json!({}), "card"));
     }
     LIVE.store(live, Ordering::Relaxed);

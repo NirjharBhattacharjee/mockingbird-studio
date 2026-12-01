@@ -13,7 +13,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 #[cfg(feature = "snapshots")]
 use mockingbird_studio::ui::stream::live::Tab;
-use mockingbird_studio::ui::{App, PAGES, Page, backend, keys, settings, stream};
+use mockingbird_studio::ui::{App, PAGES, Page, backend, card, keys, settings, stream};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
 
@@ -548,6 +548,36 @@ fn a_key_press_marks_via_the_window_and_a_failed_one_is_shown() {
             .is_some()
     });
     assert!(h.state().toasts.iter().any(|(t, _)| t == "OBS fell over"));
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn next_ticks_the_current_section_via_the_window_and_card_hides_it() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Intro", "minutes": 5}, {"title": "Q&A"}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    static TICKS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    fn ticks(name: &str, args: &Value) -> Result<Value, String> {
+        if name == "plan_tick" {
+            TICKS.lock().unwrap().push(args.clone());
+        }
+        // backend::window runs it as the window, Via::Window.
+        obs_check_up(name, args)
+    }
+    let mut h = open(ticks);
+    until(&mut h, "the keys on", keys_on);
+    keys::pressed(&h.ctx, "next");
+    until(&mut h, "the tick", |_| toml().contains("done = "));
+    // Intro, the first item, is id 1; Q&A stays unticked.
+    let ticks = TICKS.lock().unwrap().clone();
+    assert_eq!(ticks.len(), 1, "{ticks:?}");
+    assert_eq!(ticks[0]["id"], 1, "{ticks:?}");
+    assert_eq!(toml().matches("done = ").count(), 1, "{}", toml());
+    assert!(!card::hidden());
+    keys::pressed(&h.ctx, "card");
+    assert!(card::hidden());
+    keys::pressed(&h.ctx, "card");
+    assert!(!card::hidden());
     fs::remove_file(home().join("live")).unwrap();
 }
 

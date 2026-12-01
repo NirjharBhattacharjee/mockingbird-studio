@@ -18,6 +18,15 @@ const OBS_EVERY: Duration = Duration::from_secs(10);
 /// The mark keys' minutes, in the order shown.
 pub const MINUTES: [&str; 3] = ["1", "3", "5"];
 
+/// Every key in `[live] keys`, in the order shown, with its label.
+pub const KEYS: [(&str, &str); 5] = [
+    ("1", "Clip 1 min key"),
+    ("3", "Clip 3 min key"),
+    ("5", "Clip 5 min key"),
+    ("next", "Next section key"),
+    ("card", "Hide or show card key"),
+];
+
 #[derive(Default)]
 pub struct State {
     /// The last `live_settings` reply; `Null` until it comes.
@@ -60,7 +69,7 @@ pub struct State {
 #[derive(Default)]
 struct Form {
     folder: String,
-    keys: [String; 3],
+    keys: [String; 5],
     pad: String,
     language: String,
     model: String,
@@ -84,7 +93,7 @@ impl Form {
     fn from(live: &Value) -> Self {
         Self {
             folder: text(&live["folder"]),
-            keys: MINUTES.map(|m| text(&live["keys"][m])),
+            keys: KEYS.map(|(k, _)| text(&live["keys"][k])),
             pad: live["pad_seconds"]
                 .as_f64()
                 .map_or(String::new(), |p| p.to_string()),
@@ -257,6 +266,10 @@ pub fn chip(key: &str) -> String {
             "alt" | "option" => "⌥".into(),
             "shift" => "⇧".into(),
             "command" | "cmd" | "super" | "meta" => "⌘".into(),
+            "right" | "arrowright" => "→".into(),
+            "left" | "arrowleft" => "←".into(),
+            "up" | "arrowup" => "↑".into(),
+            "down" | "arrowdown" => "↓".into(),
             _ => part
                 .trim_start_matches("Digit")
                 .trim_start_matches("Key")
@@ -348,15 +361,15 @@ fn stream(s: &mut State, b: &Backend, ui: &mut Ui) {
             field(ui, "Clips folder", &mut f.folder, 360.0);
             pick = ui.button("Choose…").clicked();
         });
-        for (i, m) in MINUTES.iter().enumerate() {
+        for (i, (_, label)) in KEYS.iter().enumerate() {
             ui.horizontal(|ui| {
-                field(ui, &format!("Clip {m} min key"), &mut f.keys[i], 200.0);
+                field(ui, label, &mut f.keys[i], 200.0);
                 ui.label(RichText::new(chip(&f.keys[i])).color(theme::ACCENT));
             });
         }
         ui.label(
             RichText::new(
-                "Typed as Control+Alt+1. Each key needs Control or Command. Empty goes back to the default.",
+                "Typed as Control+Alt+1. Each key needs Control or Command, and no two are the same. Empty goes back to the default.",
             )
             .color(theme::DIM),
         );
@@ -444,11 +457,11 @@ fn changes(f: &Form, live: &Value) -> Result<Value, String> {
             args.insert("pad_seconds".into(), pad.into());
         }
     }
-    let keys: Map<String, Value> = MINUTES
+    let keys: Map<String, Value> = KEYS
         .iter()
         .zip(&f.keys)
-        .filter(|(m, k)| k.trim() != text(&live["keys"][**m]))
-        .map(|(m, k)| (m.to_string(), k.trim().into()))
+        .filter(|((m, _), k)| k.trim() != text(&live["keys"][*m]))
+        .map(|((m, _), k)| (m.to_string(), k.trim().into()))
         .collect();
     if !keys.is_empty() {
         args.insert("keys".into(), Value::Object(keys).to_string().into());

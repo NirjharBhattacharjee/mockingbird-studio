@@ -109,7 +109,11 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     });
     let line = match (on.is_empty(), off) {
         (false, _) => {
-            let chips: Vec<String> = on.iter().map(|(_, t)| settings::chip(t)).collect();
+            let chips: Vec<String> = on
+                .iter()
+                .filter(|(m, _)| settings::MINUTES.contains(m))
+                .map(|(_, t)| settings::chip(t))
+                .collect();
             RichText::new(format!("Clip keys on: {}", chips.join(" "))).color(theme::DIM)
         }
         (true, Some(why)) => RichText::new(format!("Clip keys off: {why}")).color(theme::WARN),
