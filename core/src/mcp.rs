@@ -29,6 +29,9 @@ Every reply ends with a line saying how many notes are open and which steps are 
 Live streams (projects with a `stream` in `status`):
 - While a stream is live, call `stream_status` every few minutes. Call `suggest` only when \
 there's something worth one line, such as an item running long. You can't hear the stream.
+- With Studio's own encoder (`live_settings` encoder `studio`), `stream_start` from here records only: \
+it never goes on air. `stream_status` then has an `encoder` block; a failed encoder is said there with \
+its last log line, and the stream stays live until the person ends it with `stream_end`.
 - When it says the stream has ended, wait for the `prep` job, then work the steps `status` lists as ready.
 - For `edits`: read each `cuts/NN.txt`, follow `stream.instructions` and the person's own clip skill \
 if it names one, write one mockingbird project file per clip to `edits/`, and submit. \

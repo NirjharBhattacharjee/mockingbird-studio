@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -25,6 +25,8 @@ pub const PREVIEW_FOR: Duration = Duration::from_secs(10 * 60);
 /// A status older than this means the encoder has stopped answering.
 const STALE: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(5);
+/// How long `stream_end` waits for the encoder to finish its file.
+const END_WAIT: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(50);
 
 pub fn dir() -> PathBuf {
@@ -203,8 +205,12 @@ pub fn held() -> Option<String> {
     })
 }
 
-fn wait_for(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + WAIT;
+fn wait_for(done: impl FnMut() -> bool) -> bool {
+    wait_up_to(WAIT, done)
+}
+
+fn wait_up_to(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + wait;
     while !done() {
         if Instant::now() >= end {
             return false;
@@ -237,7 +243,7 @@ pub(crate) fn preview(a: &Args, _: Via) -> Result<Value> {
     }
 }
 
-fn start() -> Result<Value> {
+pub(crate) fn start() -> Result<Value> {
     fs::create_dir_all(dir()).map_err(|e| format!("can't make {}: {e}", dir().display()))?;
     // Spawned under the live file's lock, which the runner takes before it
     // starts a job, and named in `starting` until the encoder holds its own
@@ -281,29 +287,121 @@ fn start() -> Result<Value> {
     Ok(s)
 }
 
-fn stop() -> Result<Value> {
+pub(crate) fn stop() -> Result<Value> {
     let Some(pid) = running() else {
         return Ok(status());
     };
-    let s = status();
-    if s["state"] == "live" {
+    if status()["state"] == "live" {
         return Err("the encoder is live; stream_end stops it".into());
     }
-    if s["state"] == "failed" {
+    halt(pid, WAIT)?;
+    Ok(status())
+}
+
+fn kill(pid: u32, sig: i32) {
+    // SAFETY: a signal to the pid that holds the encoder's lock.
+    unsafe { libc::kill(pid as i32, sig) };
+}
+
+/// Stops the encoder by its `stop` command, or by a signal when it isn't
+/// answering, and waits `wait` for it to go.
+fn halt(pid: u32, wait: Duration) -> Result<()> {
+    if status()["state"] == "failed" {
         // Running but not answering: it won't read a command either.
-        let kill = |sig| unsafe { libc::kill(pid as i32, sig) };
-        kill(libc::SIGTERM);
+        kill(pid, libc::SIGTERM);
         if !wait_for(|| running().is_none()) {
-            kill(libc::SIGKILL);
+            kill(pid, libc::SIGKILL);
         }
     } else {
         command("stop")?;
     }
-    if !wait_for(|| running().is_none()) {
+    if !wait_up_to(wait, || running().is_none()) {
         return Err(format!(
             "the encoder (pid {pid}) didn't stop in {} seconds",
-            WAIT.as_secs()
+            wait.as_secs()
         ));
     }
-    Ok(status())
+    Ok(())
+}
+
+/// The status for `stream_status`: a failed encoder comes with the last
+/// line of its log.
+pub(crate) fn report() -> Value {
+    let mut s = status();
+    if s["state"] == "failed" {
+        s["log"] = json!(last_log_line());
+    }
+    s
+}
+
+/// For `stream_start`: makes the running encoder live, recording into
+/// `folder`, and waits for its first frame to be written. The reply is its
+/// status, with `recording.record_zero` once that frame is in the file.
+pub(crate) fn record(folder: &Path) -> Result<Value> {
+    command_with("record", json!({ "folder": folder }))?;
+    // The file starts at the next keyframe, up to two seconds on, and the
+    // status is written once a second.
+    wait_up_to(WAIT, || {
+        let s = status();
+        match s["state"].as_str() {
+            Some("live") => {
+                recording_of(&s, folder)["record_zero"].is_string()
+                    || !s["recording"]["error"].is_null()
+            }
+            Some("preview" | "starting") => false,
+            _ => true,
+        }
+    });
+    let s = report();
+    match s["state"].as_str() {
+        Some("live") => Ok(s),
+        _ => Err(format!(
+            "the encoder didn't go live: {}",
+            s["error"]
+                .as_str()
+                .map_or_else(last_log_line, str::to_string)
+        )),
+    }
+}
+
+/// The status's `recording` when it's this stream's, else Null.
+fn recording_of(s: &Value, folder: &Path) -> Value {
+    let r = &s["recording"];
+    match r["folder"].as_str() {
+        Some(f) if Path::new(f) == folder => r.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// The clock time of the first frame of `folder`'s recording, as the
+/// encoder last said it, running or not.
+pub(crate) fn record_zero(folder: &Path) -> Option<Timestamp> {
+    recording_of(&status(), folder)["record_zero"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// The file the encoder records `folder`'s stream into, as it last said.
+pub(crate) fn recording_path(folder: &Path) -> Option<String> {
+    recording_of(&status(), folder)["path"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// For `stream_end`: stops the encoder in whatever state, waiting for it
+/// to finish its file. One that won't stop is killed, and its file is used
+/// as it stands: written in fragments, it plays to the last few seconds.
+/// One that has died is left as it is. Answers its last status.
+pub(crate) fn end() -> Value {
+    if let Some(pid) = running()
+        && let Err(e) = halt(pid, END_WAIT)
+    {
+        kill(pid, libc::SIGKILL);
+        wait_for(|| running().is_none());
+        let mut s = report();
+        s["warning"] = json!(format!("{e}, so it was killed"));
+        return s;
+    }
+    report()
 }

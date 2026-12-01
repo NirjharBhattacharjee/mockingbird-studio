@@ -30,6 +30,8 @@ const SUGGESTION_MAX: usize = 200;
 /// How many suggestions `stream_status` and `status` show, newest last.
 const SUGGESTIONS_SHOWN: usize = 5;
 const ENDED: &str = "this stream has ended; markers are made while it's live";
+/// `[live] encoder` for Studio's own encoder.
+const STUDIO: &str = "studio";
 
 fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
     time(d).map(Some)
@@ -73,6 +75,9 @@ pub struct Live {
     pub record_stopped: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_stopped_why: Option<String>,
+    /// `studio` when Studio's own encoder records the stream; left out, OBS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
     pub next_marker: u64,
     #[serde(flatten)]
     pub rest: toml::Table,
@@ -480,13 +485,60 @@ fn remove_live_file() -> Result<()> {
     }
 }
 
+/// Whether `[live] encoder` in config.toml chooses Studio's own encoder.
+fn studio_chosen() -> Result<bool> {
+    let c = store::read_config()?;
+    Ok(c.rest
+        .get("live")
+        .and_then(|l| l.get("encoder"))
+        .and_then(|e| e.as_str())
+        == Some(STUDIO))
+}
+
+/// Whether Studio's own encoder records this stream.
+fn on_studio(live: &Live) -> bool {
+    live.encoder.as_deref() == Some(STUDIO)
+}
+
+/// `go_live_check`'s problems refuse a start on Studio's encoder.
+fn check_go_live(dir: &Path, via: Via) -> Result<()> {
+    let check = ops::dispatch("go_live_check", &json!({ "project": dir }), via)?;
+    let problems: Vec<&str> = check["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not ready to go live: {}", problems.join("; ")))
+    }
+}
+
 /// `stream_start`: writes the live file, then `[live]`. One stream at a time.
 /// Under the live file's lock, which the runner takes before it starts a
-/// job, so no job starts once the file is written.
-pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
+/// job, so no job starts once the file is written. With Studio's encoder,
+/// checks `go_live_check` first, starts the encoder (or takes over its
+/// preview) and has it record; it records only until M10 sends.
+pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
     let file = live_file();
     fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
+    let studio = studio_chosen()?;
+    // Started here, so stopped here if the start is refused.
+    let mut ours = false;
+    if studio {
+        if let Some(other) = live_path() {
+            return Err(format!(
+                "the stream in {} is live; stream_end it first",
+                other.display()
+            ));
+        }
+        check_go_live(&dir, via)?;
+        ours = crate::encoder::busy().is_none();
+        crate::encoder::start()?;
+    }
     let running = store::locked(&file, || {
         match live_path() {
             Some(other) if missing(&other) => return Err(stale_why(&other)),
@@ -499,8 +551,9 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
             None if file.exists() => return Err(held().unwrap_or_default()),
             None => {}
         }
-        // Nothing heavy beside a broadcast, and the encoder is.
-        if let Some(pid) = crate::encoder::busy() {
+        // Nothing heavy beside a broadcast, and the encoder is, unless it's
+        // the stream's own.
+        if let Some(pid) = crate::encoder::busy().filter(|_| !studio) {
             return Err(format!(
                 "Studio's encoder is running (pid {pid}); preview on=no stops it, then stream_start"
             ));
@@ -532,6 +585,7 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
                     recording: None,
                     record_stopped: None,
                     record_stopped_why: None,
+                    encoder: studio.then(|| STUDIO.into()),
                     next_marker: 1,
                     rest: Default::default(),
                 };
@@ -543,7 +597,39 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
             return Err(e);
         }
         Ok(running())
-    })?;
+    });
+    let running = match running {
+        Err(e) if ours => {
+            let _ = crate::encoder::stop();
+            return Err(e);
+        }
+        r => r?,
+    };
+    if studio {
+        // Live from here whatever the encoder says: a stream is never ended
+        // on a guess, and stream_status reports an encoder that failed.
+        let encoder = match crate::encoder::record(&dir) {
+            Ok(s) => {
+                let r = &s["recording"];
+                let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());
+                let path = r["path"].as_str().map(str::to_string);
+                store::update_project(&dir, |p| {
+                    let mut live = started(p)?;
+                    live.record_zero = zero;
+                    live.recording = path.clone();
+                    put(p, "live", &live)
+                })?;
+                s
+            }
+            Err(e) => json!({ "error": format!("{e}; the stream stays live until stream_end") }),
+        };
+        let mut v = view_of(&dir)?;
+        v["running"] = running.into();
+        v["encoder"] = encoder;
+        v["record_only"] =
+            json!("this stream records only: sending to the platforms comes in a later build");
+        return Ok(v);
+    }
     let obs = match start_recording() {
         Ok(zero) => {
             store::update_project(&dir, |p| {
@@ -640,14 +726,19 @@ pub(crate) fn stream_status(a: &Args, _: Via) -> Result<Value> {
         }
     }
     let dir = project(a)?;
-    let live = get::<Live>(&read(&dir)?, "live")?;
-    let obs = match live.filter(|l| l.state == LiveState::Live) {
-        Some(l) => watch(&dir, since(&l))?,
-        None => Value::Null,
+    let live = get::<Live>(&read(&dir)?, "live")?.filter(|l| l.state == LiveState::Live);
+    let studio = live.as_ref().is_some_and(on_studio);
+    // Studio's encoder never ends the stream by itself, and OBS isn't asked.
+    let obs = match &live {
+        Some(l) if !studio => watch(&dir, since(l))?,
+        _ => Value::Null,
     };
     let mut v = view_of(&dir)?;
     if !obs.is_null() {
         v["obs"] = obs;
+    }
+    if studio {
+        v["encoder"] = crate::encoder::report();
     }
     Ok(v)
 }
@@ -663,14 +754,26 @@ pub(crate) fn mark(a: &Args, via: Via) -> Result<Value> {
         .map(|l| one_line("a label", &l))
         .transpose()?;
     let dir = project(a)?;
-    if started(&read(&dir)?)?.state != LiveState::Live {
+    let live = started(&read(&dir)?)?;
+    if live.state != LiveState::Live {
         return Err(ENDED.into());
     }
     let at = Timestamp::now();
-    let (timecode, warning) = match Obs::connect().and_then(|mut o| o.record()) {
-        Ok((true, secs)) => (Some(secs), None),
-        Ok((false, _)) => (None, Some("OBS isn't recording".to_string())),
-        Err(e) => (None, Some(e)),
+    let (timecode, warning) = if on_studio(&live) {
+        // Studio's clock: OBS isn't asked.
+        match live
+            .record_zero
+            .or_else(|| crate::encoder::record_zero(&dir))
+        {
+            Some(zero) => (Some((at - zero).as_secs_f64()), None),
+            None => (None, Some("Studio's recording hasn't started".to_string())),
+        }
+    } else {
+        match Obs::connect().and_then(|mut o| o.record()) {
+            Ok((true, secs)) => (Some(secs), None),
+            Ok((false, _)) => (None, Some("OBS isn't recording".to_string())),
+            Err(e) => (None, Some(e)),
+        }
     };
     let marker = store::update_project(&dir, |p| {
         let mut live = started(p)?;
@@ -823,13 +926,37 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
     }
     let dir = ops::project_dir(&arg)?;
     let live = started(&read(&dir)?)?;
+    let mut encoder = None;
     let recording = match live.state {
+        LiveState::Live if on_studio(&live) => {
+            let named = a.opt("recording");
+            if let Some(r) = &named {
+                a_file(r)?;
+            }
+            // Stopped, or dead: its file as it stands either way.
+            encoder = Some(crate::encoder::end());
+            if live.record_zero.is_none()
+                && let Some(zero) = crate::encoder::record_zero(&dir)
+            {
+                store::update_project(&dir, |p| {
+                    let mut l = started(p)?;
+                    l.record_zero = Some(zero);
+                    put(p, "live", &l)
+                })?;
+            }
+            named
+                .or_else(|| crate::encoder::recording_path(&dir))
+                .or(live.recording.clone())
+        }
         LiveState::Live => Some(recording_of(a.opt("recording"), since(&live))?),
         LiveState::Ended => None,
     };
     let prep = finish(&dir, recording)?;
     let mut v = view_of(&dir)?;
     v["prep"] = prep;
+    if let Some(e) = encoder {
+        v["encoder"] = e;
+    }
     Ok(v)
 }
 
@@ -952,12 +1079,7 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
     }
     let encoder = a.opt("encoder");
     match encoder.as_deref() {
-        None | Some("obs") => {}
-        Some("studio") => {
-            return Err(
-                "encoder: Studio's own encoder isn't in this build yet, so it stays obs".into(),
-            );
-        }
+        None | Some("obs" | STUDIO) => {}
         Some(e) => return Err(format!("encoder should be obs or studio, not {e:?}")),
     }
     let card = match a.opt("card").as_deref() {
@@ -1086,6 +1208,7 @@ mod tests {
                     recording: None,
                     record_stopped: None,
                     record_stopped_why: None,
+                    encoder: None,
                     next_marker: 1,
                     rest: Default::default(),
                 },
@@ -1116,6 +1239,7 @@ mod tests {
             recording: None,
             record_stopped: Some("2026-12-01T15:10:00Z".parse().unwrap()),
             record_stopped_why: Some("the disk was nearly full".into()),
+            encoder: Some("studio".into()),
             next_marker: 2,
             rest: Default::default(),
         };
@@ -1223,6 +1347,7 @@ mod tests {
             recording: None,
             record_stopped: None,
             record_stopped_why: None,
+            encoder: None,
             next_marker: 1,
             rest: Default::default(),
         };

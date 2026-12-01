@@ -312,7 +312,7 @@ fn the_upload_adds_up_per_platform_and_warns_over_75_percent() {
 }
 
 #[test]
-fn live_settings_take_upload_and_refuse_the_studio_encoder() {
+fn live_settings_take_upload_and_the_encoder() {
     let _one = setup("projects = []\n");
     let v = run("live_settings", json!({})).unwrap();
     assert_eq!(v["encoder"], "obs");
@@ -326,9 +326,9 @@ fn live_settings_take_upload_and_refuse_the_studio_encoder() {
         (v["upload_mbps"].clone(), v["encoder"].clone()),
         (json!(25.0), json!("obs"))
     );
+    let v = run("live_settings", json!({"encoder": "studio"})).unwrap();
+    assert_eq!(v["encoder"], "studio");
     let before = fs::read_to_string(config()).unwrap();
-    let e = run("live_settings", json!({"encoder": "studio"})).unwrap_err();
-    assert!(e.contains("isn't in this build yet"), "{e}");
     assert!(run("live_settings", json!({"encoder": "vlc"})).is_err());
     assert!(run("live_settings", json!({"upload_mbps": 0})).is_err());
     assert_eq!(fs::read_to_string(config()).unwrap(), before);
