@@ -407,8 +407,15 @@ There's no layout editor in the window. A layout is changed in
   keyframe every 2 seconds, and a keyframe on demand when an output
   reconnects.
 - **Sound**: the microphone and the system sound mixed to one stereo
-  track at 48 kHz, encoded to AAC at 128 kbps once, and shared by the
-  recording and every output.
+  track at 48 kHz, encoded to AAC at 128 kbps constant bitrate once, and
+  shared by the recording and every output. The frame clock drives it:
+  by frame n, n × 1600 samples are mixed, so sound and picture keep one
+  clock. Each capture waits in a queue of 50 to 100 ms. Until M9-5's
+  `sources`, `[sources]` in `config.toml` chooses them by hand: no `mic`
+  means no microphone, and `system_sound` is off unless set to `true`. A
+  microphone that isn't there or isn't allowed is said in `stream_status`,
+  and the encoder carries on without it. The encoder never asks macOS for
+  the microphone, so no prompt appears mid-stream.
 
 ### Record
 
@@ -809,7 +816,9 @@ is `connecting`, `live`, `reconnecting` or `failed`. `chat.state` is
   source, `MOCKINGBIRD_STUDIO_CAPTURE=none` runs the encoder process with
   no capture and no encoder, so CI can drive its files, and
   `MOCKINGBIRD_STUDIO_PREVIEW_SECONDS` shortens the ten minutes a preview
-  runs without a `preview` call.
+  runs without a `preview` call, and `MOCKINGBIRD_STUDIO_MIC_PERMISSION`
+  (`allowed`, `unasked` or `refused`) stands in for macOS's answer about
+  the microphone.
 - **No test uses a real account, a real stream key or a real broadcast.**
   Those are the owner's checks, listed below.
 

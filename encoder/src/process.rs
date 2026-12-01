@@ -3,8 +3,10 @@
 //! thirtieth of a second, whether or not the source delivered a new one.
 //! Each frame is drawn and encoded per layout. Five times a second it writes
 //! a preview picture of each layout, four times a second it takes commands,
-//! and once a second it writes its status. Sending and recording come later
-//! (M9-3, M10): in M9-1 nothing leaves the process but its files.
+//! and once a second it writes its status, with a level for the microphone
+//! and the system sound. The sound is mixed and encoded on the same clock
+//! (sound.rs). Sending and recording come later (M9-3, M10): until then
+//! nothing leaves the process but its files.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -23,6 +25,7 @@ use crate::Source;
 use crate::compose;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
+use crate::sound::{self, Mic, Sound};
 
 const PICTURE_EVERY: u64 = FPS as u64 / 5;
 const COMMANDS_EVERY: Duration = Duration::from_millis(250);
@@ -64,6 +67,20 @@ fn capture() -> &'static str {
         _ => "display",
     }
 }
+
+/// The microphone `config.toml`'s `[sources]` names, and whether it turns
+/// the system sound on. Neither is chosen until it says so.
+fn chosen() -> (Option<String>, bool) {
+    let config = studio_core::store::read_config().ok();
+    let sources = config.as_ref().and_then(|c| c.rest.get("sources"));
+    let get = |key| sources.and_then(|s| s.get(key));
+    (
+        get("mic").and_then(|m| m.as_str()).map(String::from),
+        get("system_sound").and_then(|s| s.as_bool()) == Some(true),
+    )
+}
+
+const NO_MIC: &str = "No microphone is chosen in config.toml's [sources].";
 
 /// A flat grey that steps every picture: no capture, but a picture that
 /// changes. A tenth of the real width, so a debug build's JPEG encoder
@@ -108,10 +125,53 @@ fn write_picture(p: &Picture) -> Result<(), String> {
 
 fn serve() -> Result<(), String> {
     let mode = capture();
+
+    // The sound: whatever can be had of it. A missing microphone or system
+    // sound is said in the status, and the encoder carries on without it.
+    let (mic_name, system_on) = chosen();
+    let mut mic = json!({"name": mic_name, "ok": false, "level": 0.0, "error": null});
+    let mut system = json!({"on": false, "level": 0.0, "error": null});
+    let mut system_feed = None;
+    let mut heard: Option<(Sound, Option<Mic>)> = match mode {
+        "none" => {
+            // Nothing is opened; only what would stop the microphone is said.
+            let why = match &mic_name {
+                None => NO_MIC.to_string(),
+                Some(_) => sound::mic_allowed().err().unwrap_or_else(|| {
+                    "Nothing is captured (MOCKINGBIRD_STUDIO_CAPTURE=none).".into()
+                }),
+            };
+            mic["error"] = json!(why);
+            None
+        }
+        "test" => {
+            mic = json!({"name": "the test source", "ok": true, "level": 0.0, "error": null});
+            Some((Sound::test()?, None))
+        }
+        _ => {
+            let feed = sound::feed();
+            let opened = match &mic_name {
+                None => Err(NO_MIC.to_string()),
+                Some(name) => Mic::start(name, feed.clone()),
+            };
+            match &opened {
+                Ok(_) => mic["ok"] = json!(true),
+                Err(e) => {
+                    eprintln!("encoder: no microphone: {e}");
+                    mic["error"] = json!(e);
+                }
+            }
+            system_feed = system_on.then(sound::feed);
+            system["on"] = json!(system_on);
+            let s = Sound::captured(opened.is_ok().then_some(feed), system_feed.clone())?;
+            Some((s, opened.ok()))
+        }
+    };
+
     let mut feed = match mode {
         "none" => None,
         m => {
-            let source = Source::start(m == "test")?;
+            let source = Source::start(m == "test", system_feed)?;
             let pipeline = Pipeline::new()?;
             autoreleasepool(|_| pipeline.warm(&source.frame(0)))?;
             Some((source, pipeline))
@@ -139,7 +199,17 @@ fn serve() -> Result<(), String> {
     let state = "preview";
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
-    let status = |state: &str, until_at: Option<Timestamp>, fps: f64, late: f64| -> Value {
+    let status = |state: &str,
+                  until_at: Option<Timestamp>,
+                  fps: f64,
+                  late: f64,
+                  levels: [f32; 2]|
+     -> Value {
+        let level = |v: &Value, l: f32| {
+            let mut v = v.clone();
+            v["level"] = json!((l * 100.0).round() / 100.0);
+            v
+        };
         let layouts: Vec<Value> = compose::built_in()
             .iter()
             .map(|l| {
@@ -155,11 +225,15 @@ fn serve() -> Result<(), String> {
             "since": since,
             "until": until_at,
             "error": null,
-            "sources": {"screen": {"name": source_name, "ok": true}},
+            "sources": {
+                "screen": {"name": source_name, "ok": true},
+                "mic": level(&mic, levels[0]),
+                "system_sound": level(&system, levels[1]),
+            },
             "layouts": layouts,
         })
     };
-    encoder::write_status(status(state, Some(until_at), 0.0, 0.0))?;
+    encoder::write_status(status(state, Some(until_at), 0.0, 0.0, [0.0; 2]))?;
 
     // The frame loop is the user-facing work: keep it on a performance core
     // and wake it on time, as macOS does for a player's frame thread.
@@ -210,6 +284,12 @@ fn serve() -> Result<(), String> {
             n += 1;
         }
 
+        // Sound for every slot, skipped or not. The packets go nowhere until
+        // the recording (M9-3) and the outputs (M10) take them.
+        if let Some((s, _)) = &mut heard {
+            s.until(n)?;
+        }
+
         // On the wall clock, not frame numbers, which a late slot skips.
         let now = Instant::now();
         if now >= next_commands {
@@ -242,6 +322,7 @@ fn serve() -> Result<(), String> {
                 Some(until_at),
                 fps,
                 late as f64 / n.max(1) as f64,
+                heard.as_mut().map_or([0.0; 2], |(s, _)| s.levels()),
             )) {
                 eprintln!("encoder: {e}");
             }
@@ -251,7 +332,17 @@ fn serve() -> Result<(), String> {
     if let Some((_, pipeline)) = &mut feed {
         autoreleasepool(|_| pipeline.finish())?;
     }
+    if let Some((s, _)) = &mut heard {
+        s.finish()?;
+    }
+    drop(heard);
     drop(pictures);
     let _ = writer.join();
-    encoder::write_status(status("stopped", None, 0.0, late as f64 / n.max(1) as f64))
+    encoder::write_status(status(
+        "stopped",
+        None,
+        0.0,
+        late as f64 / n.max(1) as f64,
+        [0.0; 2],
+    ))
 }

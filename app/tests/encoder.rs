@@ -307,3 +307,80 @@ fn a_stream_waits_for_a_preview_to_stop() {
     );
     assert!(out.status.success(), "{out:?}");
 }
+
+/// Issue #145: no microphone chosen, or one macOS hasn't allowed, is said
+/// in the status and the preview carries on. The permission answer is
+/// faked, so no prompt can appear.
+#[test]
+fn a_missing_microphone_is_reported_and_the_preview_carries_on() {
+    let home = home("mic");
+    let _cleanup = Cleanup(home.clone());
+    let s = cli(&home, &["preview", "--on", "yes"]).unwrap();
+    assert_eq!(s["state"], "preview", "{s}");
+    let mic = &s["sources"]["mic"];
+    assert_eq!(mic["ok"], false, "{s}");
+    assert!(
+        mic["error"]
+            .as_str()
+            .unwrap()
+            .contains("No microphone is chosen"),
+        "{s}"
+    );
+    assert_eq!(s["sources"]["system_sound"]["on"], false, "{s}");
+    cli(&home, &["preview", "--on", "no"]).unwrap();
+
+    let config = home.join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[sources]\nmic = \"Studio Test Mic\"\nsystem_sound = true\n");
+    fs::write(&config, text).unwrap();
+    for (answer, says) in [
+        ("refused", "Privacy & Security, Microphone"),
+        ("unasked", "hasn't been asked"),
+    ] {
+        let out = run(
+            &home,
+            &["preview", "--on", "yes", "--json"],
+            &[("MOCKINGBIRD_STUDIO_MIC_PERMISSION", answer)],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let s: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mic = &s["sources"]["mic"];
+        assert_eq!(mic["name"], "Studio Test Mic", "{s}");
+        assert_eq!(mic["ok"], false, "{s}");
+        assert!(
+            mic["error"].as_str().unwrap().contains(says),
+            "{answer}: {s}"
+        );
+        let before = status(&home)["updated"].clone();
+        wait_for("a newer status", 3, || status(&home)["updated"] != before);
+        assert_eq!(status(&home)["state"], "preview");
+        cli(&home, &["preview", "--on", "no"]).unwrap();
+    }
+}
+
+/// Issue #145: the test source's tick is mixed and encoded, and its level
+/// moves in the status. Needs the GPU and VideoToolbox.
+#[test]
+#[ignore]
+fn the_test_sources_level_moves() {
+    let home = home("level");
+    let _cleanup = Cleanup(home.clone());
+    let out = run(
+        &home,
+        &["preview", "--on", "yes", "--json"],
+        &[("MOCKINGBIRD_STUDIO_CAPTURE", "test")],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let mut levels = vec![];
+    while levels.len() < 4 {
+        let before = status(&home)["updated"].clone();
+        wait_for("a newer status", 3, || status(&home)["updated"] != before);
+        let s = status(&home);
+        assert_eq!(s["sources"]["mic"]["name"], "the test source", "{s}");
+        levels.push(s["sources"]["mic"]["level"].as_f64().unwrap());
+    }
+    eprintln!("mic levels, a second apart: {levels:?}");
+    assert!(levels.iter().all(|&l| l > 0.2), "{levels:?}");
+    assert!(levels.windows(2).any(|w| w[0] != w[1]), "{levels:?}");
+    cli(&home, &["preview", "--on", "no"]).unwrap();
+}
