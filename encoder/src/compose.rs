@@ -1,11 +1,10 @@
 //! The Core Image compositor: draws a layout's frame from its sources
-//! straight into the encoder's pixel buffer, on the GPU.
+//! straight into the encoder's pixel buffer, on the GPU, without waiting.
 
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColorSpace;
-use objc2_core_image::{CIColor, CIContext, CIImage};
-use objc2_core_video::CVPixelBuffer;
+use objc2_core_image::{CIColor, CIContext, CIImage, CIRenderDestination, CIRenderTask};
 
 /// A rectangle on the canvas, from the top left, as `[[layout]]` will
 /// write it in config.toml.
@@ -81,8 +80,9 @@ impl Compositor {
         }
     }
 
-    /// Draws `layout` from `source` into `into`.
-    pub fn draw(&self, layout: &Layout, source: &CIImage, into: &CVPixelBuffer) {
+    /// `layout`'s frame drawn from `source`, as a recipe: nothing is drawn
+    /// until it's rendered.
+    pub fn compose(&self, layout: &Layout, source: &CIImage) -> Retained<CIImage> {
         let canvas = CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(layout.width as f64, layout.height as f64),
@@ -95,33 +95,56 @@ impl Compositor {
             let (s, x, y) = place(src.size.width, src.size.height, rect, fill);
             // Core Image's origin is the bottom left.
             let y = layout.height as f64 - y - src.size.height * s;
-            let moved = CGAffineTransform {
-                a: s,
-                b: 0.0,
-                c: 0.0,
-                d: s,
-                tx: x,
-                ty: y,
-            };
             let clip = CGRect::new(
                 CGPoint::new(rect.x, layout.height as f64 - rect.y - rect.h),
                 CGSize::new(rect.w, rect.h),
             );
             let layer = unsafe {
                 source
-                    .imageByApplyingTransform(moved)
+                    .imageByApplyingTransform(scale(s, x, y))
                     .imageByCroppingToRect(clip)
             };
             frame = unsafe { layer.imageByCompositingOverImage(&frame) };
         }
+        frame
+    }
+
+    /// Starts drawing the `width`×`height` image at the origin into
+    /// `into`, on the GPU, and returns at once. Wait for the task before
+    /// using what it draws into.
+    pub fn start(
+        &self,
+        image: &CIImage,
+        into: &CIRenderDestination,
+        width: usize,
+        height: usize,
+    ) -> Result<Retained<CIRenderTask>, String> {
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width as f64, height as f64),
+        );
         unsafe {
-            self.context.render_toCVPixelBuffer_bounds_colorSpace(
-                &frame,
-                into,
-                canvas,
-                Some(&self.space),
-            )
-        };
+            into.setColorSpace(Some(&self.space));
+            self.context
+                .startTaskToRender_fromRect_toDestination_atPoint_error(
+                    image,
+                    rect,
+                    into,
+                    CGPoint::new(0.0, 0.0),
+                )
+                .map_err(|e| format!("Core Image couldn't draw: {}", e.localizedDescription()))
+        }
+    }
+}
+
+pub fn scale(s: f64, tx: f64, ty: f64) -> CGAffineTransform {
+    CGAffineTransform {
+        a: s,
+        b: 0.0,
+        c: 0.0,
+        d: s,
+        tx,
+        ty,
     }
 }
 

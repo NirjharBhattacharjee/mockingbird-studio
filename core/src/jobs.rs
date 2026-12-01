@@ -421,15 +421,20 @@ fn ensure_runner() -> Result<()> {
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(e)) => return Err(format!("can't check the runner: {e}")),
     }
-    let path = store::home().join("runner.log");
-    let io = |e: std::io::Error| format!("can't start the runner: {e}");
+    spawn_detached("runner", &store::home().join("runner.log"))
+}
+
+/// Starts `mockingbird-studio <mode>` in its own session, so it outlives
+/// whoever started it, with its output appended to `log`.
+pub(crate) fn spawn_detached(mode: &str, log: &Path) -> Result<()> {
+    let io = |e: std::io::Error| format!("can't start the {mode}: {e}");
     let log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(log)
         .map_err(io)?;
     let mut cmd = Command::new(std::env::current_exe().map_err(io)?);
-    cmd.arg("runner")
+    cmd.arg(mode)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(io)?)
         .stderr(log);
@@ -479,11 +484,12 @@ pub fn run_runner() -> ExitCode {
     }
 }
 
-/// Closes every descriptor above stderr the runner was started with. On
+/// Closes every descriptor above stderr the process was started with. On
 /// macOS a pipe is made close-on-exec only after it's created, so a caller
 /// forking on another thread can pass it down to us; held for the runner's
-/// life, it keeps that caller's reader waiting for EOF (issue #121).
-fn close_inherited() {
+/// life, it keeps that caller's reader waiting for EOF (issue #121). The
+/// encoder process starts with it too.
+pub fn close_inherited() {
     let dir = match fs::read_dir("/dev/fd") {
         Ok(d) => d,
         Err(e) => {

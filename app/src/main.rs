@@ -15,7 +15,7 @@ fn main() -> ExitCode {
         Some("encoder") => match studio_core::live::held() {
             // Nothing heavy starts while a stream is live (AGENTS.md).
             Some(why) => {
-                eprintln!("the encoder bench can't start now: {why}");
+                eprintln!("the encoder can't start now: {why}");
                 ExitCode::FAILURE
             }
             None => studio_encoder::run(&args[1..]),
