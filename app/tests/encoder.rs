@@ -384,3 +384,20 @@ fn the_test_sources_level_moves() {
     assert!(levels.windows(2).any(|w| w[0] != w[1]), "{levels:?}");
     cli(&home, &["preview", "--on", "no"]).unwrap();
 }
+
+/// A config.toml that can't be read is said as the microphone's error, not
+/// as "no microphone is chosen".
+#[test]
+fn an_unreadable_config_is_the_microphones_error() {
+    let home = home("badconfig");
+    let _cleanup = Cleanup(home.clone());
+    fs::write(home.join("config.toml"), "[sources\nmic = \"x\"\n").unwrap();
+    let out = run(&home, &["preview", "--on", "yes", "--json"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let s: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let e = s["sources"]["mic"]["error"].as_str().unwrap();
+    assert!(e.contains("config.toml can't be read"), "{s}");
+    // The preview runs regardless; stop it by its command file.
+    fs::write(home.join("encoder/commands/0-stop.json"), "{}").unwrap();
+    wait_for("the preview to stop", 5, || lock_free(&home));
+}

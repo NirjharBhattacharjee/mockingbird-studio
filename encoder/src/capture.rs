@@ -61,6 +61,9 @@ define_class!(
 );
 
 pub struct Display {
+    /// Why the system sound isn't captured, when it was asked for and the
+    /// picture started without it.
+    pub sound_error: Option<String>,
     stream: Retained<SCStream>,
     output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -123,18 +126,14 @@ impl Display {
                 None,
             )
         };
-        let kinds: &[SCStreamOutputType] = if sound.is_some() {
-            &[SCStreamOutputType::Screen, SCStreamOutputType::Audio]
-        } else {
-            &[SCStreamOutputType::Screen]
-        };
+        let wants_sound = sound.is_some();
         let output = Output::alloc().set_ivars(Slots {
             picture: Mutex::new(None),
             sound,
         });
         let output: Retained<Output> = unsafe { msg_send![super(output), init] };
         let queue = DispatchQueue::new("dev.mockingbird.studio.capture", None);
-        for &kind in kinds {
+        let add = |kind| {
             unsafe {
                 stream.addStreamOutput_type_sampleHandlerQueue_error(
                     ProtocolObject::from_ref(&*output),
@@ -142,13 +141,15 @@ impl Display {
                     Some(&queue),
                 )
             }
-            .map_err(|e| {
-                format!(
-                    "couldn't add the capture output: {}",
-                    e.localizedDescription()
-                )
-            })?;
-        }
+            .map_err(|e| e.localizedDescription().to_string())
+        };
+        add(SCStreamOutputType::Screen)
+            .map_err(|e| format!("couldn't add the capture output: {e}"))?;
+        // The picture goes on without the system sound.
+        let sound_error = wants_sound
+            .then(|| add(SCStreamOutputType::Audio).err())
+            .flatten()
+            .map(|e| format!("The system sound couldn't be captured: {e}"));
 
         let (tx, rx) = mpsc::channel();
         let done = RcBlock::new(move |err: *mut NSError| {
@@ -159,6 +160,7 @@ impl Display {
             return Err(format!("capture didn't start: {e}"));
         }
         Ok(Display {
+            sound_error,
             stream,
             output,
             _queue: queue,

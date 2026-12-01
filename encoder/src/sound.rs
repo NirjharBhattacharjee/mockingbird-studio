@@ -45,6 +45,9 @@ const PREBUF: usize = RATE / 20;
 // (or a gap pads) 50 ms every few minutes. Resample to the queue's length
 // if that's ever heard.
 const MOST: usize = RATE / 10;
+/// A capture whose feed hasn't grown for this many seconds is said to have
+/// stopped: unplugged, or sending a format `pcm` can't take.
+pub const QUIET_SECONDS: usize = 3;
 
 /// Where a capture's sound waits for the mixer: interleaved stereo.
 pub type Feed = Arc<Mutex<VecDeque<f32>>>;
@@ -125,6 +128,10 @@ enum Input {
     Capture {
         feed: Feed,
         flowing: bool,
+        /// The feed's length after the last call, to see whether it grew.
+        last: usize,
+        /// Samples of the clock since it last grew.
+        quiet: usize,
     },
     Silent,
 }
@@ -154,23 +161,35 @@ impl Input {
                     peak = peak.max(s.abs());
                 }
             }
-            Input::Capture { feed, flowing } => {
+            Input::Capture {
+                feed,
+                flowing,
+                last,
+                quiet,
+            } => {
                 let mut q = feed.lock().unwrap();
+                if q.len() > *last {
+                    *quiet = 0;
+                } else {
+                    *quiet += out.len() / 2;
+                }
                 *flowing |= q.len() >= PREBUF * 2;
-                if !*flowing {
-                    return 0.0;
+                if *flowing {
+                    // Only what's beyond this call's need and the queue's
+                    // limit, so a late slot's sound is still mixed.
+                    if q.len() > out.len() + MOST * 2 {
+                        let over = q.len() - out.len() - PREBUF * 2;
+                        q.drain(..over);
+                    }
+                    let n = out.len().min(q.len());
+                    for (o, s) in out.iter_mut().zip(q.drain(..n)) {
+                        *o += s;
+                        peak = peak.max(s.abs());
+                    }
+                    // Ran dry: wait for `PREBUF` again rather than crackle.
+                    *flowing = n == out.len();
                 }
-                if q.len() > MOST * 2 {
-                    let over = q.len() - PREBUF * 2;
-                    q.drain(..over);
-                }
-                let n = out.len().min(q.len());
-                for (o, s) in out.iter_mut().zip(q.drain(..n)) {
-                    *o += s;
-                    peak = peak.max(s.abs());
-                }
-                // Ran dry: wait for `PREBUF` again rather than crackle.
-                *flowing = n == out.len();
+                *last = q.len();
             }
         }
         peak
@@ -200,6 +219,8 @@ impl Sound {
             f.map_or(Input::Silent, |feed| Input::Capture {
                 feed,
                 flowing: false,
+                last: 0,
+                quiet: 0,
             })
         };
         Sound::new(input(mic), input(system))
@@ -238,6 +259,12 @@ impl Sound {
     /// The microphone's and the system sound's peak since the last call, 0 to 1.
     pub fn levels(&mut self) -> [f32; 2] {
         std::mem::take(&mut self.peaks)
+    }
+
+    /// Whether the microphone's capture has sent nothing for
+    /// `QUIET_SECONDS`.
+    pub fn mic_quiet(&self) -> bool {
+        matches!(self.inputs[0], Input::Capture { quiet, .. } if quiet >= QUIET_SECONDS * RATE)
     }
 }
 
@@ -712,6 +739,8 @@ mod tests {
         let mut input = Input::Capture {
             feed: f.clone(),
             flowing: false,
+            last: 0,
+            quiet: 0,
         };
         let mut out = vec![0f32; PER_FRAME * 2];
         push(&f, &vec![0.5; PREBUF]); // half of PREBUF, in stereo samples
@@ -722,6 +751,37 @@ mod tests {
         assert_eq!(f.lock().unwrap().len(), PREBUF * 2 - PER_FRAME * 2);
         push(&f, &vec![0.25; MOST * 4]);
         input.add(0, &mut out);
-        assert_eq!(f.lock().unwrap().len(), PREBUF * 2 - PER_FRAME * 2);
+        assert_eq!(f.lock().unwrap().len(), PREBUF * 2);
+    }
+
+    /// Slots skipped by a late frame are mixed from what queued meanwhile,
+    /// not cut back as if the capture had run ahead.
+    #[test]
+    fn a_late_slot_still_mixes_the_sound_that_queued() {
+        let f = feed();
+        let mut sound = Sound::captured(Some(f.clone()), None).unwrap();
+        // Ten slots' worth: loud first, quiet last.
+        push(&f, &vec![0.9; PER_FRAME * 10]);
+        push(&f, &vec![0.1; PER_FRAME * 10]);
+        sound.until(10).unwrap();
+        assert_eq!(sound.levels()[0], 0.9);
+        assert!(f.lock().unwrap().is_empty());
+    }
+
+    /// A microphone that stops sending is noticed after `QUIET_SECONDS`, and
+    /// forgiven when it sends again.
+    #[test]
+    fn a_microphone_that_stops_sending_is_noticed() {
+        let f = feed();
+        let mut sound = Sound::captured(Some(f.clone()), None).unwrap();
+        let second = FPS as u64;
+        push(&f, &vec![0.5; PREBUF * 4]);
+        sound.until(1).unwrap();
+        assert!(!sound.mic_quiet());
+        sound.until(1 + QUIET_SECONDS as u64 * second).unwrap();
+        assert!(sound.mic_quiet());
+        push(&f, &vec![0.5; PER_FRAME * 2]);
+        sound.until(2 + QUIET_SECONDS as u64 * second).unwrap();
+        assert!(!sound.mic_quiet());
     }
 }
