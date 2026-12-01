@@ -230,7 +230,7 @@ window, which asks every 2 seconds while it's open, or your agent.
 | Word | Means |
 |---|---|
 | Stream | One broadcast. A project made with the `live` workflow. |
-| Plan item | One thing you mean to cover, with an optional length in minutes. |
+| Plan item | One thing you mean to cover, with an optional length in minutes and up to 8 points to say. |
 | Marker | A moment you marked while live: when, and 1, 3 or 5 minutes counted back from it. |
 | Cut | The stretch of the recording a marker covers, copied out with no re-encode. |
 | Edit | A mockingbird project file your agent wrote for one clip. |
@@ -271,6 +271,7 @@ next_marker = 4
 id = 1
 title = "Show the new build"
 minutes = 15                        # optional
+points = ["what changed", "the fix for #12"]  # optional: up to 8, one line of up to 120 characters each
 done = "2026-12-01T14:22:10Z"       # when you ticked it
 
 [[marker]]
@@ -310,7 +311,7 @@ All in the one table, so each is a CLI command and an MCP tool.
 
 | Operation | Arguments | Does |
 |---|---|---|
-| `plan_set` | project, items | Replaces the plan. `items` is JSON: `[{id?, title, minutes?}]`. An item sent with its `id` keeps its tick. |
+| `plan_set` | project, items | Replaces the plan. `items` is JSON: `[{id?, title, minutes?, points?}]`. An item sent with its `id` keeps its tick, and its points when sent without `points`. |
 | `plan_tick` | project, id, undo? | Ticks an item with the time, or unticks it. |
 | `stream_start` | project | Starts the stream: refuses if another is live or a job that uploads is running, asks OBS to record if it isn't, writes `[live]`. |
 | `stream_status` | project? | The live stream's state: OBS recording and streaming, time run, the plan, the markers, the latest suggestions. If OBS answers that it has stopped both, ends the stream and queues the `prep` job, as `stream_end` does. |
