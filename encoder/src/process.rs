@@ -5,8 +5,9 @@
 //! a preview picture of each layout, four times a second it takes commands,
 //! and once a second it writes its status, with a level for the microphone
 //! and the system sound. The sound is mixed and encoded on the same clock
-//! (sound.rs). Sending and recording come later (M9-3, M10): until then
-//! nothing leaves the process but its files.
+//! (sound.rs). The `record` command (`{"folder": …}`) makes it live: the
+//! main layout and the sound go to `recording.mov` in that folder
+//! (record.rs). Sending comes with M10.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -25,6 +26,7 @@ use crate::Source;
 use crate::compose;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
+use crate::record::Recording;
 use crate::sound::{self, Mic, Sound};
 
 const PICTURE_EVERY: u64 = FPS as u64 / 5;
@@ -219,8 +221,10 @@ fn serve() -> Result<(), String> {
     });
 
     let since = Timestamp::now();
-    // Going live, and the `live` state, come with M9-3 and M10.
-    let state = "preview";
+    let mut state = "preview";
+    // The recording while live, or why it couldn't start.
+    let mut recording: Option<Recording> = None;
+    let mut record_error: Option<String> = None;
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -229,7 +233,8 @@ fn serve() -> Result<(), String> {
                   late: f64,
                   levels: [f32; 2],
                   mic: &Value,
-                  system: &Value|
+                  system: &Value,
+                  recording: Value|
      -> Value {
         let level = |v: &Value, l: f32| {
             let mut v = v.clone();
@@ -257,6 +262,7 @@ fn serve() -> Result<(), String> {
                 "system_sound": level(system, levels[1]),
             },
             "layouts": layouts,
+            "recording": recording,
         })
     };
     encoder::write_status(status(
@@ -267,6 +273,7 @@ fn serve() -> Result<(), String> {
         [0.0; 2],
         &mic,
         &system,
+        Value::Null,
     ))?;
 
     // The frame loop is the user-facing work: keep it on a performance core
@@ -276,6 +283,10 @@ fn serve() -> Result<(), String> {
     };
     let slot = Duration::from_secs(1) / FPS as u32;
     let start = Instant::now();
+    // Frame 0's clock time, for the recording's `record_zero`.
+    let clock = Timestamp::now();
+    // AAC packets out of the sound so far.
+    let mut packets = 0u64;
     let (mut n, mut late, mut made) = (0u64, 0u64, 0u64);
     let (mut made_before, mut second) = (0u64, Instant::now());
     let (mut next_commands, mut next_status) = (start + COMMANDS_EVERY, start + STATUS_EVERY);
@@ -304,6 +315,9 @@ fn serve() -> Result<(), String> {
                         }
                         pics.into_iter().for_each(|p| drop(pictures.try_send(p)));
                     }
+                    if let Some(r) = &mut recording {
+                        r.video(pipeline.encoders[0].take());
+                    }
                     Ok(())
                 })?,
                 None => {
@@ -318,28 +332,58 @@ fn serve() -> Result<(), String> {
             n += 1;
         }
 
-        // Sound for every slot, skipped or not. The packets go nowhere until
-        // the recording (M9-3) and the outputs (M10) take them.
-        if let Some(Err(e)) = heard.as_mut().map(|(s, _)| s.until(n)) {
-            lost_sound(&mut heard, [&mut mic, &mut system], e);
+        // Sound for every slot, skipped or not, to the recording. The
+        // outputs (M10) will take it too.
+        match heard.as_mut().map(|(s, _)| s.until(n)) {
+            Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
+            Some(Ok(out)) => record_sound(&mut recording, &mut packets, out),
+            None => {}
         }
 
         // On the wall clock, not frame numbers, which a late slot skips.
         let now = Instant::now();
         if now >= next_commands {
             next_commands = (next_commands + COMMANDS_EVERY).max(now);
-            for c in encoder::take_commands() {
+            for (c, body) in encoder::take_commands() {
                 match c.as_str() {
                     "preview" => {
                         until = now + encoder::preview_for();
                         until_at = Timestamp::now() + encoder::preview_for();
                     }
+                    "record" if state == "live" => {
+                        eprintln!("encoder: already live, so record is left alone")
+                    }
+                    "record" => {
+                        let folder = body["folder"].as_str().unwrap_or_default();
+                        let cookie = heard.as_ref().map(|(s, _)| s.aac.cookie());
+                        match &feed {
+                            // Nothing is captured, so nothing is recorded.
+                            None => state = "live",
+                            Some((_, pipeline)) => {
+                                match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
+                                    Ok(r) => {
+                                        pipeline.encoders[0].keep(true);
+                                        recording = Some(r);
+                                        record_error = None;
+                                        state = "live";
+                                    }
+                                    Err(e) => {
+                                        eprintln!("encoder: can't record: {e}");
+                                        record_error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        if state == "live" {
+                            eprintln!("encoder: live, recording into {folder}");
+                        }
+                    }
                     "stop" => stop = true,
-                    // Going live comes with M9-3 and M10.
+                    // Sending comes with M10.
                     other => eprintln!("encoder: no command {other:?}, left alone"),
                 }
             }
-            if now >= until {
+            if state == "preview" && now >= until {
                 eprintln!(
                     "encoder: no preview call for {} s, so the preview stops",
                     encoder::preview_for().as_secs()
@@ -361,14 +405,18 @@ fn serve() -> Result<(), String> {
                     sound::QUIET_SECONDS
                 )));
             }
+            if let Some(r) = &mut recording {
+                r.check();
+            }
             if let Err(e) = encoder::write_status(status(
                 state,
-                Some(until_at),
+                (state == "preview").then_some(until_at),
                 fps,
                 late as f64 / n.max(1) as f64,
                 heard.as_mut().map_or([0.0; 2], |(s, _)| s.levels()),
                 &mic,
                 &system,
+                recording_view(&recording, &record_error),
             )) {
                 eprintln!("encoder: {e}");
             }
@@ -377,11 +425,20 @@ fn serve() -> Result<(), String> {
 
     if let Some((_, pipeline)) = &mut feed {
         autoreleasepool(|_| pipeline.finish())?;
+        if let Some(r) = &mut recording {
+            r.video(pipeline.encoders[0].take());
+        }
     }
-    if let Some(Err(e)) = heard.as_mut().map(|(s, _)| s.finish()) {
-        lost_sound(&mut heard, [&mut mic, &mut system], e);
+    match heard.as_mut().map(|(s, _)| s.finish()) {
+        Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
+        Some(Ok(out)) => record_sound(&mut recording, &mut packets, out),
+        None => {}
     }
     drop(heard);
+    if let Some(Err(e)) = recording.as_mut().map(Recording::finish) {
+        eprintln!("encoder: {e}");
+        record_error = Some(e);
+    }
     drop(pictures);
     let _ = writer.join();
     encoder::write_status(status(
@@ -392,7 +449,31 @@ fn serve() -> Result<(), String> {
         [0.0; 2],
         &mic,
         &system,
+        recording_view(&recording, &record_error),
     ))
+}
+
+/// Numbers the sound's packets and hands them to the recording.
+fn record_sound(recording: &mut Option<Recording>, packets: &mut u64, out: Vec<Vec<u8>>) {
+    for p in out {
+        if let Some(r) = recording {
+            r.audio(*packets, &p);
+        }
+        *packets += 1;
+    }
+}
+
+/// The status's `recording`: the file, or why there's none.
+fn recording_view(recording: &Option<Recording>, error: &Option<String>) -> Value {
+    match (recording, error) {
+        (Some(r), e) => {
+            let mut v = r.view();
+            v["error"] = json!(e);
+            v
+        }
+        (None, Some(e)) => json!({"error": e}),
+        (None, None) => Value::Null,
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! The test source: colour bars, a clock that moves across them, and a
-//! white square for the first tenth of every second (the tick). Made in
-//! code with Core Image, so it needs no permission.
+//! white square for the first tenth of every second (the tick), and the
+//! frame number in binary along the bottom left, so a test can read the
+//! clock from the pixels. Made in code with Core Image, so it needs no
+//! permission.
 
 use objc2::rc::Retained;
 use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
@@ -11,6 +13,10 @@ use crate::encode::FPS;
 
 const W: f64 = 1920.0;
 const H: f64 = 1080.0;
+/// The frame number's bits, lowest first: each a square this wide at the
+/// bottom left, white for 1 on a black strip.
+pub const BITS: usize = 16;
+pub const BIT: f64 = 40.0;
 
 pub struct TestSource {
     bars: Retained<CIImage>,
@@ -97,6 +103,17 @@ impl TestSource {
         if n % fps < 3 {
             frame = unsafe {
                 fill(1.0, 1.0, 1.0, rect(40.0, H - 200.0, 160.0, 160.0))
+                    .imageByCompositingOverImage(&frame)
+            };
+        }
+        // Core Image's origin is the bottom left.
+        frame = unsafe {
+            fill(0.0, 0.0, 0.0, rect(0.0, 0.0, BIT * BITS as f64, BIT))
+                .imageByCompositingOverImage(&frame)
+        };
+        for i in (0..BITS).filter(|i| n >> i & 1 == 1) {
+            frame = unsafe {
+                fill(1.0, 1.0, 1.0, rect(i as f64 * BIT, 0.0, BIT, BIT))
                     .imageByCompositingOverImage(&frame)
             };
         }

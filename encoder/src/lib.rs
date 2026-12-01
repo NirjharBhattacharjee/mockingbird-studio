@@ -11,6 +11,7 @@ mod compose;
 mod encode;
 mod pipeline;
 mod process;
+mod record;
 mod sound;
 mod test_source;
 
