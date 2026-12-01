@@ -1,9 +1,11 @@
-//! Capture of one display with ScreenCaptureKit. The newest frame waits in
-//! a slot for the compositor, so a slow frame never queues up behind
-//! another.
+//! Capture of one display with ScreenCaptureKit, and of the system sound
+//! if asked. The newest frame waits in a slot for the compositor, so a slow
+//! frame never queues up behind another. The sound goes to a feed for the
+//! mixer (sound.rs).
 
 use std::sync::{Mutex, mpsc};
 
+use crate::sound::{self, Feed};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
@@ -23,12 +25,15 @@ use objc2_screen_capture_kit::{
 /// mockingbird-studio process is left out of the capture.
 const BUNDLE_ID: &str = "dev.mockingbird.studio";
 
-type Slot = Mutex<Option<CFRetained<CVPixelBuffer>>>;
+struct Slots {
+    picture: Mutex<Option<CFRetained<CVPixelBuffer>>>,
+    sound: Option<Feed>,
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "StudioEncoderCaptureOutput"]
-    #[ivars = Slot]
+    #[ivars = Slots]
     struct Output;
 
     unsafe impl NSObjectProtocol for Output {}
@@ -41,27 +46,34 @@ define_class!(
             sample: &CMSampleBuffer,
             kind: SCStreamOutputType,
         ) {
-            if kind != SCStreamOutputType::Screen {
+            if kind == SCStreamOutputType::Audio {
+                if let (Some(feed), Some(pcm)) = (&self.ivars().sound, sound::pcm(sample)) {
+                    sound::push(feed, &pcm);
+                }
                 return;
             }
             // Frames where nothing changed carry no picture: keep the last one.
             if let Some(buffer) = unsafe { sample.image_buffer() } {
-                *self.ivars().lock().unwrap() = Some(buffer);
+                *self.ivars().picture.lock().unwrap() = Some(buffer);
             }
         }
     }
 );
 
 pub struct Display {
+    /// Why the system sound isn't captured, when it was asked for and the
+    /// picture started without it.
+    pub sound_error: Option<String>,
     stream: Retained<SCStream>,
     output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
 impl Display {
-    /// Starts capturing the main display at `width` pixels wide. Never
-    /// asks for Screen Recording: without it, this fails and says so.
-    pub fn start(width: usize) -> Result<Display, String> {
+    /// Starts capturing the main display at `width` pixels wide, and the
+    /// system sound into `sound` if given (leaving out this app's own).
+    /// Never asks for Screen Recording: without it, this fails and says so.
+    pub fn start(width: usize, sound: Option<Feed>) -> Result<Display, String> {
         if !CGPreflightScreenCaptureAccess() {
             return Err("Screen Recording isn't allowed for this app. Allow it in System Settings, Privacy & Security, Screen & System Audio Recording.".into());
         }
@@ -98,6 +110,12 @@ impl Display {
             config.setMinimumFrameInterval(CMTime::new(1, 30));
             config.setQueueDepth(5);
             config.setShowsCursor(true);
+            if sound.is_some() {
+                config.setCapturesAudio(true);
+                config.setSampleRate(sound::RATE as isize);
+                config.setChannelCount(2);
+                config.setExcludesCurrentProcessAudio(true);
+            }
         }
 
         let stream = unsafe {
@@ -108,22 +126,30 @@ impl Display {
                 None,
             )
         };
-        let output = Output::alloc().set_ivars(Mutex::new(None));
+        let wants_sound = sound.is_some();
+        let output = Output::alloc().set_ivars(Slots {
+            picture: Mutex::new(None),
+            sound,
+        });
         let output: Retained<Output> = unsafe { msg_send![super(output), init] };
         let queue = DispatchQueue::new("dev.mockingbird.studio.capture", None);
-        unsafe {
-            stream.addStreamOutput_type_sampleHandlerQueue_error(
-                ProtocolObject::from_ref(&*output),
-                SCStreamOutputType::Screen,
-                Some(&queue),
-            )
-        }
-        .map_err(|e| {
-            format!(
-                "couldn't add the capture output: {}",
-                e.localizedDescription()
-            )
-        })?;
+        let add = |kind| {
+            unsafe {
+                stream.addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    kind,
+                    Some(&queue),
+                )
+            }
+            .map_err(|e| e.localizedDescription().to_string())
+        };
+        add(SCStreamOutputType::Screen)
+            .map_err(|e| format!("couldn't add the capture output: {e}"))?;
+        // The picture goes on without the system sound.
+        let sound_error = wants_sound
+            .then(|| add(SCStreamOutputType::Audio).err())
+            .flatten()
+            .map(|e| format!("The system sound couldn't be captured: {e}"));
 
         let (tx, rx) = mpsc::channel();
         let done = RcBlock::new(move |err: *mut NSError| {
@@ -134,6 +160,7 @@ impl Display {
             return Err(format!("capture didn't start: {e}"));
         }
         Ok(Display {
+            sound_error,
             stream,
             output,
             _queue: queue,
@@ -142,7 +169,7 @@ impl Display {
 
     /// The newest frame, if one has arrived.
     pub fn latest(&self) -> Option<CFRetained<CVPixelBuffer>> {
-        self.output.ivars().lock().unwrap().clone()
+        self.output.ivars().picture.lock().unwrap().clone()
     }
 }
 

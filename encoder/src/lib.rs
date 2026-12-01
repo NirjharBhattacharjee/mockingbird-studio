@@ -11,6 +11,7 @@ mod compose;
 mod encode;
 mod pipeline;
 mod process;
+mod sound;
 mod test_source;
 
 use std::ffi::c_void;
@@ -62,12 +63,13 @@ enum Source {
 }
 
 impl Source {
-    /// The test source, or the main display once its first frame is in.
-    fn start(test: bool) -> Result<Source, String> {
+    /// The test source, or the main display once its first frame is in,
+    /// with the system sound into `system` if given.
+    fn start(test: bool, system: Option<sound::Feed>) -> Result<Source, String> {
         if test {
             return Ok(Source::Test(test_source::TestSource::new()));
         }
-        let d = capture::Display::start(1920)?;
+        let d = capture::Display::start(1920, system)?;
         let waited = Instant::now();
         while d.latest().is_none() {
             if waited.elapsed() > Duration::from_secs(5) {
@@ -170,7 +172,7 @@ fn thermal() -> (u8, &'static str) {
 }
 
 fn bench(minutes: u64, test: bool) -> Result<(), String> {
-    let source = Source::start(test)?;
+    let source = Source::start(test, None)?;
     let mut pipeline = Pipeline::new()?;
     autoreleasepool(|_| pipeline.warm(&source.frame(0)))?;
     let (helper_pids, missing) = helpers();
