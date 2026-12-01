@@ -144,6 +144,11 @@ struct Studio {
     line: Option<String>,
     /// What Record only said.
     note: Option<String>,
+    /// Why the line's speed as typed was refused.
+    line_note: Option<String>,
+    /// A new stream's folder, for the folder and title it was worked out
+    /// from: finding it looks at the disk.
+    dir: Option<((String, String), String)>,
     seen: Option<u64>,
 }
 
@@ -221,6 +226,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     }
     if backend::opened(&mut st.seen, ctx) {
         st.asked = None;
+        st.dir = None;
         sb.quiet("stream_status", json!({}), "status");
     }
     if st.asked != Some(changes) {
@@ -323,6 +329,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                     .map_or("not set".into(), |l| format!("{l} Mbps up"));
                 ui.label(RichText::new(format!("Your line: {line}")).color(theme::DIM));
                 if ui.button("Change").clicked() {
+                    st.line_note = None;
                     st.line = Some(
                         up["line_mbps"]
                             .as_f64()
@@ -335,25 +342,35 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 ui.add(TextEdit::singleline(typed).desired_width(60.0))
                     .labelled_by(l.id);
                 if ui.button("Save").clicked() {
-                    match typed.trim().parse::<f64>() {
-                        Ok(mbps) => sb.send("live_settings", json!({"upload_mbps": mbps}), "line"),
-                        Err(_) => {
-                            st.note =
-                                Some("Your line is a number, from your own speed test.".into())
+                    st.line_note = match typed.trim().parse::<f64>() {
+                        Ok(mbps) => {
+                            sb.send("live_settings", json!({"upload_mbps": mbps}), "line");
+                            None
                         }
-                    }
+                        Err(_) => Some("Your line is a number, from your own speed test.".into()),
+                    };
+                }
+                if let Some(n) = &st.line_note {
+                    ui.label(RichText::new(n).color(theme::WARN));
                 }
             }
         }
     });
     let dir = match s.view["project"].as_str() {
         Some(p) => p.to_string(),
-        None => new_dir(folder, title(s)),
+        None => {
+            let key = (folder.to_string(), title(s).to_string());
+            if st.dir.as_ref().is_none_or(|(k, _)| *k != key) {
+                st.dir = Some((key.clone(), new_dir(&key.0, &key.1)));
+            }
+            st.dir.as_ref().unwrap().1.clone()
+        }
     };
     ui.label(RichText::new(format!("Recording to  {dir}/recording.mov")).color(theme::DIM));
     ui.add_space(16.0);
     let problems = check["problems"].as_array().is_none_or(|p| !p.is_empty());
-    let ready = !s.going_live && !st.encoder.is_null() && !problems && !folder.is_empty();
+    let new = s.view.is_null();
+    let ready = !s.going_live && !st.encoder.is_null() && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
             let word = match on.len() {

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{Button, ComboBox, Context, RichText, TextEdit, Ui};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -103,6 +104,8 @@ pub fn show(ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     with(&ctx, |s, b| {
         if backend::opened(&mut s.seen, &ctx) {
+            // A key typed and left unsaved doesn't wait for the next visit.
+            s.keys.clear();
             b.quiet("platforms", json!({}), "platforms");
             b.quiet("layouts", json!({}), "layouts");
         }
@@ -148,18 +151,24 @@ pub fn show(ui: &mut Ui) {
                 // The field shows dots and is emptied when sent: the key is
                 // never drawn.
                 let typed = s.keys.entry(name.clone()).or_default();
-                ui.add(
-                    TextEdit::singleline(typed)
-                        .password(true)
-                        .hint_text(hint)
-                        .desired_width(140.0),
-                )
-                .labelled_by(switch.id);
+                let field = ui
+                    .add(
+                        TextEdit::singleline(typed)
+                            .password(true)
+                            .hint_text(hint)
+                            .desired_width(140.0),
+                    )
+                    .labelled_by(switch.id);
                 if ui
                     .add_enabled(!typed.trim().is_empty(), Button::new("Save key"))
                     .clicked()
                 {
                     let key = std::mem::take(typed);
+                    // Undo would bring the key back into the field.
+                    if let Some(mut t) = TextEditState::load(ui.ctx(), field.id) {
+                        t.clear_undoer();
+                        t.store(ui.ctx(), field.id);
+                    }
                     b.send("platform_key_set", json!({"name": name, "key": key}), "key");
                 }
                 let asking = s.confirm.as_deref() == Some(name.as_str());

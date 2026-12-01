@@ -31,6 +31,7 @@ fn setup() -> MutexGuard<'static, ()> {
         unsafe {
             std::env::set_var("MOCKINGBIRD_STUDIO_HOME", root().join("home"));
             std::env::set_var("MOCKINGBIRD_STUDIO_OBS", root().join("no-obs.json"));
+            std::env::set_var("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", root().join("keychain"));
         }
     });
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,4 +279,109 @@ fn settings_reads_config_toml_again_when_it_opens() {
     until(&mut h, "the new folder", |h| {
         st(h, |s| s.live["folder"] == "/elsewhere")
     });
+}
+
+#[test]
+fn the_upload_speed_is_written_to_config_toml_and_read_back() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    h.get_by_label("Encoder");
+    type_in(&mut h, "Upload speed (Mbps)", "fast");
+    press(&mut h, "Save speed");
+    h.get_by_label("The upload speed is a number of Mbps, such as 20");
+    type_in(&mut h, "Upload speed (Mbps)", "35.5");
+    press(&mut h, "Save speed");
+    until(&mut h, "the speed read back", |h| {
+        st(h, |s| s.live["upload_mbps"] == 35.5)
+    });
+    assert!(h.query_by_label_contains("is a number of Mbps").is_none());
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(text.contains("upload_mbps = 35.5"), "{text}");
+    let typed = h
+        .get_by_role_and_label(Role::TextInput, "Upload speed (Mbps)")
+        .value();
+    assert_eq!(typed.as_deref(), Some("35.5"));
+    // Studio can't be chosen yet, and OBS's group shows.
+    assert!(
+        h.get_by_role_and_label(Role::RadioButton, "Studio")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.get_by_label("Test connection");
+}
+
+/// The real operations, with permission answers in `go_live_check`.
+fn permissions(name: &str, args: &Value) -> Result<Value, String> {
+    let mut v = backend::window(name, args)?;
+    if name == "go_live_check" {
+        v["permissions"] = json!({"screen": "allowed", "camera": "not_asked", "mic": "refused"});
+    }
+    Ok(v)
+}
+
+#[test]
+fn welcome_with_studio_asks_for_the_three_permissions() {
+    let _one = setup();
+    fs::write(config(), "projects = []\n[live]\nencoder = \"studio\"\n").unwrap();
+    let mut h = open(permissions);
+    h.state_mut().open_file = opened;
+    until(&mut h, "the permissions", |h| {
+        st(h, |s| s.check["permissions"].is_object())
+    });
+    h.get_by_label("Screen Recording");
+    h.get_by_label("Allowed");
+    h.get_by_label("Not asked yet. macOS asks when Studio's encoder first starts.");
+    h.get_by_label("Refused. Turn it on in System Settings, then reopen the app.");
+    assert!(h.query_by_label("Test again").is_none());
+    assert!(h.query_by_label("How?").is_none());
+    OPENED.lock().unwrap().clear();
+    press(&mut h, "Open Camera settings");
+    let opened = OPENED.lock().unwrap().clone();
+    let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera";
+    assert_eq!(opened, [PathBuf::from(pane)]);
+    // Studio's Settings has no OBS group.
+    go(&mut h, "Settings");
+    h.get_by_label("Encoder");
+    assert!(h.query_by_label("Test connection").is_none());
+}
+
+/// The images for the PR, at 2x, into `target/snapshots/`. Not run in CI.
+#[cfg(feature = "snapshots")]
+#[test]
+fn snapshot() {
+    let _one = setup();
+    let out: PathBuf = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots").into();
+    fs::create_dir_all(&out).unwrap();
+    let platforms = "upload_mbps = 20\n[[platform]]\nname = \"youtube\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\nlayout = \"horizontal\"\n";
+    let shot = |extra: &str, page: Option<&str>, name: &str| {
+        fs::write(
+            config(),
+            format!("projects = []\n[live]\nfolder = \"/Users/me/Streams\"\n{extra}"),
+        )
+        .unwrap();
+        let mut h = Harness::builder()
+            .with_size([1200.0, 1400.0])
+            .with_pixels_per_point(2.0)
+            .build_eframe(|cc| App::new(&cc.egui_ctx, permissions));
+        until(&mut h, "the settings", |h| {
+            st(h, |s| s.live.is_object() && !s.check.is_null())
+        });
+        if let Some(p) = page {
+            let (_, icon, _) = PAGES.iter().find(|x| x.2 == p).unwrap();
+            h.get_by_label(&format!("{icon}  {p}")).click_accesskit();
+        } else {
+            st(&h, |s| s.welcome = true);
+        }
+        h.run_steps(6);
+        h.render().unwrap().save(out.join(name)).unwrap();
+    };
+    shot(platforms, Some("Settings"), "settings-obs.png");
+    shot(
+        &format!("encoder = \"studio\"\n{platforms}"),
+        Some("Settings"),
+        "settings-studio.png",
+    );
+    shot("encoder = \"studio\"\n", None, "welcome-studio.png");
 }

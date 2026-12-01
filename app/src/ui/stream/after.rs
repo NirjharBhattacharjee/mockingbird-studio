@@ -65,6 +65,29 @@ fn job_row(ui: &mut Ui, job: &Value, words: [&str; 3], go: &mut Option<Page>) {
     }
 }
 
+/// "Recording saved", its length and its size.
+fn recording(rec: &Value) -> String {
+    let long = rec["seconds"].as_f64().map(|s| hms(s as i64));
+    let size = rec["bytes"].as_f64().map(|b| match b {
+        b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
+        b => format!("{:.0} MB", b / 1e6),
+    });
+    [Some("Recording saved".to_string()), long, size]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Shows `path` selected in a Finder window.
+fn reveal(path: &str) -> Result<(), String> {
+    std::process::Command::new("/usr/bin/open")
+        .args(["-R", path])
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("can't show {path} in Finder: {e}"))
+}
+
 /// After the stream: one row per stage, from the stream's `status`.
 pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     let ctx = ui.ctx().clone();
@@ -127,6 +150,17 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         });
     });
     ui.add_space(8.0);
+    let rec = &s.view["encoder"]["recording"];
+    if let Some(path) = rec["path"].as_str() {
+        ui.horizontal(|ui| {
+            mark(ui, Mark::Done, &recording(rec));
+            if ui.link("Show in Finder").clicked()
+                && let Err(e) = reveal(path)
+            {
+                backend::pages(ui.ctx()).lock().unwrap().errors.push(e);
+            }
+        });
+    }
     if past("cuts") {
         let n = step("cuts")["output"].as_array().map_or(0, Vec::len);
         ui.horizontal(|ui| {
