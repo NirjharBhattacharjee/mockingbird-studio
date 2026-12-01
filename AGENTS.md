@@ -9,8 +9,15 @@ The app is a Rust app: an MCP server, a job runner and one window. The
 window is Rust in `app/src/ui/`, built with egui (eframe).
 [docs/WINDOW.md](./docs/WINDOW.md) says how.
 
+Planned, not built: the app as the stream's encoder. It captures the
+screen, camera and sound, composites them, encodes them and sends them to
+the platforms the user turned on. [docs/ENCODER.md](./docs/ENCODER.md) has
+the plan.
+
 Not here:
 
+- OBS's code, or any other GPL code. The encoder is built on Apple's
+  frameworks and the public RTMP and FLV specifications.
 - Video rendering, transcription, looks, measuring. Those are mockingbird's
   tools. Call them; don't copy them.
 - Voice, score and research code. They stay in their own tools and run as
@@ -28,35 +35,45 @@ and say so. Don't implement it quietly.
   written by the user's agent through an MCP tool. The app stores and shows
   them.
 - No paywall, usage cap, licence key or telemetry. The app has no account of
-  its own. The one sign-in is to the user's own Google account, used only to
-  post to their YouTube channel, and everything else works without it. A
-  cloud render backend runs under the user's own cloud account, set up
-  outside the app. The app holds no cloud credentials.
+  its own. The one sign-in is to the user's own Google account. It's used to
+  post to their YouTube channel and, only if they turn chat on, to read
+  their own live chat (the `youtube.readonly` scope). Everything else works
+  without it. A cloud render backend runs under the user's own cloud
+  account, set up outside the app. The app holds no cloud credentials.
 - Network only for what the user asked for: the feeds they listed, downloads
   they approved, the YouTube upload they approved (Google's token
   and revoke addresses, `oauth2.googleapis.com/token` and
   `oauth2.googleapis.com/revoke`, and YouTube's API), and OBS on this Mac
-  (its WebSocket server on `127.0.0.1`, never another host). Nothing else.
-  The app itself contacts no cloud machine. The render backend the user set
-  in `config.toml` may.
+  (its WebSocket server on `127.0.0.1`, never another host). While the user
+  is live, two more: the broadcast itself, over RTMPS, to the ingest
+  address of each platform they turned on, and the live chat of each of
+  those platforms that has an API, read through that API. Nothing else.
+  The app itself contacts no render machine. The render backend the user
+  set in `config.toml` may.
 - mockingbird stays offline on this Mac. The one exception is the render
   backend the user chose, which may run mockingbird on a rented machine. It
   is given one render job's cuts and edit files and nothing else: not the
   recording, not a token, not another project. Before it calls a backend
   that isn't this Mac, the render job refuses an edit that names a file
   outside the stream's `cuts/` folder.
-- While a stream is live, nothing heavy starts and nothing is uploaded. A
-  stream doesn't start while an upload, or a render on the user's command,
-  is running. The job runner starts no job, the morning scan waits, and
-  the render backend is called only after the stream has ended.
+- While a stream is live, nothing heavy starts besides the stream, and
+  nothing but the broadcast is uploaded. The app's own encoder, its
+  outputs and the chat it reads are the stream. Nothing else is: no job,
+  no scan, no posting. A stream doesn't start while an upload, or a render
+  on the user's command, is running. The job runner starts no job, the
+  morning scan waits, and the render backend is called only after the
+  stream has ended.
 - The OBS password stays in OBS's own settings or the macOS Keychain. It
   never goes into a project folder, a config file, a log or a tool's reply.
 - Nothing is posted without an approval of the upload step in
   `project.toml`. A video goes up private unless the niche says otherwise.
 - The Google token stays in the macOS Keychain. It never goes into a project
   folder, a config file, a log or a tool's reply.
+- A platform's stream key stays in the macOS Keychain. It never goes into a
+  project folder, a config file, a log or a tool's reply.
 - The window is native Rust, built with egui (eframe). No webview, no
-  Electron, no bundled browser, no other toolkit.
+  Electron, no bundled browser, no other toolkit. The stream's compositor
+  isn't a UI toolkit: it draws video frames with Apple's frameworks.
 - Never open mockingbird's `data.db`. Talk to mockingbird through its MCP
   server or CLI.
 - Every step works with the window closed. The MCP tools and the CLI must do
@@ -64,7 +81,7 @@ and say so. Don't implement it quietly.
 - A render or long job never depends on the chat that started it.
 - Every approval is written to the project's `project.toml` with the time.
 - MIT, DCO sign-off, no CLA. Don't copy code under a licence that isn't
-  MIT-compatible.
+  MIT-compatible. OBS is GPL, so none of it is ported.
 
 ## Workflow
 

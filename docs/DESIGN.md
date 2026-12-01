@@ -7,6 +7,9 @@ and revised the same day after the owner's decisions.
 designed in full. M2 to M5 are designed far enough that M1's files don't have
 to change shape later. M6, live streams, is designed in [LIVE.md](./LIVE.md).
 M7, the window rebuilt in Rust, is designed in [WINDOW.md](./WINDOW.md).
+M8 to M14, the app as the stream's encoder, are planned in
+[ENCODER.md](./ENCODER.md). None of that is built, and where this document
+says what the app does today, it still does.
 
 ## The shape
 
@@ -609,7 +612,12 @@ looks in a feed.
   and a redirect to a port on 127.0.0.1 that it listens on for up to five
   minutes. It swaps the code for tokens and puts the refresh token and the
   client's details in the Keychain under the label.
-- The only scope asked for is `youtube.upload`.
+- The only scope asked for is `youtube.upload`. Reading live chat, planned
+  in [ENCODER.md](./ENCODER.md#chat), adds
+  `https://www.googleapis.com/auth/youtube.readonly`, asked for only when
+  the user turns chat on and signs in again. It's the narrowest scope
+  Google lists for `liveChatMessages.list` and `liveBroadcasts.list`. It
+  can read the channel and change nothing.
 - `youtube_status` lists the labels, whether each has a token, and the
   channel's name once an upload has told the app what it is. The upload
   scope can't ask Google for the name beforehand.
@@ -771,8 +779,13 @@ feeds = ["https://example.com/feed.xml"]
 - No telemetry and no update check. The app has no account of its own. The
   one sign-in is to your own Google account, and everything but posting
   works without it.
+- The encoder (M8 to M14, [ENCODER.md](./ENCODER.md)) adds two network
+  uses, both only while a stream is live: the broadcast, over RTMPS, to the
+  ingest address of each platform the user turned on, and reading the
+  stream's chat from YouTube's API. While live, nothing but the broadcast
+  is uploaded.
 - The Google token is in the Keychain. No operation returns it and nothing
-  logs it.
+  logs it. A platform's stream key is kept the same way.
 - Nothing is posted before the upload step's approval is in `project.toml`.
   An approval that came through MCP posts private.
 - The window loads nothing remote. It's native, with no web view, and
@@ -818,7 +831,9 @@ app/            the binary: arguments go to core, no arguments opens the window
 [WINDOW.md](./WINDOW.md#architecture).
 
 Two crates, so `cargo test -p studio-core` never builds the window. The
-library isn't named `core`, which is the name of Rust's own.
+library isn't named `core`, which is the name of Rust's own. The encoder
+adds a third, `encoder/`, for the same reason: see
+[ENCODER.md](./ENCODER.md#the-shape).
 
 Core's dependencies for M1: `serde`, `toml`, `serde_json`, `clap`, `rmcp`,
 and one time crate. M3 adds an HTTP client and Keychain access. M4 adds

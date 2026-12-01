@@ -5,6 +5,11 @@ their order and each one's "Done when" are in
 [PLAN.md](./PLAN.md#m7-the-window-rebuilt-in-rust). Cloud work (#79, #80)
 stays out.
 
+M8 redesigns the Stream page for the app's own encoder: see
+[ENCODER.md](./ENCODER.md#the-window-redesigned-m8). Where the two differ
+on the Stream page, ENCODER.md is the newer. Every other page stays as it
+is here.
+
 ## Why
 
 The owner opened the window and couldn't tell what the app was for. It opens
