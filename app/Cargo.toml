@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 studio-core = { path = "../core" }
+studio-encoder = { path = "../encoder" }
 serde_json = "1"
 jiff = "1"
 eframe = "0.33"
