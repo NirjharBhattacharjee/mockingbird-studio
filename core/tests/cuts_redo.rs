@@ -1,6 +1,7 @@
-//! A redo of an ended stream's `cuts` re-cuts every marker: it removes the
-//! cuts and transcripts, queues the prep job, sends `edits` back, and is
-//! written to project.toml. Refused while any job of the stream is queued or
+//! A redo of an ended stream's `cuts` re-cuts every marker: it queues the
+//! prep job (which overwrites each cut in `redo`), sends `edits` back, and is
+//! written to project.toml. It removes nothing, so no failure leaves a cut
+//! missing. Refused while any job of the stream is queued or
 //! running, and when prep can't be queued: then nothing is saved.
 
 use std::fs;
@@ -98,7 +99,8 @@ fn a_redo_of_cuts_queues_prep_again() {
     assert_eq!(v["prep_job"]["state"], "queued", "{v}");
     assert_ne!(v["prep_job"]["id"], first.as_str());
     for f in files {
-        assert!(!cuts.join(f).exists(), "{f} is still there");
+        let kept = fs::read_to_string(cuts.join(f)).unwrap();
+        assert_eq!(kept, "x", "{f} is left for prep to overwrite");
     }
     let s = run("status", json!({"project": dir})).unwrap();
     assert_eq!(s["steps"][0]["state"], "redo", "{s}");

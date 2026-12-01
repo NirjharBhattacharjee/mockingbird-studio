@@ -3,7 +3,8 @@
 //! re-encode (D11), have mockingbird transcribe it, then submit `cuts` with a
 //! `marked` segment per video. `stream_end` queues it; `job_start` with kind
 //! `prep` runs it again after a failure, and it skips what's already there.
-//! A redo of `cuts` removes the cuts and queues it again ([`recut`]).
+//! A redo of `cuts` queues it again ([`recut`]); in `redo` it makes every
+//! cut and transcript again, overwriting what's there.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,11 +118,10 @@ pub fn start(dir: PathBuf) -> Result<Job> {
 
 /// A redo of `cuts`, called with the project locked and `p` already sent
 /// back: refuses while any job of this stream is queued or running (a render
-/// may be reading the cuts), queues prep if the stream has ended
-/// (`stream_end` queues it otherwise), then removes each marker's cut and
-/// transcript so prep makes them all again. Prep reads the project under the
-/// same lock, so it runs only after this. An error leaves `p` unsaved; a
-/// prep queued before a failed removal finds `cuts` done and skips.
+/// may be reading the cuts), then queues prep if the stream has ended
+/// (`stream_end` queues it otherwise). Nothing is removed: prep sees `redo`
+/// and overwrites each cut and transcript. Prep reads the project under the
+/// same lock, so it runs only after the redo is saved.
 pub(crate) fn recut(dir: &Path, p: &Project) -> Result<Option<Job>> {
     if let Some(j) = jobs::list(Some(dir))
         .into_iter()
@@ -134,23 +134,21 @@ pub(crate) fn recut(dir: &Path, p: &Project) -> Result<Option<Job>> {
         .to_lowercase());
     }
     let ended = table::<Live>(p, "live")?.is_some_and(|l| l.state == LiveState::Ended);
-    let job = if ended {
-        Some(start(dir.to_path_buf())?)
+    if ended {
+        start(dir.to_path_buf()).map(Some)
     } else {
-        None
-    };
-    for m in table::<Vec<Marker>>(p, "marker")?.unwrap_or_default() {
-        let (video, text) = cut_files(dir, m.id);
-        for f in [video, text] {
-            match fs::remove_file(&f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("can't remove {}: {e}", f.display()));
-                }
-                _ => {}
-            }
-        }
+        Ok(None)
     }
-    Ok(job)
+}
+
+/// Whether prep makes every cut again (`Some(true)`, a redo), only the
+/// missing ones (`Some(false)`), or skips because `cuts` is submitted.
+fn rebuild(cuts: State) -> Option<bool> {
+    match cuts {
+        State::Todo => Some(false),
+        State::Redo => Some(true),
+        _ => None,
+    }
 }
 
 /// `mockingbird-studio prep <project>`, run by the runner.
@@ -271,9 +269,11 @@ fn prep(dir: &Path) -> Result<Value> {
     if live.state != LiveState::Ended {
         return Err("the stream is still live; prep runs after stream_end".into());
     }
-    if !matches!(p.step(CUTS)?.state, State::Todo | State::Redo) {
+    // Every write below goes through `whole` (a temp file, then a rename),
+    // so a redo overwrites a cut safely.
+    let Some(redo) = rebuild(p.step(CUTS)?.state) else {
         return Ok(json!({"skipped": "cuts is already submitted"}));
-    }
+    };
     let rec = PathBuf::from(
         live.recording
             .clone()
@@ -299,7 +299,7 @@ fn prep(dir: &Path) -> Result<Value> {
         };
         let start = keyframe(&ffprobe, &rec, s.from, zero);
         let (video, text) = cut_files(&dir, m.id);
-        if !video.is_file() {
+        if redo || !video.is_file() {
             whole(&video, |tmp| {
                 output(
                     Command::new(&ffmpeg)
@@ -313,7 +313,7 @@ fn prep(dir: &Path) -> Result<Value> {
                 .map(drop)
             })?;
         }
-        if !text.is_file() {
+        if redo || !text.is_file() {
             let mut args = json!({"path": video});
             if let Some(l) = &language {
                 args["language"] = l.clone().into();
@@ -390,6 +390,13 @@ mod tests {
         // Wholly past the end, or a length unknown.
         assert_eq!(stretch(4000.0, 1, 20.0, Some(3600.0)), None);
         assert_eq!(stretch(120.0, 1, 20.0, None), s(40.0, 140.0, 60.0, 120.0));
+    }
+
+    #[test]
+    fn a_redo_makes_every_cut_again() {
+        assert_eq!(rebuild(State::Todo), Some(false));
+        assert_eq!(rebuild(State::Redo), Some(true));
+        assert_eq!(rebuild(State::Done), None);
     }
 
     #[test]

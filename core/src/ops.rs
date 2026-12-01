@@ -208,7 +208,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "redo",
-        help: "Send a step back with a note saying what to change. On a stream's cuts step, also removes the cuts and, once the stream has ended, queues the prep job to make them again; refused while any job of the stream is queued or running.",
+        help: "Send a step back with a note saying what to change. On a stream's cuts step, the prep job makes every cut and transcript again (queued now if the stream has ended); refused while any job of the stream is queued or running. Jobs started without a project aren't checked.",
         args: &[PROJECT, STEP, req("note", Text, "What to change.")],
         run: redo,
     },
@@ -1134,8 +1134,9 @@ fn approve(a: &Args, via: Via) -> Result<Value> {
     Ok(v)
 }
 
-/// A redo of a stream's `cuts` also re-cuts every marker (see
-/// [`crate::prep::recut`]); any failure there leaves the redo unsaved.
+/// A redo of a stream's `cuts` also queues prep to re-cut every marker (see
+/// [`crate::prep::recut`]); a refusal there leaves the redo unsaved. Jobs
+/// started without a project aren't checked.
 fn redo(a: &Args, via: Via) -> Result<Value> {
     let step = a.text("step");
     let dir = a.project()?;
