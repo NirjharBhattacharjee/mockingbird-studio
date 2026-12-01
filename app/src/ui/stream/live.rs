@@ -406,7 +406,7 @@ fn chat(s: &State, enc: &Value, ui: &mut Ui) {
 
 /// The section under way: `stream_status`'s `section`, or worked out from
 /// the plan when it doesn't say (OBS before M11-1).
-fn section(s: &State) -> Option<Value> {
+pub(super) fn section(s: &State) -> Option<Value> {
     // Null: nothing is under way.
     if let Some(sec) = s.view.get("section") {
         return sec.is_object().then(|| sec.clone());

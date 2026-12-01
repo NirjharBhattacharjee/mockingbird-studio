@@ -927,6 +927,13 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         }
         Some(e) => return Err(format!("encoder should be obs or studio, not {e:?}")),
     }
+    let card = match a.opt("card").as_deref() {
+        None => None,
+        Some("on") => Some(Some(true)),
+        Some("off") => Some(Some(false)),
+        Some("") => Some(None),
+        Some(c) => return Err(format!("card should be on or off, not {c:?}")),
+    };
     let upload = a.number("upload_mbps");
     if upload.is_some_and(|u| u <= 0.0) {
         return Err("upload_mbps is more than 0".into());
@@ -935,6 +942,7 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         || pad.is_some()
         || encoder.is_some()
         || upload.is_some()
+        || card.is_some()
         || TEXTS.iter().any(|k| a.opt(k).is_some())
     {
         store::update_config(|c| {
@@ -961,6 +969,11 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
             }
             if let Some(u) = upload {
                 live.insert("upload_mbps".into(), u.into());
+            }
+            match card {
+                Some(Some(on)) => drop(live.insert("card".into(), on.into())),
+                Some(None) => drop(live.remove("card")),
+                None => {}
             }
             if let Some(keys) = keys {
                 let table = live
@@ -1001,6 +1014,12 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         "model": field("model"),
         "instructions": field("instructions"),
         "encoder": field("encoder").unwrap_or("obs"),
+        // Unset, the card is on with Studio's encoder only: OBS's capture
+        // can't leave it out (docs/ENCODER.md, "The plan card").
+        "card": live
+            .and_then(|l| l.get("card"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(field("encoder") == Some("studio")),
         "upload_mbps": live
             .and_then(|l| l.get("upload_mbps"))
             .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))),

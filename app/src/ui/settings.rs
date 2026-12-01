@@ -8,7 +8,7 @@ use eframe::egui::{Color32, ComboBox, Context, Frame, RichText, ScrollArea, Text
 use serde_json::{Map, Value, json};
 
 use super::backend::{self, Backend, page};
-use super::{Page, theme};
+use super::{Page, card, theme};
 
 /// How often the footer asks OBS what it's doing.
 const OBS_EVERY: Duration = Duration::from_secs(10);
@@ -131,6 +131,8 @@ impl State {
                 self.form = Form::from(&v);
                 self.live = v;
             }
+            // The card's switch: the typed fields stay as they are.
+            "card" => self.live = v,
             "obs" => self.obs = v,
             "youtube_status" => {
                 self.channels = v["channels"].as_array().cloned().unwrap_or_default()
@@ -342,6 +344,7 @@ fn stream(s: &mut State, b: &Backend, ui: &mut Ui) {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
+        card_switch(s, b, ui);
         let backend = match (s.live["backend"].as_str(), s.live["backend_error"].as_str()) {
             (Some(b), _) => format!("Render backend: {b}. Set in config.toml."),
             (None, Some(e)) => format!("Render backend: {e}"),
@@ -361,6 +364,35 @@ fn stream(s: &mut State, b: &Backend, ui: &mut Ui) {
             pick_folder(b);
         }
     });
+}
+
+/// The plan card's switch. Turning it on with OBS as the encoder asks
+/// first, since OBS's capture can't leave the card out.
+fn card_switch(s: &mut State, b: &Backend, ui: &mut Ui) {
+    let set = |on: bool| json!({"card": if on { "on" } else { "off" }});
+    let mut on = s.live["card"] == true;
+    if ui
+        .checkbox(&mut on, "Show the plan card while live")
+        .changed()
+    {
+        if on && s.live["encoder"] != "studio" {
+            s.confirm = Some("card".into());
+        } else {
+            b.send("live_settings", set(on), "card");
+        }
+    }
+    if s.confirm.as_deref() == Some("card") {
+        ui.label(RichText::new(card::WARNING).color(theme::WARN));
+        ui.horizontal(|ui| {
+            if ui.button("Turn the card on").clicked() {
+                s.confirm = None;
+                b.send("live_settings", set(true), "card");
+            }
+            if ui.button("Cancel").clicked() {
+                s.confirm = None;
+            }
+        });
+    }
 }
 
 /// The fields that differ from what core last read, as `live_settings` args.

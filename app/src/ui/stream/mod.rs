@@ -387,6 +387,20 @@ pub fn live_for(ctx: &Context) -> Option<i64> {
     with(ctx, |s, _| s.live().then(|| now() - s.started()))
 }
 
+/// What the plan card shows while a stream is live: the section under way
+/// and the agent's latest suggestion. None when no stream is live, or every
+/// section is ticked.
+pub fn card(ctx: &Context) -> Option<Value> {
+    with(ctx, |s, _| {
+        let mut c = s.live().then(|| live::section(s)).flatten()?;
+        c["suggestion"] = s.view["suggestions"]
+            .as_array()
+            .and_then(|l| l.last())
+            .map_or(Value::Null, |x| x["text"].clone());
+        Some(c)
+    })
+}
+
 /// The page, and the page a link on it asks for.
 pub fn show(ui: &mut Ui) -> Option<Page> {
     let ctx = ui.ctx().clone();

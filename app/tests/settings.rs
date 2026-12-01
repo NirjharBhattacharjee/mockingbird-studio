@@ -279,3 +279,39 @@ fn settings_reads_config_toml_again_when_it_opens() {
         st(h, |s| s.live["folder"] == "/elsewhere")
     });
 }
+
+#[test]
+fn the_card_is_off_with_obs_and_warns_before_it_turns_on() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    // Unset, with OBS as the encoder: off.
+    assert_eq!(st(&h, |s| s.live["card"].clone()), json!(false));
+    go(&mut h, "Settings");
+    press(&mut h, "Show the plan card while live");
+    // The warning first, and nothing written yet.
+    h.get_by_label_contains("Viewers may see the card");
+    assert!(!fs::read_to_string(config()).unwrap().contains("card"));
+    press(&mut h, "Cancel");
+    assert!(
+        h.query_by_label_contains("Viewers may see the card")
+            .is_none()
+    );
+    press(&mut h, "Show the plan card while live");
+    press(&mut h, "Turn the card on");
+    until(&mut h, "the card on", |h| st(h, |s| s.live["card"] == true));
+    assert!(
+        fs::read_to_string(config())
+            .unwrap()
+            .contains("card = true")
+    );
+    // Off again needs no warning.
+    press(&mut h, "Show the plan card while live");
+    until(&mut h, "the card off", |h| {
+        st(h, |s| s.live["card"] == false)
+    });
+    assert!(
+        h.query_by_label_contains("Viewers may see the card")
+            .is_none()
+    );
+}
