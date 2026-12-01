@@ -1,7 +1,8 @@
 //! The Stream page's Set up step with Studio as the encoder, on a home of
 //! its own. Platforms, layouts, keys and the go-live check are the real
-//! operations, keys in the Keychain's test folder. The encoder isn't in
-//! this build, so `stream_status` gets ENCODER.md's sample `encoder` block.
+//! operations, keys in the Keychain's test folder. No encoder runs here:
+//! `preview` answers ENCODER.md's sample `encoder` block (encoder_window.rs
+//! runs the real one, with no capture).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,25 +82,21 @@ fn key(name: &str, key: &str) {
 }
 
 /// The real operations, OBS there, and ENCODER.md's sample `encoder`
-/// block in `stream_status`.
+/// block from `preview`.
 fn sample(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "obs_check" => Ok(json!({"reachable": true, "port": 4455, "version": "31.0.0",
             "recording": false, "streaming": false})),
-        "stream_status" => {
-            let mut v = backend::window(name, args)?;
-            v["encoder"] = json!({
-                "state": "preview", "since": null, "error": null, "recording": null,
-                "sources": {
-                    "screen": {"name": "Display 1", "ok": true},
-                    "camera": {"name": "FaceTime HD Camera", "ok": true},
-                    "mic": {"name": "MacBook Pro Microphone", "ok": true, "level": 0.42},
-                    "system_sound": {"on": true, "level": 0.10}
-                },
-                "layouts": [], "outputs": [], "chat": null, "poll": null
-            });
-            Ok(v)
-        }
+        "preview" => Ok(json!({
+            "state": "preview", "since": null, "error": null, "recording": null,
+            "sources": {
+                "screen": {"name": "Display 1", "ok": true},
+                "camera": {"name": "FaceTime HD Camera", "ok": true},
+                "mic": {"name": "MacBook Pro Microphone", "ok": true, "level": 0.42},
+                "system_sound": {"on": true, "level": 0.10}
+            },
+            "layouts": [], "outputs": [], "chat": null, "poll": null
+        })),
         _ => backend::window(name, args),
     }
 }
@@ -153,7 +150,7 @@ fn two_layouts_each_with_its_platforms_and_one_switched_off() {
     });
     h.get_by_label("→ youtube");
     h.get_by_label("→ instagram");
-    h.get_by_label("Display 1");
+    h.get_by_label("Mic: MacBook Pro Microphone");
     h.get_by_label_contains("about 11.3 Mbps for 2 platforms");
     assert!(enabled(&h, "● Go live on 2 platforms"));
     assert!(enabled(&h, "Record only"));
@@ -268,17 +265,6 @@ fn the_upload_line_turns_amber_over_three_quarters() {
     });
     // A warning doesn't stop the stream.
     assert!(enabled(&h, "● Go live on 2 platforms"));
-}
-
-#[test]
-fn without_the_encoder_set_up_says_it_isnt_in_this_build() {
-    let _one = setup(TWO);
-    key("youtube", "yt-secret-1");
-    key("instagram", "ig-secret-1");
-    let mut h = open(backend::window, 1.0);
-    until(&mut h, "the check", |h| shows(h, "Horizontal 1920×1080"));
-    h.get_by_label("Studio's encoder isn't in this build yet.");
-    assert!(!enabled(&h, "● Go live on 2 platforms"));
 }
 
 #[test]

@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    Color32, ComboBox, Context, Frame, Label, RadioButton, RichText, ScrollArea, TextEdit, Ui,
-};
+use eframe::egui::{Color32, ComboBox, Context, Frame, RichText, ScrollArea, TextEdit, Ui};
 use serde_json::{Map, Value, json};
 
 use super::backend::{self, Backend, page};
@@ -165,8 +163,14 @@ impl State {
         match to {
             // The card's switch resets no typed field: see above.
             "live_settings" | "live" | "line" | "card" => self.live = v,
+            "encoder" => {
+                self.live = v;
+                b.quiet("go_live_check", json!({}), "check");
+            }
             "obs" => self.obs = v,
             "check" => self.check = v,
+            // A permission asked: Welcome's rows follow.
+            "asked" => b.quiet("go_live_check", json!({}), "check"),
             "youtube_status" => {
                 self.channels = v["channels"].as_array().cloned().unwrap_or_default()
             }
@@ -488,16 +492,12 @@ fn encoder(s: &mut State, b: &Backend, ui: &mut Ui) {
     group(ui, "Encoder", |ui| {
         let studio = s.studio();
         ui.horizontal(|ui| {
-            if ui.radio(!studio, "OBS").clicked() && studio {
-                b.send("live_settings", json!({"encoder": "obs"}), "live");
+            for (on, word, name) in [(!studio, "OBS", "obs"), (studio, "Studio", "studio")] {
+                if ui.radio(on, word).clicked() && !on {
+                    b.send("live_settings", json!({"encoder": name}), "encoder");
+                }
             }
-            // ponytail: off until M9-7, when core takes `studio`.
-            ui.add_enabled(false, RadioButton::new(studio, "Studio"));
         });
-        if !studio {
-            let why = "Studio can't be chosen yet: its own encoder isn't in this build. Until then OBS sends the stream.";
-            ui.add(Label::new(RichText::new(why).color(theme::DIM)).wrap());
-        }
         ui.add_space(8.0);
         ui.label("Platforms");
         platforms::show(ui);

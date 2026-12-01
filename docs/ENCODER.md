@@ -729,6 +729,7 @@ arguments can change in the task that builds each one.
 | `layouts` | | The built-in layouts and the ones in `config.toml`. |
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
 | `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. |
+| `permission_ask` | what | Has macOS ask the user to let Studio use the camera or the microphone (`what` is `camera` or `mic`), through a new instance of Studio's bundle, and replies with the permissions. Welcome's and Set up's Ask buttons call it. Nothing else makes a prompt appear. |
 | `preview` | on | Starts or stops the encoder in its preview state. Refused while an upload or a render on the user's command is running. |
 | `chat` | project?, after? | Up to 100 recent messages from the stream's `chat.jsonl`, each with its line number, and `last`, the line to pass as `after` next time. |
 | `chat_show` | id?, project? | Puts one message on the stream until the next, or with no id takes it off. |

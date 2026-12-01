@@ -3,10 +3,13 @@
 //! Go live. With Studio as the encoder it's ENCODER.md's second screen: a
 //! preview per layout in use, the sources, the checks, the platform rows,
 //! the upload against the line, where the recording goes, then Record only
-//! and Go live.
+//! and Go live. While it shows, the encoder runs in its preview state.
+
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Button, Color32, Context, Frame, Label, Layout, RichText, Sense, TextEdit, Ui, vec2,
+    Button, Color32, ComboBox, Context, Image, Label, Layout, RichText, Sense, StrokeKind,
+    TextEdit, TextureHandle, Ui, vec2,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -134,20 +137,35 @@ fn go_live(s: &mut State, b: &Backend, folder: &str) {
     }
 }
 
+/// How often the preview is asked to keep going: well inside the ten
+/// minutes it runs unasked.
+const RENEW: Duration = Duration::from_secs(60);
+
+/// How often the encoder's status is read, for the meters.
+const STATUS: Duration = Duration::from_secs(1);
+
 /// Set up's own state with Studio as the encoder.
 #[derive(Default)]
 struct Studio {
     /// `go_live_check`'s last reply.
     check: Value,
-    /// `stream_status`'s `encoder` block; `Null` while this build has no
-    /// encoder.
+    /// The encoder's status, as `preview` last said.
     encoder: Value,
+    /// `sources`' last reply: what can be chosen, and what is.
+    sources: Value,
+    /// This page started the preview, and hasn't stopped it.
+    previewing: bool,
+    /// When `preview` was last asked to keep going.
+    renewed: Option<Instant>,
+    /// When the status was last asked for, and whether it's on its way.
+    polled: Option<Instant>,
+    polling: bool,
+    /// Why the preview was refused, in plain words.
+    refused: Option<String>,
     /// The platform rows' change count the check was asked at.
     asked: Option<u64>,
     /// The line's speed as typed, while it's being changed.
     line: Option<String>,
-    /// What Record only said.
-    note: Option<String>,
     /// Why the line's speed as typed was refused.
     line_note: Option<String>,
     /// A new stream's folder, for the folder and title it was worked out
@@ -157,16 +175,77 @@ struct Studio {
 }
 
 impl Studio {
-    fn take(&mut self, to: &str, result: Result<Value, String>) {
+    fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
+        if to == "status" {
+            self.polling = false;
+        }
         match (to, result) {
             ("check", Ok(v)) => self.check = v,
-            ("status", Ok(v)) => self.encoder = v["encoder"].clone(),
+            ("status", Ok(v)) => self.encoder = v,
+            ("preview", Ok(v)) => {
+                self.refused = None;
+                self.encoder = v;
+            }
+            ("preview", Err(e)) => {
+                self.previewing = false;
+                self.refused = Some(refused(&e));
+            }
+            // The encoder reads the sources when it starts: start it again.
+            ("chose", Ok(v)) => {
+                self.sources = v;
+                self.asked = None;
+                if self.previewing {
+                    b.quiet("preview", json!({"on": "no"}), "restart");
+                }
+            }
+            ("restart", _) if self.previewing => {
+                self.renewed = Some(Instant::now());
+                b.quiet("preview", json!({"on": "yes"}), "preview");
+            }
+            ("sources", Ok(v)) => self.sources = v,
+            ("asked", _) => self.asked = None,
             // The check is asked again with the line it read back.
             ("line", Ok(_)) => {
                 self.line = None;
                 self.asked = None;
             }
             _ => {}
+        }
+    }
+}
+
+/// A preview refused because an upload or a render is running, in plain
+/// words with the job; anything else as core said it.
+fn refused(e: &str) -> String {
+    let job = e
+        .split_once("the ")
+        .and_then(|(_, r)| r.split_once(" is running"))
+        .map(|(j, _)| j);
+    match job {
+        Some(j) if j.starts_with("youtube job") => {
+            format!("No preview while an upload runs ({j}). Wait for it, or cancel it on Activity.")
+        }
+        Some(j) if j.starts_with("render job") => {
+            format!("No preview while a render runs ({j}). Wait for it, or cancel it on Activity.")
+        }
+        _ => format!("No preview: {e}"),
+    }
+}
+
+/// Set up is left: the preview it started stops, unless the stream it
+/// set up is live (or on its way), which took the preview over.
+pub(super) fn left(s: &State, ctx: &Context) {
+    let held = page::<Studio>(ctx);
+    let mut held = held.lock().unwrap();
+    let backend::Page {
+        backend: sb,
+        state: st,
+    } = &mut *held;
+    let gone = st.seen.is_some_and(|p| p + 1 < ctx.cumulative_pass_nr());
+    if st.previewing && gone {
+        st.previewing = false;
+        if !s.going_live && s.view["live"]["state"].is_null() {
+            sb.quiet("preview", json!({"on": "no"}), "stopped");
         }
     }
 }
@@ -189,32 +268,78 @@ fn meter(ui: &mut Ui, level: f64) {
     p.rect_filled(lit, 2.0, theme::READY);
 }
 
-/// A preview of one layout, sized to its shape, labelled with what it is
-/// and the platforms it feeds.
-fn preview(ui: &mut Ui, layout: &Value, feeds: &[String], height: f32) {
+/// A preview of one layout, sized to its shape, with the encoder's
+/// picture of it when there is one, labelled with what it is and the
+/// platforms it feeds.
+fn preview(
+    ui: &mut Ui,
+    layout: &Value,
+    feeds: &[String],
+    height: f32,
+    picture: Option<TextureHandle>,
+) {
     let name = layout["name"].as_str().unwrap_or_default();
     let (w, h) = (
         layout["width"].as_f64().unwrap_or(16.0),
         layout["height"].as_f64().unwrap_or(9.0),
     );
-    let width = height * (w / h) as f32;
-    // ponytail: a frame with no picture; M9-7 draws the encoder's preview.
-    Frame::new()
-        .fill(Color32::BLACK)
-        .stroke((1.0, theme::BORDER))
-        .corner_radius(6)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_min_size(vec2(width - 24.0, height - 24.0));
-            ui.set_max_width(width - 24.0);
-            ui.vertical(|ui| {
-                ui.label(format!("{} {w}×{h}", platforms::title(name)));
-                ui.add(
-                    Label::new(RichText::new(format!("→ {}", feeds.join(", "))).color(theme::DIM))
-                        .wrap(),
+    let size = vec2(height * (w / h) as f32, height);
+    ui.vertical(|ui| {
+        ui.set_max_width(size.x.max(120.0));
+        match picture {
+            Some(t) => {
+                ui.add(Image::new(&t).fit_to_exact_size(size).corner_radius(6));
+            }
+            None => {
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                ui.painter().rect(
+                    r,
+                    6,
+                    Color32::BLACK,
+                    (1.0, theme::BORDER),
+                    StrokeKind::Inside,
                 );
-            });
-        });
+            }
+        }
+        ui.label(format!("{} {w}×{h}", platforms::title(name)));
+        let to = match feeds {
+            [] => "Recorded only".to_string(),
+            f => format!("→ {}", f.join(", ")),
+        };
+        ui.add(Label::new(RichText::new(to).color(theme::DIM)).wrap());
+    });
+}
+
+/// A menu of `choices` (value, words), calling `sources` with `key` set
+/// to the one picked.
+fn menu(
+    ui: &mut Ui,
+    sb: &Backend,
+    word: &str,
+    key: &str,
+    chosen: &str,
+    choices: &[(String, String)],
+) {
+    let shown = choices
+        .iter()
+        .find(|(v, _)| v == chosen)
+        .map_or("None", |(_, w)| w.as_str());
+    ui.horizontal(|ui| {
+        let l = ui.label(word);
+        ComboBox::from_id_salt(key)
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (v, w) in choices {
+                    if ui.selectable_label(v == chosen, w).clicked() && v != chosen {
+                        let mut args = json!({});
+                        args[key] = json!(v);
+                        sb.send("sources", args, "chose");
+                    }
+                }
+            })
+            .response
+            .labelled_by(l.id);
+    });
 }
 
 fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) {
@@ -226,13 +351,29 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         state: st,
     } = &mut *held;
     for r in sb.replies() {
-        st.take(r.to, r.result);
+        st.take(r.to, r.result, sb);
     }
     if backend::opened(&mut st.seen, ctx) {
         st.asked = None;
         st.dir = None;
-        sb.quiet("stream_status", json!({}), "status");
+        st.refused = None;
+        st.renewed = None;
+        sb.quiet("sources", json!({}), "sources");
     }
+    // Started on showing, then kept going, so it isn't stopped under the
+    // page. A refusal waits for Try again.
+    if st.refused.is_none() && st.renewed.is_none_or(|t| t.elapsed() >= RENEW) {
+        st.renewed = Some(Instant::now());
+        st.previewing = true;
+        sb.quiet("preview", json!({"on": "yes"}), "preview");
+    }
+    if !st.polling && st.polled.is_none_or(|t| t.elapsed() >= STATUS) {
+        st.polled = Some(Instant::now());
+        st.polling = true;
+        sb.quiet("preview", json!({}), "status");
+    }
+    // The pictures change five times a second.
+    ctx.request_repaint_after(Duration::from_millis(200));
     if st.asked != Some(changes) {
         st.asked = Some(changes);
         let mut args = json!({});
@@ -255,37 +396,124 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     };
     ui.heading("Set up");
     ui.horizontal_top(|ui| {
-        for name in check["layouts"].as_array().into_iter().flatten() {
-            let name = name.as_str().unwrap_or_default();
-            let layout = platforms::with(ctx, |p, _| p.layout(name).cloned())
-                .unwrap_or_else(|| json!({"name": name}));
-            preview(ui, &layout, &feeds(name), 220.0);
+        if let Some(why) = st.refused.clone() {
+            // Where the previews would be.
+            ui.vertical(|ui| {
+                ui.set_max_width(400.0);
+                ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
+                if ui.button("Try again").clicked() {
+                    st.refused = None;
+                    st.renewed = None;
+                }
+            });
+        } else {
+            // The encoder's layouts once it runs: the recorded one too,
+            // with no platform on.
+            let drawn: Vec<String> = st.encoder["layouts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| &l["name"])
+                .chain(check["layouts"].as_array().into_iter().flatten())
+                .filter_map(|n| n.as_str().map(String::from))
+                .fold(vec![], |mut v, n| {
+                    if !v.contains(&n) {
+                        v.push(n);
+                    }
+                    v
+                });
+            for name in &drawn {
+                let name = name.as_str();
+                let layout = platforms::with(ctx, |p, _| p.layout(name).cloned())
+                    .unwrap_or_else(|| json!({"name": name}));
+                let picture = st.encoder["layouts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|l| l["name"] == name)
+                    .and_then(|l| l["preview"].as_str())
+                    .and_then(|p| super::picture(ctx, &mut s.frames, p));
+                preview(ui, &layout, &feeds(name), 220.0, picture);
+            }
         }
         ui.vertical(|ui| {
             ui.label(RichText::new("Sources").text_style(theme::section()));
             let src = &st.encoder["sources"];
-            if st.encoder.is_null() {
-                let why = "Studio's encoder isn't in this build yet, so there are no previews or sources.";
-                ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
-            }
-            for (k, word) in [("screen", "Screen"), ("camera", "Camera"), ("mic", "Mic")] {
-                let Some(name) = src[k]["name"].as_str() else {
-                    continue;
-                };
+            let list = |k: &str| -> Vec<String> {
+                st.sources[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            };
+            let chosen = |k: &str| {
+                st.sources["chosen"][k]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let mut screens: Vec<(String, String)> = st.sources["displays"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| {
+                    (
+                        d["id"].as_str().unwrap_or_default().into(),
+                        d["name"].as_str().unwrap_or_default().into(),
+                    )
+                })
+                .collect();
+            screens.extend(
+                list("apps")
+                    .into_iter()
+                    .map(|a| (format!("window:{a}"), format!("{a}'s window"))),
+            );
+            let none = || vec![(String::new(), "None".to_string())];
+            let named = |k: &str| {
+                let mut v = none();
+                v.extend(list(k).into_iter().map(|n| (n.clone(), n)));
+                v
+            };
+            if st.sources.is_object() {
+                menu(ui, sb, "Screen", "screen", &chosen("screen"), &screens);
+                menu(
+                    ui,
+                    sb,
+                    "Camera",
+                    "camera",
+                    &chosen("camera"),
+                    &named("cameras"),
+                );
+                menu(ui, sb, "Mic", "mic", &chosen("mic"), &named("mics"));
+                let mut on = st.sources["chosen"]["system_sound"] == true;
                 ui.horizontal(|ui| {
-                    ui.label(word);
-                    let colour = if src[k]["ok"] == true { theme::TEXT } else { theme::WARN };
-                    ui.label(RichText::new(name).color(colour));
-                    if let Some(l) = src[k]["level"].as_f64() {
+                    if ui.checkbox(&mut on, "System sound").changed() {
+                        let yes = if on { "yes" } else { "no" };
+                        sb.send("sources", json!({"system_sound": yes}), "chose");
+                    }
+                    if let Some(l) = src["system_sound"]["level"].as_f64().filter(|_| on) {
                         meter(ui, l);
                     }
                 });
             }
-            if src["system_sound"].is_object() {
+            // What the encoder has: a source it can't get, and the levels.
+            for (k, word) in [("screen", "Screen"), ("camera", "Camera"), ("mic", "Mic")] {
+                let Some(name) = src[k]["name"].as_str() else {
+                    continue;
+                };
+                let level = src[k]["level"].as_f64();
+                if src[k]["ok"] == true && level.is_none() {
+                    continue;
+                }
                 ui.horizontal(|ui| {
-                    let on = src["system_sound"]["on"] == true;
-                    ui.label(format!("System sound {}", if on { "on" } else { "off" }));
-                    if let Some(l) = src["system_sound"]["level"].as_f64().filter(|_| on) {
+                    let colour = if src[k]["ok"] == true {
+                        theme::TEXT
+                    } else {
+                        theme::WARN
+                    };
+                    ui.label(RichText::new(format!("{word}: {name}")).color(colour));
+                    if let Some(l) = level {
                         meter(ui, l);
                     }
                 });
@@ -297,12 +525,29 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 ui.label(RichText::new(format!("✓ {:.0} GB free", free / 1e9)).color(theme::READY));
             }
             for p in check["problems"].as_array().into_iter().flatten() {
-                let text = RichText::new(format!("✕ {}", p.as_str().unwrap_or_default())).color(theme::LIVE);
+                let text = RichText::new(format!("✕ {}", p.as_str().unwrap_or_default()))
+                    .color(theme::LIVE);
                 ui.add(Label::new(text).wrap());
             }
-            for w in check["warnings"].as_array().into_iter().flatten() {
-                let text = RichText::new(format!("! {}", w.as_str().unwrap_or_default())).color(theme::WARN);
+            // The encoder's own, such as a [[layout]] it couldn't draw.
+            let own = st.encoder["warning"].as_str().map(|w| json!(w));
+            for w in check["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(own.as_ref())
+            {
+                let text = RichText::new(format!("! {}", w.as_str().unwrap_or_default()))
+                    .color(theme::WARN);
                 ui.add(Label::new(text).wrap());
+            }
+            // Nothing else has macOS ask: Studio asks only when told to.
+            for (k, word) in [("camera", "camera"), ("mic", "microphone")] {
+                if check["permissions"][k] == "not_asked"
+                    && ui.button(format!("Ask for the {word}")).clicked()
+                {
+                    sb.send("permission_ask", json!({"what": k}), "asked");
+                }
             }
         });
     });
@@ -374,7 +619,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     ui.add_space(16.0);
     let problems = check["problems"].as_array().is_none_or(|p| !p.is_empty());
     let new = s.view.is_null();
-    let ready = !s.going_live && !st.encoder.is_null() && !problems && (!new || !folder.is_empty());
+    let ready = !s.going_live && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
             let word = match on.len() {
@@ -387,24 +632,15 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             if ui.add_enabled(ready, go).clicked() {
                 go_live(s, b, folder);
             }
-            // ponytail: says so until M9-7 makes it call stream_start.
             if ui
                 .add_enabled(ready, Button::new("Record only").min_size(theme::GO))
                 .clicked()
             {
-                st.note = Some("Record only comes with Studio's encoder.".into());
+                go_live(s, b, folder);
             }
-            let why = if problems && !check.is_null() {
-                Some("Fix what's marked ✕ above to go live.")
-            } else if st.encoder.is_null() {
-                Some("Studio's encoder isn't in this build yet.")
-            } else {
-                None
-            };
-            for line in [s.start_error.as_deref(), st.note.as_deref(), why]
-                .into_iter()
-                .flatten()
-            {
+            let why =
+                (problems && !check.is_null()).then_some("Fix what's marked ✕ above to go live.");
+            for line in [s.start_error.as_deref(), why].into_iter().flatten() {
                 ui.add(Label::new(line).wrap());
             }
         });

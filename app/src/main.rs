@@ -13,6 +13,7 @@ fn main() -> ExitCode {
         Some("render") => studio_core::render::run(&args[1..]),
         Some("youtube-upload") => studio_core::upload::run(&args[1..]),
         Some("permissions") => studio_core::sources::print_permissions(),
+        Some("ask") if args.len() == 2 => studio_core::sources::print_ask(&args[1]),
         // The encoder process itself, let start by `preview` or
         // `stream_start` under the live file's lock. `starting` names
         // whoever started it (through LaunchServices, the `open` waiting on

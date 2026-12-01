@@ -19,7 +19,7 @@ use super::super::card;
 use super::super::keys;
 use super::super::settings;
 use super::super::theme;
-use super::{POLL, State, hms, now, secs};
+use super::{Frames, POLL, State, hms, now, secs};
 use crate::media::text;
 
 /// How long the agent can be quiet before the page asks about `/loop`.
@@ -123,6 +123,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             }
         });
     }
+    if let Some(w) = enc["warning"].as_str() {
+        ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
     for o in enc["outputs"].as_array().into_iter().flatten() {
         if let Some(e) = o["error"].as_str() {
             let name = platform(o["platform"].as_str().unwrap_or_default());
@@ -166,7 +169,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     }
     if studio {
         ui.columns(2, |c| {
-            previews(&enc, &mut c[0]);
+            previews(&enc, &mut s.frames, &mut c[0]);
             meters(&enc, &mut c[0]);
             poll(&enc, &mut c[0]);
             tabs(s, b, &enc, &mut c[1])
@@ -283,13 +286,12 @@ fn health(enc: &Value, ui: &mut Ui) {
     ui.label(RichText::new(format!("late {:.1}%", late * 100.0)).color(colour));
 }
 
-/// Each layout's frame, the first large and the rest small, saying which
+/// Each layout's picture, the first large and the rest small, saying which
 /// platforms get it.
-// ponytail: an empty frame for now; M9-7 draws the encoder's preview JPEG in it.
-fn previews(enc: &Value, ui: &mut Ui) {
+fn previews(enc: &Value, frames: &mut Frames, ui: &mut Ui) {
     let outputs = enc["outputs"].as_array().cloned().unwrap_or_default();
     let layouts = enc["layouts"].as_array().cloned().unwrap_or_default();
-    let frame = |l: &Value, ui: &mut Ui, main: bool| {
+    let mut frame = |l: &Value, ui: &mut Ui, main: bool| {
         let name = l["name"].as_str().unwrap_or_default();
         let short = match name {
             "horizontal" => "Horizontal".to_string(),
@@ -317,13 +319,22 @@ fn previews(enc: &Value, ui: &mut Ui) {
             vec2(120.0 / tall, 120.0)
         };
         let (r, hover) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().rect_filled(r, 8, theme::RAISED);
+        let shown = l["preview"]
+            .as_str()
+            .and_then(|p| super::picture(ui.ctx(), frames, p));
         // A small frame has room for the layout's name only.
-        let text = if main { title.clone() } else { short };
-        ui.put(
-            r.shrink(4.0),
-            Label::new(RichText::new(text).color(theme::DIM)),
-        );
+        let text = RichText::new(if main { title.clone() } else { short }).color(theme::DIM);
+        match shown {
+            // Under the picture, so it hides nothing.
+            Some(t) => {
+                Image::new(&t).corner_radius(8).paint_at(ui, r);
+                ui.label(text);
+            }
+            None => {
+                ui.painter().rect_filled(r, 8, theme::RAISED);
+                ui.put(r.shrink(4.0), Label::new(text));
+            }
+        }
         hover.on_hover_text(title);
     };
     let Some((first, rest)) = layouts.split_first() else {
@@ -332,7 +343,7 @@ fn previews(enc: &Value, ui: &mut Ui) {
     frame(first, ui, true);
     ui.horizontal(|ui| {
         for l in rest {
-            frame(l, ui, false);
+            ui.vertical(|ui| frame(l, ui, false));
         }
     });
 }

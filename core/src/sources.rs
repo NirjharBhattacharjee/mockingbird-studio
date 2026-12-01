@@ -8,7 +8,9 @@
 //! process asking, and a process started from a terminal is the terminal's.
 //! So the permissions are asked by a new instance of Studio's bundle,
 //! started through LaunchServices, as the encoder is (E-S8). No prompt
-//! appears: nothing here asks macOS for a permission.
+//! appears, except from `permission_ask`, which the user starts with a
+//! button: macOS asks for the camera or the microphone only when an app
+//! asks it to.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -341,10 +343,51 @@ pub fn print_permissions() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// `mockingbird-studio ask <camera|mic>`: asks macOS to let Studio use
+/// it, waits for the user's answer, then prints [`here`]. Started through
+/// LaunchServices by [`permission_ask`], so the prompt names Studio.
+pub fn print_ask(what: &str) -> std::process::ExitCode {
+    let kind = match what {
+        "camera" => unsafe { AVMediaTypeVideo },
+        "mic" => unsafe { AVMediaTypeAudio },
+        _ => None,
+    };
+    let Some(kind) = kind else {
+        eprintln!("ask takes camera or mic, not {what:?}");
+        return std::process::ExitCode::FAILURE;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let done = block2::RcBlock::new(move |_: objc2::runtime::Bool| {
+        let _ = tx.send(());
+    });
+    // SAFETY: a media type macOS gave, and a block it may call on any thread.
+    unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(kind, &done) };
+    let _ = rx.recv();
+    print_permissions()
+}
+
+/// `permission_ask`: has macOS ask the user to let Studio use the camera
+/// or the microphone, and answers the permissions after. macOS asks once:
+/// after that it's changed in System Settings. Debug builds with
+/// `MOCKINGBIRD_STUDIO_PERMISSIONS` answer the faked ones and ask nothing.
+pub(crate) fn permission_ask(a: &Args, _: Via) -> Result<Value> {
+    let what = a.text("what");
+    if !matches!(what.as_str(), "camera" | "mic") {
+        return Err(format!("what should be camera or mic, not {what:?}"));
+    }
+    ask_studio(&["ask", &what])
+}
+
 /// Studio's permissions, asked by a new instance of its bundle. Debug
 /// builds take `MOCKINGBIRD_STUDIO_PERMISSIONS`, such as
 /// `screen=allowed,camera=not_asked,mic=refused`, in place of macOS's.
 fn permissions() -> Result<Value> {
+    ask_studio(&["permissions"])
+}
+
+/// A new instance of Studio's bundle run with `args`, and the permissions
+/// it printed.
+fn ask_studio(args: &[&str]) -> Result<Value> {
     let fake = std::env::var("MOCKINGBIRD_STUDIO_PERMISSIONS")
         .ok()
         .filter(|_| cfg!(debug_assertions));
@@ -358,7 +401,7 @@ fn permissions() -> Result<Value> {
     let out = answer_path();
     std::fs::create_dir_all(encoder::dir())
         .map_err(|e| format!("can't make {}: {e}", encoder::dir().display()))?;
-    let ran = encoder::studio_app(&["permissions"], &out, Path::new("/dev/null"))?
+    let ran = encoder::studio_app(args, &out, Path::new("/dev/null"))?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
