@@ -45,6 +45,7 @@ fn setup() -> MutexGuard<'static, ()> {
         }
     });
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    *CHAT.lock().unwrap() = Value::Null;
     let _ = fs::remove_file(home().join("live"));
     let _ = fs::remove_dir_all(streams());
     fs::create_dir_all(streams()).unwrap();
@@ -614,16 +615,51 @@ fn background_checks_dont_show_working() {
     assert!(h.query_by_label("Working…").is_none());
 }
 
+/// The chat reader's state in [`studio`]'s `stream_status`.
+static CHAT: Mutex<Value> = Mutex::new(Value::Null);
+/// What [`studio`]'s `chat_show` was asked, in order.
+static SHOWN: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// Appends messages to the stream's `chat.jsonl`, as the reader would,
+/// with ids from where the file is.
+fn chat_lines(dir: &Path, list: &[(&str, &str)]) {
+    use std::io::Write;
+    let file = dir.join("chat.jsonl");
+    let had = fs::read_to_string(&file).map_or(0, |t| t.lines().count());
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    for (i, (author, text)) in list.iter().enumerate() {
+        let line = json!({"at": "2026-12-05T14:00:00Z", "platform": "youtube",
+            "author_id": format!("UC{author}"), "author": author, "text": text,
+            "id": format!("m{}", had + i + 1)});
+        writeln!(f, "{line}").unwrap();
+    }
+}
+
+/// The two messages the tests and the snapshot show: Bangla, and a web
+/// address.
+fn two_messages(dir: &Path) {
+    chat_lines(
+        dir,
+        &[
+            ("rifat", "ভাই এটা কিভাবে করলেন?"),
+            ("sam", "see https://example.com/redo for the bug"),
+        ],
+    );
+}
+
 /// Studio's encoder as `stream_status` will give it (ENCODER.md): YouTube
-/// live, Instagram reconnecting 12 s, X failed, two chat messages and an
-/// open poll. The section is the plan's first item. The rest is real.
+/// live, Instagram reconnecting 12 s, X failed, chat read ([`CHAT`]) and an
+/// open poll. The section is the plan's first item. `chat_show` is
+/// recorded in [`SHOWN`]. The rest is real, `chat` too.
 fn studio(name: &str, args: &Value) -> Result<Value, String> {
     let ago = |s: i64| (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(s)).to_string();
-    if name == "chat" {
-        return Ok(json!({"messages": [
-            {"author": "rifat", "text": "ভাই এটা কিভাবে করলেন?"},
-            {"author": "sam", "text": "see https://example.com/redo for the bug"},
-        ]}));
+    if name == "chat_show" {
+        SHOWN.lock().unwrap().push(args.clone());
+        return Ok(json!({"shown": args["id"]}));
     }
     let mut v = obs_check_up(name, args)?;
     if name == "stream_status" && v["live"]["state"] == "live" {
@@ -652,7 +688,10 @@ fn studio(name: &str, args: &Value) -> Result<Value, String> {
                 {"platform": "x", "layout": "horizontal", "state": "failed", "kbps": 0,
                  "since": ago(40), "error": "the server closed the connection"},
             ],
-            "chat": {"state": "reading", "count": 2, "error": null},
+            "chat": match CHAT.lock().unwrap().clone() {
+                Value::Null => json!({"state": "reading", "count": 2, "error": null}),
+                c => c,
+            },
             "poll": {"id": 1, "question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"],
                      "votes": [12, 30, 4], "ends": ago(-42)},
         });
@@ -665,6 +704,7 @@ fn studio_health_line_tabs_chat_and_next() {
     let _one = setup();
     let dir = planned(json!([{"title": "Q&A", "minutes": 20}, {"title": "Tease next week"}]));
     ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    two_messages(&dir);
     let mut h = open(studio);
     until(&mut h, "the outputs", |h| {
         h.query_by_label_contains("Instagram ● reconnecting, 1")
@@ -703,6 +743,166 @@ fn studio_health_line_tabs_chat_and_next() {
     // The tick's reply keeps the encoder: still Studio's layout and tab.
     h.get_by_label("Chat 2");
     h.get_by_label("rifat");
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+/// A stream live on Studio's encoder with the Chat tab open, its chat
+/// read with the real `chat`.
+fn chat_open(state: Value) -> (PathBuf, Harness<'static, App>) {
+    *CHAT.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(studio);
+    until(&mut h, "Studio's encoder", |h| {
+        stream::with(&h.ctx, |s, _| s.view["encoder"].is_object())
+    });
+    stream::with(&h.ctx, |s, _| s.tab = stream::live::Tab::Chat);
+    (dir, h)
+}
+
+#[test]
+fn chat_rows_are_plain_text_and_show_puts_one_up() {
+    let _one = setup();
+    let (dir, mut h) = chat_open(Value::Null);
+    two_messages(&dir);
+    until(&mut h, "the rows", |h| {
+        h.query_by_label("see https://example.com/redo for the bug")
+            .is_some()
+    });
+    h.get_by_label("Reading YouTube's chat");
+    h.get_by_label("rifat");
+    // Bangla is a picture Core Text drew, read out as its text.
+    h.get_by_label("ভাই এটা কিভাবে করলেন?");
+    assert!(h.query_by_role(Role::Link).is_none());
+    // Show on sam's row, then Hide.
+    h.get_all_by_label("Show").nth(1).unwrap().click();
+    until(&mut h, "Hide", |h| h.query_by_label("Hide").is_some());
+    press(&mut h, "Hide");
+    until(&mut h, "no Hide", |h| h.query_by_label("Hide").is_none());
+    // The project as core wrote it in the live file.
+    let p = stream::with(&h.ctx, |s, _| s.view["project"].clone());
+    assert_eq!(
+        *SHOWN.lock().unwrap(),
+        [json!({"project": p, "id": "m2"}), json!({"project": p})]
+    );
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn chat_says_a_spent_quota_and_a_missing_sign_in_in_plain_words() {
+    let _one = setup();
+    let quota = json!({"state": "failed", "count": 0,
+        "error": "YouTube answered 403: quotaExceeded The request cannot be completed because you have exceeded your quota."});
+    let (_, mut h) = chat_open(quota);
+    until(&mut h, "the quota line", |h| {
+        h.query_by_label_contains("chat allowance for today is used up")
+            .is_some()
+    });
+    assert!(h.query_by_label_contains("quotaExceeded").is_none());
+    fs::remove_file(home().join("live")).unwrap();
+    drop(h);
+
+    let _ = fs::remove_dir_all(streams().join("planned"));
+    let off = json!({"state": "off", "count": 0,
+        "error": "Mine isn't signed in to read chat. Sign in again with youtube_connect and chat"});
+    let (_, mut h) = chat_open(off);
+    until(&mut h, "the sign-in line", |h| {
+        h.query_by_label("Sign in again to let Studio read your chat.")
+            .is_some()
+    });
+    press(&mut h, "Settings ›");
+    assert_eq!(h.state().page, Page::Settings);
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn the_pop_up_setting_is_written_to_chat() {
+    let _one = setup();
+    let (_, mut h) = chat_open(Value::Null);
+    let setting = |h: &Harness<App>| {
+        h.get_by_role_and_label(Role::ComboBox, "Pop-ups on the stream")
+            .value()
+    };
+    until(&mut h, "the setting read", |h| {
+        setting(h).as_deref() == Some("All")
+    });
+    h.get_by_role_and_label(Role::ComboBox, "Pop-ups on the stream")
+        .click();
+    h.run_steps(2);
+    press(&mut h, "Picked");
+    until(&mut h, "the setting written", |_| {
+        fs::read_to_string(home().join("config.toml"))
+            .unwrap()
+            .contains("popups = \"picked\"")
+    });
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn the_chat_list_follows_the_newest_and_holds_still_when_scrolled_up() {
+    let _one = setup();
+    let (dir, mut h) = chat_open(Value::Null);
+    let many: Vec<(String, String)> = (1..=60)
+        .map(|i| (format!("viewer{i}"), format!("message {i}")))
+        .collect();
+    let list: Vec<(&str, &str)> = many.iter().map(|(a, t)| (a.as_str(), t.as_str())).collect();
+    chat_lines(&dir, &list);
+    until(&mut h, "60 rows", |h| {
+        h.query_by_label("message 60").is_some()
+    });
+    // Following: the newest is at the list's foot, 360 points under the
+    // setting above it at most.
+    let foot = h
+        .get_by_role_and_label(Role::ComboBox, "Pop-ups on the stream")
+        .rect()
+        .max
+        .y
+        + 380.0;
+    let newest = h.get_by_label("message 60").rect();
+    assert!(newest.max.y <= foot, "{newest:?} {foot}");
+    assert!(newest.max.y > foot - 60.0, "{newest:?} {foot}");
+    // A new one is followed.
+    chat_lines(&dir, &[("late", "message 61")]);
+    until(&mut h, "row 61", |h| {
+        h.query_by_label("message 61").is_some()
+    });
+    h.run_steps(4);
+    let r = h.get_by_label("message 61").rect();
+    assert!(r.max.y <= foot && r.max.y > foot - 60.0, "{r:?} {foot}");
+    // Scrolled up, more coming in doesn't move what's read.
+    h.hover_at(r.center());
+    h.event(eframe::egui::Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Point,
+        delta: eframe::egui::vec2(0.0, 300.0),
+        modifiers: Default::default(),
+    });
+    h.run_steps(10);
+    let read = h.get_by_label("message 40").rect();
+    chat_lines(&dir, &[("more", "message 62"), ("more", "message 63")]);
+    until(&mut h, "row 63", |h| {
+        h.query_by_label("message 63").is_some()
+    });
+    h.run_steps(4);
+    assert_eq!(h.get_by_label("message 40").rect(), read);
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+#[test]
+fn a_chat_backlog_arrives_whole() {
+    let _one = setup();
+    let (dir, mut h) = chat_open(Value::Null);
+    let many: Vec<(String, String)> = (1..=250)
+        .map(|i| (format!("viewer{i}"), format!("message {i}")))
+        .collect();
+    let list: Vec<(&str, &str)> = many.iter().map(|(a, t)| (a.as_str(), t.as_str())).collect();
+    chat_lines(&dir, &list);
+    until(&mut h, "250 messages", |h| {
+        stream::with(&h.ctx, |s, _| {
+            let n: Vec<u64> = s.chat.iter().filter_map(|m| m["n"].as_u64()).collect();
+            n == (1..=250).collect::<Vec<u64>>()
+        })
+    });
     fs::remove_file(home().join("live")).unwrap();
 }
 
@@ -814,6 +1014,7 @@ fn snapshots_stream() {
     ]));
     run("stream_start", json!({"project": project}));
     run("mark", json!({"minutes": 3}));
+    two_messages(&project);
     let mut h = open_at(studio, 2.0);
     stream::with(&h.ctx, |s, _| s.tab = Tab::Chat);
     until(&mut h, "the chat", |h| {
@@ -989,6 +1190,22 @@ fn after_the_stream_says_the_recording_is_saved() {
     });
     h.get_by_label("Show in Finder");
     snap(&mut h, "stream-after-recording");
+}
+
+#[test]
+fn after_the_stream_says_where_the_chat_was_saved() {
+    let _one = setup();
+    let dir = ended_stream();
+    scene(json!({}), json!([]));
+    two_messages(&dir);
+    let mut h = open(after);
+    until(&mut h, "the chat row", |h| {
+        h.query_by_label_contains("Chat saved in ").is_some()
+    });
+    let shown = stream::with(&h.ctx, |s, _| s.view["project"].clone());
+    let line = format!("Chat saved in {}/chat.jsonl", shown.as_str().unwrap());
+    h.get_by_label(&line);
+    h.get_by_label("Show the chat in Finder");
 }
 
 /// Takes the clips folder out of the config, so setup isn't done.

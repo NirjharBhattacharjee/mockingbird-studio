@@ -1119,6 +1119,11 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         Some("") => Some(None),
         Some(c) => return Err(format!("card should be on or off, not {c:?}")),
     };
+    let popups = a.opt("popups");
+    match popups.as_deref() {
+        None | Some("" | "all" | "picked" | "off") => {}
+        Some(p) => return Err(format!("popups should be all, picked or off, not {p:?}")),
+    }
     let upload = a.number("upload_mbps");
     if upload.is_some_and(|u| u <= 0.0) {
         return Err("upload_mbps is more than 0".into());
@@ -1128,10 +1133,23 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         || encoder.is_some()
         || upload.is_some()
         || card.is_some()
+        || popups.is_some()
         || TEXTS.iter().any(|k| a.opt(k).is_some())
     {
         store::update_config(|c| {
             let not_table = |t: &str| format!("{t} in config.toml isn't a table");
+            if let Some(p) = &popups {
+                let chat = c
+                    .rest
+                    .entry("chat")
+                    .or_insert(toml::Table::new().into())
+                    .as_table_mut()
+                    .ok_or_else(|| not_table("[chat]"))?;
+                match p.as_str() {
+                    "" => drop(chat.remove("popups")),
+                    p => drop(chat.insert("popups".into(), p.into())),
+                }
+            }
             let live = c
                 .rest
                 .entry("live")
@@ -1203,6 +1221,12 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         "upload_mbps": live
             .and_then(|l| l.get("upload_mbps"))
             .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))),
+        "popups": config
+            .rest
+            .get("chat")
+            .and_then(|c| c.get("popups"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("all"),
         "error": error,
     });
     match crate::render::RenderBackend::from_config() {

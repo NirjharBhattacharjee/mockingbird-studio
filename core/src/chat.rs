@@ -406,8 +406,9 @@ impl Chat {
 }
 
 /// `chat`: the stream's recent messages from `chat.jsonl`, each with `n`,
-/// its line, and `last`, the last line's number, to pass as `after` next
-/// time. `after` gives only those after line `after`.
+/// its line, and `last`, the last line given, to pass as `after` next
+/// time. With `after`, the oldest 100 after that line, so a backlog comes
+/// whole a page at a time; without, the newest 100.
 pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
     let dir = live::project(a)?;
     let path = dir.join(FILE);
@@ -426,13 +427,41 @@ pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
             Some(v)
         })
         .collect();
-    let after = a.number("after").unwrap_or(0.0).max(0.0) as u64;
-    let newer: Vec<Value> = all
+    let after = a.number("after").map(|n| n.max(0.0) as u64);
+    let newer: Vec<&Value> = all
         .iter()
-        .filter(|m| m["n"].as_u64() > Some(after))
-        .cloned()
+        .filter(|m| m["n"].as_u64() > Some(after.unwrap_or(0)))
         .collect();
-    let recent = newer[newer.len().saturating_sub(RECENT)..].to_vec();
-    let last = all.last().map_or(0, |m| m["n"].as_u64().unwrap_or(0));
-    Ok(json!({"last": last, "messages": recent}))
+    let page = match after {
+        Some(_) => &newer[..newer.len().min(RECENT)],
+        None => &newer[newer.len().saturating_sub(RECENT)..],
+    };
+    let last = page
+        .last()
+        .copied()
+        .or(all.last())
+        .map_or(0, |m| m["n"].as_u64().unwrap_or(0));
+    Ok(json!({"project": dir, "last": last, "messages": page}))
+}
+
+/// `chat_show`: tells the encoder to put the message `id` up until the
+/// next, or with no id to take it down. The encoder draws it (M12-3).
+pub(crate) fn chat_show(a: &Args, _: Via) -> Result<Value> {
+    let dir = live::project(a)?;
+    if crate::encoder::running().is_none() {
+        return Err("Studio's encoder isn't running, so there's no stream to show it on".into());
+    }
+    let id = a.opt("id").filter(|i| !i.is_empty());
+    if let Some(id) = &id {
+        let text = fs::read_to_string(dir.join(FILE)).unwrap_or_default();
+        let known = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|m| m["id"] == id.as_str());
+        if !known {
+            return Err(format!("no chat message {id:?} in this stream"));
+        }
+    }
+    crate::encoder::command_with("chat_show", json!({ "id": id }))?;
+    Ok(json!({ "shown": id }))
 }

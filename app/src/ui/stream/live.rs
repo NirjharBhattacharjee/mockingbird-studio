@@ -1,19 +1,26 @@
 //! ③ Live (M8-6): the health line, the preview and meters with Studio's
 //! encoder, the tabs (Chat, Plan, Marks, Agent), the clip buttons, Now and
 //! Next, and End stream. With OBS: OBS's line, the same tabs, no preview,
-//! outputs or chat.
+//! outputs or chat. Chat (M12-4) is asked every 2 seconds while its tab
+//! shows; rows with Bangla are drawn by Core Text, which egui can't shape.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, Color32, ComboBox, Frame, Label, RichText, Sense, TextEdit, Ui, vec2};
+use eframe::egui::{
+    Align, Button, Color32, ComboBox, Frame, Image, Label, Layout, RichText, ScrollArea, Sense,
+    TextEdit, TextStyle, TextureHandle, Ui, WidgetInfo, WidgetType, vec2,
+};
 use serde_json::{Value, json};
 
+use super::super::Page;
 use super::super::backend::Backend;
 use super::super::card;
 use super::super::keys;
 use super::super::settings;
 use super::super::theme;
-use super::{State, hms, now, secs};
+use super::{POLL, State, hms, now, secs};
+use crate::media::text;
 
 /// How long the agent can be quiet before the page asks about `/loop`.
 const QUIET: i64 = 10 * 60;
@@ -42,7 +49,7 @@ pub enum Tab {
     Agent,
 }
 
-pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
+pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     let project = s.project();
     let obs = s.view["obs"].clone();
     // Studio's encoder: there with it, absent with OBS.
@@ -124,21 +131,25 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
         ui.add(Label::new(RichText::new(e).color(theme::WARN)).wrap());
     }
     ui.add_space(8.0);
+    if studio
+        && s.tab == Tab::Chat
+        && !s.chat_asking
+        && s.chat_polled.is_none_or(|t| t.elapsed() >= POLL)
+    {
+        s.chat_polled = Some(Instant::now());
+        s.chat_asking = true;
+        let args = json!({"project": project, "after": s.chat_last});
+        b.quiet("chat", args, "chat");
+    }
     if studio {
-        // Ask for chat again when its count moves.
-        let count = enc["chat"]["count"].as_u64();
-        if count.is_some() && count != s.chat_asked {
-            s.chat_asked = count;
-            b.quiet("chat", json!({"project": project}), "chat");
-        }
         ui.columns(2, |c| {
             previews(&enc, &mut c[0]);
             meters(&enc, &mut c[0]);
             poll(&enc, &mut c[0]);
-            tabs(s, b, &enc, &mut c[1]);
-        });
+            tabs(s, b, &enc, &mut c[1])
+        })
     } else {
-        tabs(s, b, &enc, ui);
+        tabs(s, b, &enc, ui)
     }
 }
 
@@ -367,7 +378,7 @@ fn poll(enc: &Value, ui: &mut Ui) {
 }
 
 /// The tabs and the list under the one chosen.
-fn tabs(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
+fn tabs(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) -> Option<Page> {
     let marked = s.view["markers"].as_array().map_or(0, Vec::len);
     let said = s.view["suggestions"].as_array().map_or(0, Vec::len);
     let mut list = vec![
@@ -386,27 +397,166 @@ fn tabs(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
     });
     ui.separator();
     match s.tab {
-        Tab::Chat => chat(s, enc, ui),
+        Tab::Chat => return chat(s, b, enc, ui),
         Tab::Plan => plan_ticks(s, b, ui),
         Tab::Marks => marks(s, b, ui),
         Tab::Agent => agent(s, ui),
     }
+    None
 }
 
-/// Viewers' messages. Strangers wrote them: plain text, never a link.
-fn chat(s: &State, enc: &Value, ui: &mut Ui) {
-    if let Some(e) = enc["chat"]["error"].as_str() {
-        ui.add(Label::new(RichText::new(format!("Chat: {e}")).color(theme::WARN)).wrap());
+/// The chat reader's state in plain words, its colour, and whether a new
+/// sign-in in Settings is the way out.
+fn chat_line(c: &Value) -> (String, Color32, bool) {
+    let e = c["error"].as_str().unwrap_or_default();
+    let why = |lead: &str| match e {
+        "" => format!("{lead}."),
+        e => format!("{lead}: {e}"),
+    };
+    match c["state"].as_str().unwrap_or_default() {
+        // No chat in the encoder's status yet.
+        "" if e.is_empty() => ("Chat isn't being read".into(), theme::DIM, false),
+        _ if e.contains("quotaExceeded") => (
+            "YouTube's chat allowance for today is used up. Chat comes back after midnight Pacific time."
+                .into(),
+            theme::WARN,
+            false,
+        ),
+        _ if e.contains("Sign in again") => (
+            "Sign in again to let Studio read your chat.".into(),
+            theme::WARN,
+            true,
+        ),
+        "reading" => ("Reading YouTube's chat".into(), theme::DIM, false),
+        "waiting" => (
+            "Waiting for YouTube to start the broadcast".into(),
+            theme::DIM,
+            false,
+        ),
+        "stopped" => (
+            "Chat is read once the stream reaches YouTube".into(),
+            theme::DIM,
+            false,
+        ),
+        "off" => (why("Chat is off"), theme::DIM, false),
+        _ => (why("Can't read chat"), theme::WARN, false),
     }
+}
+
+const POPUPS: [(&str, &str); 3] = [("all", "All"), ("picked", "Picked"), ("off", "Off")];
+
+/// Viewers' messages, the newest at the bottom, each with Show. Strangers
+/// wrote them: plain text, never a link.
+fn chat(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) -> Option<Page> {
+    let mut go = None;
+    let (line, colour, sign_in) = chat_line(&enc["chat"]);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(RichText::new(line).color(colour)).wrap());
+        if sign_in && ui.link("Settings ›").clicked() {
+            go = Some(Page::Settings);
+        }
+    });
+    if s.popups.is_none() {
+        s.popups = Some(String::new());
+        b.quiet("live_settings", json!({}), "popups");
+    }
+    let popups = s.popups.clone().unwrap_or_default();
+    ui.horizontal(|ui| {
+        let l = ui.label(RichText::new("Pop-ups on the stream").color(theme::DIM));
+        let name = POPUPS.iter().find(|p| p.0 == popups).map_or("…", |p| p.1);
+        ComboBox::from_id_salt("chat popups")
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                for (value, name) in POPUPS {
+                    if ui.selectable_label(popups == value, name).clicked() {
+                        s.popups = Some(value.into());
+                        b.send("live_settings", json!({"popups": value}), "popups");
+                    }
+                }
+            })
+            .response
+            .labelled_by(l.id);
+    });
     if s.chat.is_empty() {
         ui.label(RichText::new("No chat yet.").color(theme::DIM));
     }
-    for m in &s.chat {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(m["author"].as_str().unwrap_or_default()).color(theme::DIM));
-            ui.add(Label::new(m["text"].as_str().unwrap_or_default()).wrap());
+    let project = s.project();
+    let (list, shown, pictures) = (&s.chat, &s.shown, &mut s.pictures);
+    // Follows the newest unless scrolled up.
+    ScrollArea::vertical()
+        .id_salt("chat list")
+        .max_height(360.0)
+        .auto_shrink([false, true])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for m in list {
+                let id = m["id"].as_str().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let (label, mut args) = if shown.as_deref() == Some(id) {
+                            ("Hide", json!({}))
+                        } else {
+                            ("Show", json!({"id": id}))
+                        };
+                        args["project"] = project.clone();
+                        if ui.small_button(label).clicked() {
+                            b.send("chat_show", args, "shown");
+                        }
+                        let wrap = Layout::left_to_right(Align::Min).with_main_wrap(true);
+                        ui.with_layout(wrap, |ui| {
+                            let author = m["author"].as_str().unwrap_or_default();
+                            ui.label(RichText::new(author).color(theme::DIM));
+                            message(ui, pictures, id, m["text"].as_str().unwrap_or_default());
+                        });
+                    });
+                });
+            }
         });
+    go
+}
+
+/// `chat`'s page size: a reply this long means more are waiting.
+pub(super) const CHAT_PAGE: usize = 100;
+
+/// A row Core Text drew: the width in pixels and colour it was drawn at,
+/// and the picture, none when it couldn't draw.
+pub(super) type Picture = (u32, Color32, Option<TextureHandle>);
+
+/// A message's text: a label, or for Bangla a picture Core Text drew,
+/// which screen readers read as the text.
+fn message(ui: &mut Ui, pictures: &mut HashMap<String, Picture>, id: &str, text: &str) {
+    if !text::needs_shaping(text) {
+        ui.add(Label::new(text).wrap());
+        return;
     }
+    // Too narrow a space left on the line, and it goes on the next.
+    let width = ui.available_width().max(200.0);
+    let scale = ui.ctx().pixels_per_point();
+    let px = (width * scale).round() as u32;
+    let colour = ui.visuals().text_color();
+    // Drawn again when the width in pixels or the text colour changes.
+    let drawn = pictures
+        .get(id)
+        .filter(|(w, c, _)| *w == px && *c == colour);
+    let picture = match drawn {
+        Some((_, _, p)) => p.clone(),
+        None => {
+            let points = TextStyle::Body.resolve(ui.style()).size;
+            let p = text::picture(text, points, width, scale, colour).map(|img| {
+                ui.ctx()
+                    .load_texture(format!("chat {id}"), img, Default::default())
+            });
+            pictures.insert(id.to_string(), (px, colour, p.clone()));
+            p
+        }
+    };
+    let Some(tex) = picture else {
+        ui.add(Label::new(text).wrap());
+        return;
+    };
+    let size = tex.size_vec2() / scale;
+    let r = ui.add(Image::new((tex.id(), size)));
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
 }
 
 /// The section under way: `stream_status`'s `section`, or worked out from

@@ -1,8 +1,9 @@
-//! Video, audio and PDF for the window, through Apple's own frameworks.
+//! Video, audio, PDF and shaped text for the window, through Apple's own frameworks.
 //! macOS only. Nothing here calls an operation.
 
 pub mod pdf;
 pub mod player;
+pub mod text;
 
 use std::ffi::c_void;
 
