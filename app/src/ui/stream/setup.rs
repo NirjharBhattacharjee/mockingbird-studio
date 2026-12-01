@@ -342,12 +342,12 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 ui.add(TextEdit::singleline(typed).desired_width(60.0))
                     .labelled_by(l.id);
                 if ui.button("Save").clicked() {
-                    st.line_note = match typed.trim().parse::<f64>() {
-                        Ok(mbps) => {
+                    st.line_note = match settings::mbps(typed) {
+                        Some(mbps) => {
                             sb.send("live_settings", json!({"upload_mbps": mbps}), "line");
                             None
                         }
-                        Err(_) => Some("Your line is a number, from your own speed test.".into()),
+                        None => Some("Your line is a number, from your own speed test.".into()),
                     };
                 }
                 if let Some(n) = &st.line_note {

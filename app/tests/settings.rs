@@ -312,6 +312,38 @@ fn the_upload_speed_is_written_to_config_toml_and_read_back() {
     h.get_by_label("Test connection");
 }
 
+#[test]
+fn each_save_keeps_the_other_groups_unsaved_edit() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    let field = |h: &Harness<App>, label: &str| {
+        h.get_by_role_and_label(Role::TextInput, label)
+            .value()
+            .unwrap_or_default()
+    };
+    type_in(&mut h, "Language", "bn");
+    type_in(&mut h, "Upload speed (Mbps)", "30");
+    press(&mut h, "Save speed");
+    until(&mut h, "the speed saved", |h| {
+        st(h, |s| s.live["upload_mbps"] == 30.0)
+    });
+    assert_eq!(field(&h, "Language"), "bn");
+    type_in(&mut h, "Upload speed (Mbps)", "40");
+    save(&mut h);
+    until(&mut h, "the language saved", |h| {
+        st(h, |s| s.live["language"] == "bn")
+    });
+    assert_eq!(field(&h, "Upload speed (Mbps)"), "40");
+    // Zero and inf aren't speeds.
+    for typed in ["0", "inf"] {
+        type_in(&mut h, "Upload speed (Mbps)", typed);
+        press(&mut h, "Save speed");
+        h.get_by_label("The upload speed is a number of Mbps, such as 20");
+    }
+}
+
 /// The real operations, with permission answers in `go_live_check`.
 fn permissions(name: &str, args: &Value) -> Result<Value, String> {
     let mut v = backend::window(name, args)?;

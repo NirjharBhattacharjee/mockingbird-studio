@@ -103,7 +103,8 @@ fn checklist(
     );
     ui.add_space(24.0);
     let studio = s.studio();
-    if s.live.is_null() || (!studio && s.obs.is_null()) {
+    let waiting = if studio { &s.check } else { &s.obs };
+    if s.live.is_null() || waiting.is_null() {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new("Checking your setup…").color(theme::DIM));

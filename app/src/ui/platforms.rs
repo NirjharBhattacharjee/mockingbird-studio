@@ -33,6 +33,9 @@ pub struct State {
     /// the platforms (Set up's check) knows to ask again.
     pub changes: u64,
     seen: Option<u64>,
+    /// Goes up each time the rows open. The key fields' ids carry it, so a
+    /// new visit's fields start with no undo history.
+    visit: u64,
 }
 
 impl State {
@@ -106,6 +109,7 @@ pub fn show(ui: &mut Ui) {
         if backend::opened(&mut s.seen, &ctx) {
             // A key typed and left unsaved doesn't wait for the next visit.
             s.keys.clear();
+            s.visit += 1;
             b.quiet("platforms", json!({}), "platforms");
             b.quiet("layouts", json!({}), "layouts");
         }
@@ -154,6 +158,7 @@ pub fn show(ui: &mut Ui) {
                 let field = ui
                     .add(
                         TextEdit::singleline(typed)
+                            .id_salt(("key", &name, s.visit))
                             .password(true)
                             .hint_text(hint)
                             .desired_width(140.0),

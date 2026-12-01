@@ -238,6 +238,13 @@ fn a_saved_key_cant_be_undone_back_and_an_unsaved_one_is_dropped() {
     });
     let typed = h.get_by_role_and_label(field, "instagram").value();
     assert_eq!(typed.unwrap_or_default(), "");
+    // Nor does undo bring the last visit's key back.
+    h.get_by_role_and_label(field, "instagram").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    h.run_steps(2);
+    let typed = h.get_by_role_and_label(field, "instagram").value();
+    assert_eq!(typed.unwrap_or_default(), "");
 }
 
 #[test]

@@ -69,7 +69,8 @@ fn job_row(ui: &mut Ui, job: &Value, words: [&str; 3], go: &mut Option<Page>) {
 fn recording(rec: &Value) -> String {
     let long = rec["seconds"].as_f64().map(|s| hms(s as i64));
     let size = rec["bytes"].as_f64().map(|b| match b {
-        b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
+        // 999.7 MB rounds to "1000 MB", so it's shown in GB.
+        b if b >= 999.5e6 => format!("{:.1} GB", b / 1e9),
         b => format!("{:.0} MB", b / 1e6),
     });
     [Some("Recording saved".to_string()), long, size]
@@ -81,10 +82,7 @@ fn recording(rec: &Value) -> String {
 
 /// Shows `path` selected in a Finder window.
 fn reveal(path: &str) -> Result<(), String> {
-    std::process::Command::new("/usr/bin/open")
-        .args(["-R", path])
-        .spawn()
-        .map(drop)
+    crate::ui::open(&["-R".as_ref(), path.as_ref()])
         .map_err(|e| format!("can't show {path} in Finder: {e}"))
 }
 
@@ -234,4 +232,16 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         s.reset();
     }
     go
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_that_rounds_to_1000_mb_is_shown_in_gb() {
+        let size = |b: f64| recording(&json!({ "bytes": b }));
+        assert_eq!(size(999.7e6), "Recording saved · 1.0 GB");
+        assert_eq!(size(999.4e6), "Recording saved · 999 MB");
+    }
 }

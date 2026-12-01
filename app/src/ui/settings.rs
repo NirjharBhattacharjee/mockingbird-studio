@@ -138,16 +138,20 @@ impl State {
             (_, Err(_)) => return,
             (_, Ok(v)) => v,
         };
+        // Each save resets only its own fields, so an unsaved edit in the
+        // other one stays. The load on opening resets both.
+        if matches!(to, "live_settings" | "line") {
+            self.line_error = None;
+            self.line = v["upload_mbps"]
+                .as_f64()
+                .map_or(String::new(), |u| u.to_string());
+        }
+        if matches!(to, "live_settings" | "live") {
+            self.error = None;
+            self.form = Form::from(&v);
+        }
         match to {
-            "live_settings" | "live" | "line" => {
-                self.error = None;
-                self.line_error = None;
-                self.form = Form::from(&v);
-                self.line = v["upload_mbps"]
-                    .as_f64()
-                    .map_or(String::new(), |u| u.to_string());
-                self.live = v;
-            }
+            "live_settings" | "live" | "line" => self.live = v,
             "obs" => self.obs = v,
             "check" => self.check = v,
             "youtube_status" => {
@@ -421,6 +425,15 @@ fn changes(f: &Form, live: &Value) -> Result<Value, String> {
     Ok(Value::Object(args))
 }
 
+/// An upload speed as typed, if it's a speed: a number over zero.
+pub fn mbps(typed: &str) -> Option<f64> {
+    typed
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|m| m.is_finite() && *m > 0.0)
+}
+
 fn encoder(s: &mut State, b: &Backend, ui: &mut Ui) {
     group(ui, "Encoder", |ui| {
         let studio = s.studio();
@@ -442,9 +455,9 @@ fn encoder(s: &mut State, b: &Backend, ui: &mut Ui) {
         ui.horizontal(|ui| {
             field(ui, "Upload speed (Mbps)", &mut s.line, 80.0);
             if ui.button("Save speed").clicked() {
-                match s.line.trim().parse::<f64>() {
-                    Ok(mbps) => b.send("live_settings", json!({"upload_mbps": mbps}), "line"),
-                    Err(_) => {
+                match mbps(&s.line) {
+                    Some(mbps) => b.send("live_settings", json!({"upload_mbps": mbps}), "line"),
+                    None => {
                         s.line_error =
                             Some("The upload speed is a number of Mbps, such as 20".into())
                     }
