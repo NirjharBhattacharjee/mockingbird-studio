@@ -55,6 +55,9 @@ pub struct Source {
     pub y: i64,
     pub w: i64,
     pub h: i64,
+    /// Fitted whole into its rectangle; otherwise it fills it and is cropped.
+    #[serde(default)]
+    pub fit: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -85,6 +88,7 @@ fn src(kind: &str, x: i64, y: i64, w: i64, h: i64) -> Source {
         y,
         w,
         h,
+        fit: false,
     }
 }
 
@@ -110,7 +114,10 @@ fn builtins() -> Vec<Layout> {
             fps: 30.0,
             kbps: 4500,
             source: vec![
-                src("screen", 0, 0, 1080, 608),
+                Source {
+                    fit: true,
+                    ..src("screen", 0, 0, 1080, 608)
+                },
                 src("camera", 0, 608, 1080, 1312),
                 src("chat", 32, 1440, 1016, 400),
             ],
@@ -150,6 +157,18 @@ pub fn layouts_of(c: &Config) -> Result<Vec<Layout>> {
             }
         };
         let l = &mut all[i];
+        // It names the preview's file.
+        if l.name.is_empty()
+            || !l
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "[[layout]] {:?}: a name is letters, digits, - and _",
+                l.name
+            ));
+        }
         l.width = e.width.unwrap_or(l.width);
         l.height = e.height.unwrap_or(l.height);
         l.fps = e.fps.unwrap_or(l.fps);
@@ -163,7 +182,46 @@ pub fn layouts_of(c: &Config) -> Result<Vec<Layout>> {
                 l.name
             ));
         }
+        for s in &l.source {
+            if !["screen", "camera", "chat", "poll"].contains(&s.kind.as_str()) {
+                return Err(format!(
+                    "[[layout]] {:?}: no source kind {:?}; there's screen, camera, chat, poll",
+                    l.name, s.kind
+                ));
+            }
+            if s.w <= 0
+                || s.h <= 0
+                || s.x < 0
+                || s.y < 0
+                || s.x + s.w > l.width as i64
+                || s.y + s.h > l.height as i64
+            {
+                return Err(format!(
+                    "[[layout]] {:?}: the {} at {},{} sized {}x{} isn't inside the {}x{} canvas",
+                    l.name, s.kind, s.x, s.y, s.w, s.h, l.width, l.height
+                ));
+            }
+        }
     }
+    Ok(all)
+}
+
+/// The layout Studio records.
+pub const RECORDED: &str = "horizontal";
+
+/// The layouts to encode: the recorded one first, then each one a platform
+/// that's on names. Platforms that share a layout share its encode. A
+/// layout that doesn't exist is left out; `go_live_check` says so.
+pub fn in_use(c: &Config) -> Result<Vec<Layout>> {
+    let mut all = layouts_of(c)?;
+    let mut names = vec![RECORDED.to_string()];
+    for p in platforms_of(c)?.into_iter().filter(|p| p.on) {
+        if !names.contains(&p.layout) {
+            names.push(p.layout);
+        }
+    }
+    all.retain(|l| names.contains(&l.name));
+    all.sort_by_key(|l| names.iter().position(|n| n == &l.name));
     Ok(all)
 }
 
@@ -475,5 +533,53 @@ mod tests {
         assert!((two_on_one - 2.0 * 6128.0 * 1.05).abs() < 1e-6);
         let two_on_two = output_kbps(&b[0]) + output_kbps(&b[1]);
         assert!((two_on_two - (6128.0 + 4628.0) * 1.05).abs() < 1e-6);
+    }
+
+    fn config(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_source_outside_the_canvas_is_refused() {
+        let off = |x, y, w, h| {
+            layouts_of(&config(&format!(
+                "[[layout]]\nname = \"horizontal\"\nsource = [{{ kind = \"camera\", x = {x}, y = {y}, w = {w}, h = {h} }}]\n"
+            )))
+        };
+        assert!(off(1504, 832, 384, 216).is_ok());
+        assert!(
+            off(1600, 832, 384, 216)
+                .unwrap_err()
+                .contains("isn't inside")
+        );
+        assert!(off(0, 900, 384, 216).is_err());
+        assert!(off(-1, 0, 10, 10).is_err());
+        assert!(off(0, 0, 0, 10).is_err());
+        let kind = config(
+            "[[layout]]\nname = \"vertical\"\nsource = [{ kind = \"logo\", x = 0, y = 0, w = 1, h = 1 }]\n",
+        );
+        assert!(layouts_of(&kind).unwrap_err().contains("no source kind"));
+        let name = config("[[layout]]\nname = \"../x\"\nwidth = 1\nheight = 1\nkbps = 1\n");
+        assert!(layouts_of(&name).unwrap_err().contains("a name is"));
+    }
+
+    #[test]
+    fn platforms_on_one_layout_share_its_encode() {
+        let names = |c: &Config| -> Vec<String> {
+            in_use(c).unwrap().into_iter().map(|l| l.name).collect()
+        };
+        // Nothing on: only the recording.
+        assert_eq!(names(&Config::default()), ["horizontal"]);
+        let two = config(
+            "[[platform]]\nname = \"youtube\"\nurl = \"rtmps://a/b\"\n\
+             [[platform]]\nname = \"x\"\nurl = \"rtmps://c/d\"\nlayout = \"horizontal\"\n",
+        );
+        assert_eq!(names(&two), ["horizontal"]);
+        let mixed = config(
+            "[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://a/b\"\nlayout = \"vertical\"\n\
+             [[platform]]\nname = \"ig\"\nurl = \"rtmps://c/d\"\nlayout = \"vertical\"\n\
+             [[platform]]\nname = \"off\"\nurl = \"rtmps://e/f\"\nlayout = \"square\"\non = false\n",
+        );
+        assert_eq!(names(&mixed), ["horizontal", "vertical"]);
     }
 }

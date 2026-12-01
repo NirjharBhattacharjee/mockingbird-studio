@@ -11,8 +11,9 @@ use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
 use objc2_core_image::{CIImage, CIRenderDestination, CIRenderTask, kCIFormatRGBA8};
 use objc2_core_video::CVPixelBuffer;
+use studio_core::platform::Layout;
 
-use crate::compose::{self, Compositor, Layout, scale};
+use crate::compose::{Compositor, scale};
 use crate::encode::Encoder;
 
 /// Preview pictures are this wide.
@@ -21,7 +22,7 @@ pub const PREVIEW_WIDTH: usize = 640;
 /// A layout's preview picture: 8-bit RGBA, top row first. The alpha is
 /// ignored.
 pub struct Picture {
-    pub layout: &'static str,
+    pub layout: String,
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
@@ -34,7 +35,7 @@ struct Drawing {
     tasks: Vec<Retained<CIRenderTask>>,
     buffers: Vec<CFRetained<CVPixelBuffer>>,
     /// (layout, width, height, RGBA being drawn into).
-    pictures: Vec<(&'static str, usize, usize, Vec<u8>)>,
+    pictures: Vec<(String, usize, usize, Vec<u8>)>,
 }
 
 impl Drawing {
@@ -54,29 +55,27 @@ impl Drop for Drawing {
 }
 
 pub struct Pipeline {
-    pub layouts: [Layout; 2],
+    /// The recorded layout first.
+    pub layouts: Vec<Layout>,
+    fit_screen: bool,
     compositor: Compositor,
     pub encoders: Vec<Encoder>,
     drawing: Option<Drawing>,
 }
 
 impl Pipeline {
-    /// The built-in layouts, each with its own H.264 session. With
-    /// `fit_screen`, as for a window, the screen is fitted into its
-    /// rectangle and never cropped.
-    pub fn new(fit_screen: bool) -> Result<Pipeline, String> {
-        let mut layouts = compose::built_in();
-        if fit_screen {
-            for l in &mut layouts {
-                l.sources[0].1 = false;
-            }
-        }
+    /// `layouts`, each with its own H.264 session. With `fit_screen`, as
+    /// for a window, the screen is fitted into its rectangles and never
+    /// cropped.
+    // ponytail: one 30 fps clock for every layout; a layout's own fps is ignored until one needs another rate.
+    pub fn new(layouts: Vec<Layout>, fit_screen: bool) -> Result<Pipeline, String> {
         let encoders = layouts
             .iter()
-            .map(|l| Encoder::new(l.width, l.height, l.kbps))
+            .map(|l| Encoder::new(l.width as usize, l.height as usize, l.kbps as i32))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Pipeline {
             layouts,
+            fit_screen,
             compositor: Compositor::new(),
             encoders,
             drawing: None,
@@ -103,23 +102,21 @@ impl Pipeline {
             pictures: vec![],
         };
         for (layout, encoder) in self.layouts.iter().zip(&self.encoders) {
-            let image = self.compositor.compose(layout, screen, camera);
+            let image = self
+                .compositor
+                .compose(layout, screen, camera, self.fit_screen);
+            let (lw, lh) = (layout.width as usize, layout.height as usize);
             let buffer = encoder.buffer()?;
             let into = unsafe {
                 CIRenderDestination::initWithPixelBuffer(CIRenderDestination::alloc(), &buffer)
             };
             d.buffers.push(buffer);
-            d.tasks.push(
-                self.compositor
-                    .start(&image, &into, layout.width, layout.height)?,
-            );
+            d.tasks.push(self.compositor.start(&image, &into, lw, lh)?);
             if pictures {
-                let s = PREVIEW_WIDTH as f64 / layout.width as f64;
-                let (w, h) = (
-                    PREVIEW_WIDTH,
-                    (layout.height as f64 * s).round() as usize & !1,
-                );
-                d.pictures.push((layout.name, w, h, vec![0; w * h * 4]));
+                let s = PREVIEW_WIDTH as f64 / lw as f64;
+                let (w, h) = (PREVIEW_WIDTH, (lh as f64 * s).round() as usize & !1);
+                d.pictures
+                    .push((layout.name.clone(), w, h, vec![0; w * h * 4]));
                 let rgba = &mut d.pictures.last_mut().expect("just pushed").3;
                 // SAFETY: the bytes stay put until `d` has waited for this task.
                 let into = unsafe {
@@ -181,5 +178,84 @@ impl Pipeline {
             e.finish();
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_source::TestSource;
+    use objc2::rc::autoreleasepool;
+    use studio_core::platform;
+
+    fn config(text: &str) -> studio_core::store::Config {
+        toml::from_str(text).unwrap()
+    }
+
+    /// Both built-in layouts drawn from the test source, its frame standing
+    /// in for the camera too. The pictures go to `$LAYOUT_PICTURES`, or the
+    /// temp folder, for the pull request.
+    #[test]
+    #[ignore]
+    fn both_built_in_layouts_from_the_test_source() {
+        let c = config(
+            "[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://a/b\"\nlayout = \"vertical\"\n",
+        );
+        let mut p = Pipeline::new(platform::in_use(&c).unwrap(), false).unwrap();
+        let source = TestSource::new();
+        let mut pictures = vec![];
+        for n in 0..3 {
+            autoreleasepool(|_| {
+                let f = source.frame(n);
+                if let Some((_, pics)) = p.frame(n, &f, Some(&f), true).unwrap() {
+                    pictures = pics;
+                }
+            });
+        }
+        p.finish().unwrap();
+        assert!(p.encoders.iter().all(|e| e.made() == 3));
+        let dir = std::env::var("LAYOUT_PICTURES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let names: Vec<_> = pictures.iter().map(|p| p.layout.as_str()).collect();
+        assert_eq!(names, ["horizontal", "vertical"]);
+        for pic in &pictures {
+            assert_eq!(pic.width, PREVIEW_WIDTH);
+            // Not all black: something was drawn.
+            assert!(pic.rgba.chunks(4).any(|px| px[..3] != [0, 0, 0]));
+            let path = dir.join(format!("layout-{}.jpg", pic.layout));
+            let rgb: Vec<u8> = pic
+                .rgba
+                .chunks(4)
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            image::save_buffer(
+                &path,
+                &rgb,
+                pic.width as u32,
+                pic.height as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+            eprintln!("wrote {}", path.display());
+        }
+    }
+
+    /// Two platforms on one layout make one encode, beside the recorded one.
+    #[test]
+    #[ignore]
+    fn two_platforms_on_one_layout_make_one_encode() {
+        let c = config(
+            "[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://a/b\"\nlayout = \"vertical\"\n\
+             [[platform]]\nname = \"ig\"\nurl = \"rtmps://c/d\"\nlayout = \"vertical\"\n",
+        );
+        let p = Pipeline::new(platform::in_use(&c).unwrap(), false).unwrap();
+        assert_eq!(p.encoders.len(), 2);
+        let c = config(
+            "[[platform]]\nname = \"youtube\"\nurl = \"rtmps://a/b\"\n\
+             [[platform]]\nname = \"x\"\nurl = \"rtmps://c/d\"\n",
+        );
+        let p = Pipeline::new(platform::in_use(&c).unwrap(), false).unwrap();
+        assert_eq!(p.encoders.len(), 1);
     }
 }

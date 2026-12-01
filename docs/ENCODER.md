@@ -771,6 +771,9 @@ source = [
   { kind = "chat",   x = 32,   y = 760, w = 640,  h = 288 },
   { kind = "poll",   x = 1240, y = 32,  w = 648,  h = 240 },
 ]
+# Each source fills its rectangle and is cropped; `fit = true` fits it
+# whole instead. A window is always fitted. A rectangle off the canvas is
+# refused.
 
 [chat]
 popups = "all"           # all | picked | off

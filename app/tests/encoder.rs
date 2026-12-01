@@ -108,6 +108,14 @@ fn lock_free(home: &Path) -> bool {
 fn a_preview_starts_draws_and_stops() {
     let home = home("preview");
     let _cleanup = Cleanup(home.clone());
+    // Two platforms on one layout: one encode for both, beside the recorded one.
+    let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
+    for name in ["tiktok", "instagram"] {
+        config += &format!(
+            "[[platform]]\nname = \"{name}\"\nurl = \"rtmps://{name}.example/live\"\nlayout = \"vertical\"\n"
+        );
+    }
+    fs::write(home.join("config.toml"), config).unwrap();
     let began = Instant::now();
     let s = cli(&home, &["preview", "--on", "yes"]).unwrap();
     let took = began.elapsed();
@@ -116,7 +124,14 @@ fn a_preview_starts_draws_and_stops() {
     assert_eq!(s["state"], "preview", "{s}");
     let pid = s["pid"].as_u64().unwrap();
 
-    // A picture per layout, and it changes.
+    // A picture per layout in use, and it changes.
+    let names: Vec<_> = s["layouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| &l["name"])
+        .collect();
+    assert_eq!(names, ["horizontal", "vertical"], "{s}");
     let picture = home.join("encoder/preview-horizontal.jpg");
     assert_eq!(s["layouts"][0]["preview"], json!(picture));
     let mut first = None;

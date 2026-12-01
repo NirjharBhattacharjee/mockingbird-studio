@@ -5,53 +5,16 @@ use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColorSpace;
 use objc2_core_image::{CIColor, CIContext, CIImage, CIRenderDestination, CIRenderTask};
+use studio_core::platform::Layout;
 
-/// A rectangle on the canvas, from the top left, as `[[layout]]` will
-/// write it in config.toml.
+/// A rectangle on the canvas, from the top left, as `[[layout]]` writes
+/// it in config.toml.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
-}
-
-/// One layout: a canvas and where each source goes: the screen first,
-/// then the camera.
-pub struct Layout {
-    pub name: &'static str,
-    pub width: usize,
-    pub height: usize,
-    pub kbps: i32,
-    /// (rectangle, fill): fill covers the rectangle and crops, otherwise fit.
-    pub sources: Vec<(Rect, bool)>,
-}
-
-/// ENCODER.md's two built-in layouts.
-pub fn built_in() -> [Layout; 2] {
-    let r = |x, y, w, h| Rect { x, y, w, h };
-    [
-        Layout {
-            name: "horizontal",
-            width: 1920,
-            height: 1080,
-            kbps: 6000,
-            sources: vec![
-                (r(0.0, 0.0, 1920.0, 1080.0), true),
-                (r(1504.0, 832.0, 384.0, 216.0), true),
-            ],
-        },
-        Layout {
-            name: "vertical",
-            width: 1080,
-            height: 1920,
-            kbps: 4500,
-            sources: vec![
-                (r(0.0, 0.0, 1080.0, 608.0), false),
-                (r(0.0, 608.0, 1080.0, 1312.0), true),
-            ],
-        },
-    ]
 }
 
 /// Scale and offset (in the rectangle's own top-left coordinates) that fit
@@ -79,35 +42,49 @@ impl Compositor {
         }
     }
 
-    /// `layout`'s frame drawn from the screen and the camera, if there's
-    /// one, as a recipe: nothing is drawn until it's rendered.
+    /// `layout`'s frame: each source in its rectangle, fitted or filled, in
+    /// the list's order, as a recipe: nothing is drawn until it's rendered.
+    /// The camera is left out when there's none; chat and polls are drawn
+    /// with M12-3 and M13-2. With `fit_screen`, as for a window, the screen
+    /// is fitted, never cropped.
     pub fn compose(
         &self,
         layout: &Layout,
         screen: &CIImage,
         camera: Option<&CIImage>,
+        fit_screen: bool,
     ) -> Retained<CIImage> {
-        let canvas = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(layout.width as f64, layout.height as f64),
-        );
+        let (width, height) = (layout.width as f64, layout.height as f64);
+        let canvas = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
         let mut frame = unsafe {
             CIImage::imageWithColor(&CIColor::blackColor()).imageByCroppingToRect(canvas)
         };
-        let sources = [Some(screen), camera];
-        for (&(rect, fill), source) in layout.sources.iter().zip(sources) {
-            let Some(source) = source else { continue };
+        for s in &layout.source {
+            let (source, fit) = match s.kind.as_str() {
+                "screen" => (screen, s.fit || fit_screen),
+                "camera" => match camera {
+                    Some(c) => (c, s.fit),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let rect = Rect {
+                x: s.x as f64,
+                y: s.y as f64,
+                w: s.w as f64,
+                h: s.h as f64,
+            };
             let src = unsafe { source.extent() };
-            let (s, x, y) = place(src.size.width, src.size.height, rect, fill);
+            let (k, x, y) = place(src.size.width, src.size.height, rect, !fit);
             // Core Image's origin is the bottom left.
-            let y = layout.height as f64 - y - src.size.height * s;
+            let y = height - y - src.size.height * k;
             let clip = CGRect::new(
-                CGPoint::new(rect.x, layout.height as f64 - rect.y - rect.h),
+                CGPoint::new(rect.x, height - rect.y - rect.h),
                 CGSize::new(rect.w, rect.h),
             );
             let layer = unsafe {
                 source
-                    .imageByApplyingTransform(scale(s, x, y))
+                    .imageByApplyingTransform(scale(k, x, y))
                     .imageByCroppingToRect(clip)
             };
             frame = unsafe { layer.imageByCompositingOverImage(&frame) };
@@ -170,19 +147,16 @@ mod tests {
         assert_eq!(place(200.0, 100.0, tall, false), (0.5, 10.0, 95.0));
         // Fill: full height, centred horizontally and cropped.
         assert_eq!(place(200.0, 100.0, tall, true), (2.0, -140.0, 20.0));
-    }
-
-    #[test]
-    fn built_in_layouts_stay_on_their_canvas() {
-        for l in built_in() {
-            for (r, _) in &l.sources {
-                assert!(r.x >= 0.0 && r.y >= 0.0, "{}", l.name);
-                assert!(
-                    r.x + r.w <= l.width as f64 && r.y + r.h <= l.height as f64,
-                    "{}",
-                    l.name
-                );
-            }
-        }
+        // A portrait window into the 16:9 canvas: fitted it's pillarboxed.
+        let wide = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        assert_eq!(place(864.0, 1080.0, wide, false), (1.0, 528.0, 0.0));
+        // Filled it covers the width and loses its top and bottom.
+        let (s, x, y) = place(864.0, 1080.0, wide, true);
+        assert!((s - 1920.0 / 864.0).abs() < 1e-9 && x.abs() < 1e-9 && (y + 660.0).abs() < 1e-9);
     }
 }

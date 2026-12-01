@@ -64,6 +64,9 @@ define_class!(
 /// The pids of the Studio apps a display's filter leaves out.
 type Pids = Arc<Mutex<Vec<i32>>>;
 
+/// The size a window is captured at.
+type Size = Arc<Mutex<(usize, usize)>>;
+
 pub struct Capture {
     /// Why the system sound isn't captured, when it was asked for and the
     /// picture started without it.
@@ -74,6 +77,12 @@ pub struct Capture {
     /// those apps, for [`Capture::refresh`]. None for a window, or a test
     /// that keeps Studio in.
     display: Option<(Retained<SCDisplay>, Pids)>,
+    /// A window's id and the size it's captured at, for [`Capture::refresh`]
+    /// to follow a resize.
+    window: Option<(u32, Size)>,
+    /// The canvas to cover or fit, and whether the sound is captured.
+    canvas: (usize, usize),
+    sound: bool,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -101,7 +110,7 @@ impl Capture {
         let content = shareable_content()?;
         // The filter, the size of what it captures, in points, and the
         // display with the Studio apps left out.
-        let (filter, size, display) = match screen.split_once(':') {
+        let (filter, size, display, window_id) = match screen.split_once(':') {
             Some(("display", n)) => {
                 let id = n
                     .parse::<usize>()
@@ -119,7 +128,7 @@ impl Capture {
                 let filter = display_filter(&display, &left_out);
                 let size = unsafe { (display.width() as f64, display.height() as f64) };
                 let pids = Arc::new(Mutex::new(pids(&left_out)));
-                (filter, size, (!ours).then_some((display, pids)))
+                (filter, size, (!ours).then_some((display, pids)), None)
             }
             Some(("window", app)) => {
                 let area = |w: &SCWindow| {
@@ -144,31 +153,21 @@ impl Capture {
                     )
                 };
                 let f = unsafe { window.frame() };
-                (filter, (f.size.width, f.size.height), None)
+                let id = unsafe { window.windowID() };
+                (filter, (f.size.width, f.size.height), None, Some(id))
             }
             _ => return Err(format!("{screen:?} isn't display:<n> or window:<app>")),
         };
 
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            // Its own shape, no border: the compositor fits or fills it.
-            let cover = screen.starts_with("display:");
-            let (w, h) = self::size(size.0, size.1, width, height, cover);
-            config.setWidth(w);
-            config.setHeight(h);
-            config.setScalesToFit(true);
-            config.setPreservesAspectRatio(true);
-            config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-            config.setMinimumFrameInterval(CMTime::new(1, 30));
-            config.setQueueDepth(5);
-            config.setShowsCursor(true);
-            if sound.is_some() {
-                config.setCapturesAudio(true);
-                config.setSampleRate(sound::RATE as isize);
-                config.setChannelCount(2);
-                config.setExcludesCurrentProcessAudio(true);
-            }
-        }
+        // Its own shape, no border: the compositor fits or fills it.
+        let captured = self::size(
+            size.0,
+            size.1,
+            width,
+            height,
+            screen.starts_with("display:"),
+        );
+        let config = configuration(captured, sound.is_some());
 
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
@@ -216,15 +215,45 @@ impl Capture {
             stream,
             output,
             display,
+            window: window_id.map(|id| (id, Arc::new(Mutex::new(captured)))),
+            canvas: (width, height),
+            sound: wants_sound,
             _queue: queue,
         })
     }
 
     /// Looks again for Studio's apps, and when they've changed, such as
     /// Studio's window or the card opened after the capture started, gives
-    /// the stream a filter that leaves them out too. Doesn't wait: the
-    /// answer comes on ScreenCaptureKit's queue.
+    /// the stream a filter that leaves them out too. For a window, looks at
+    /// its size, and when it's been resized captures it at its new shape,
+    /// so the picture is never squashed. Doesn't wait: the answer comes on
+    /// ScreenCaptureKit's queue.
     pub fn refresh(&self) {
+        if let Some((id, last)) = self.window.clone() {
+            let stream = self.stream.clone();
+            let ((width, height), sound) = (self.canvas, self.sound);
+            let done = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
+                let Some(content) = (unsafe { content.as_ref() }) else {
+                    return;
+                };
+                let Some(w) = unsafe { content.windows() }
+                    .iter()
+                    .find(|w| unsafe { w.windowID() } == id)
+                else {
+                    return;
+                };
+                let f = unsafe { w.frame() };
+                let now = size(f.size.width, f.size.height, width, height, false);
+                let mut last = last.lock().unwrap();
+                if *last != now {
+                    *last = now;
+                    let config = configuration(now, sound);
+                    unsafe { stream.updateConfiguration_completionHandler(&config, None) };
+                }
+            });
+            unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&done) };
+            return;
+        }
         let Some((display, last)) = self.display.clone() else {
             return;
         };
@@ -263,6 +292,29 @@ impl Capture {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// The capture's settings: `size`, the screen's pixel format at 30 frames
+/// a second, the cursor, and the system sound if `sound`.
+fn configuration(size: (usize, usize), sound: bool) -> Retained<SCStreamConfiguration> {
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(size.0);
+        config.setHeight(size.1);
+        config.setScalesToFit(true);
+        config.setPreservesAspectRatio(true);
+        config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        config.setMinimumFrameInterval(CMTime::new(1, 30));
+        config.setQueueDepth(5);
+        config.setShowsCursor(true);
+        if sound {
+            config.setCapturesAudio(true);
+            config.setSampleRate(sound::RATE as isize);
+            config.setChannelCount(2);
+            config.setExcludesCurrentProcessAudio(true);
+        }
+    }
+    config
 }
 
 /// The size to capture a `sw`×`sh` source at, in even pixels: its own
