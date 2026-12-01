@@ -1,10 +1,11 @@
 //! One VideoToolbox H.264 session per layout: hardware, real time, no
-//! B-frames, a keyframe every 2 seconds. E-S1 counts what comes out and
-//! throws it away.
+//! B-frames, a keyframe every 2 seconds. What comes out is counted, and
+//! kept for the recording when asked (`keep`); otherwise thrown away.
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{CMSampleBuffer, CMTime, kCMTimeInvalid, kCMVideoCodecType_H264};
@@ -25,7 +26,7 @@ use objc2_video_toolbox::{
 pub const FPS: i32 = 30;
 
 /// Invalidates the session when dropped, so the callback stops before
-/// `made` is freed, even when `Encoder::new` fails after creating it.
+/// `out` is freed, even when `Encoder::new` fails after creating it.
 struct Session(CFRetained<VTCompressionSession>);
 
 impl Drop for Session {
@@ -41,23 +42,40 @@ impl std::ops::Deref for Session {
     }
 }
 
+/// What the callback writes to.
+#[derive(Default)]
+struct Out {
+    /// Frames the encoder handed back.
+    made: AtomicU64,
+    keep: AtomicBool,
+    kept: Mutex<Vec<CFRetained<CMSampleBuffer>>>,
+}
+
 pub struct Encoder {
-    // Dropped before `made`: fields drop in order.
+    // Dropped before `out`: fields drop in order.
     session: Session,
     pool: CFRetained<CVPixelBufferPool>,
-    /// Frames the encoder handed back. Boxed so the callback's pointer stays put.
-    made: Box<AtomicU64>,
+    /// Boxed so the callback's pointer stays put.
+    out: Box<Out>,
 }
 
 unsafe extern "C-unwind" fn on_frame(
-    made: *mut c_void,
+    out: *mut c_void,
     _frame: *mut c_void,
     status: i32,
     _flags: VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
 ) {
-    if status == 0 && !sample.is_null() {
-        unsafe { &*(made as *const AtomicU64) }.fetch_add(1, Ordering::Relaxed);
+    let Some(sample) = NonNull::new(sample).filter(|_| status == 0) else {
+        return;
+    };
+    let out = unsafe { &*(out as *const Out) };
+    out.made.fetch_add(1, Ordering::Relaxed);
+    if out.keep.load(Ordering::Relaxed) {
+        out.kept
+            .lock()
+            .unwrap()
+            .push(unsafe { CFRetained::retain(sample) });
     }
 }
 
@@ -90,8 +108,8 @@ impl Encoder {
             &keys,
             &[format.as_ref(), wn.as_ref(), hn.as_ref(), surface.as_ref()],
         );
-        let made = Box::new(AtomicU64::new(0));
-        let mut out: *mut VTCompressionSession = null_mut();
+        let out = Box::<Out>::default();
+        let mut made: *mut VTCompressionSession = null_mut();
         let status = unsafe {
             VTCompressionSession::create(
                 None,
@@ -102,11 +120,11 @@ impl Encoder {
                 Some(attrs.as_opaque()),
                 None,
                 Some(on_frame),
-                &*made as *const AtomicU64 as *mut c_void,
-                NonNull::from(&mut out),
+                &*out as *const Out as *mut c_void,
+                NonNull::from(&mut made),
             )
         };
-        let session = NonNull::new(out)
+        let session = NonNull::new(made)
             .filter(|_| status == 0)
             .map(|s| Session(unsafe { CFRetained::from_raw(s) }))
             .ok_or(format!(
@@ -139,11 +157,7 @@ impl Encoder {
         }
         let pool =
             unsafe { session.pixel_buffer_pool() }.ok_or("the session has no pixel buffer pool")?;
-        Ok(Encoder {
-            session,
-            pool,
-            made,
-        })
+        Ok(Encoder { session, pool, out })
     }
 
     /// A buffer from the session's own pool, so the encoder takes it without a copy.
@@ -178,7 +192,20 @@ impl Encoder {
     }
 
     pub fn made(&self) -> u64 {
-        self.made.load(Ordering::Relaxed)
+        self.out.made.load(Ordering::Relaxed)
+    }
+
+    /// Keeps what comes out from now on, for `take`, or stops keeping it.
+    pub fn keep(&self, on: bool) {
+        self.out.keep.store(on, Ordering::Relaxed);
+        if !on {
+            self.out.kept.lock().unwrap().clear();
+        }
+    }
+
+    /// The frames kept since the last call, oldest first.
+    pub fn take(&self) -> Vec<CFRetained<CMSampleBuffer>> {
+        std::mem::take(&mut self.out.kept.lock().unwrap())
     }
 
     /// Waits for every frame handed over to come out.

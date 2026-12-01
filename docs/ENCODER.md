@@ -367,7 +367,9 @@ uses.
   be in the picture.
 - **System sound**: ScreenCaptureKit's audio.
 - **Camera and microphone**: AVFoundation capture.
-- **A test source**: colour bars, a moving clock and a tone, made in code.
+- **A test source**: colour bars, a moving clock and a tone, made in code,
+  with the frame number in binary along the bottom left so a test can read
+  the clock from a recording's pixels.
   It needs no permission, so the whole path from encoder to clips can be
   tested headless. Only debug builds can choose it.
 
@@ -453,18 +455,37 @@ video and sound already encoded for the outputs, so recording costs no
 second encode. The file is written in fragments, so a crash or a full disk
 leaves everything up to the last few seconds playable.
 
+- The `record` command, `{"folder": …}`, turns a previewing encoder live
+  and starts the file. AVAssetWriter writes it with two-second fragments
+  and no second encode. It starts at the next keyframe, so up to two
+  seconds after the command. A folder that already has a `recording.mov`
+  gets `recording-2.mov`, then `recording-3.mov`. A recording that can't
+  start doesn't stop the stream: the encoder goes live without a file, and
+  the status's `recording.error` says why. The writer is never kept
+  waiting on: a frame it can't take yet waits in a queue of two seconds,
+  and past that every frame up to the next keyframe is dropped and
+  counted, so no frame is written without the one it depends on.
 - Markers take their timecode from Studio's own clock: `record_zero` is
   the clock time of the recording's first frame, and LIVE.md's arithmetic
   does the rest. Nobody guesses the newest file in a folder any more.
 - A stream at the default bitrate writes about 2.8 GB an hour. The
   go-live check refuses under 1 GB free and warns under three hours'
-  worth. While live, the recording stops cleanly before the disk fills,
-  and the outputs carry on.
-- When the recording stops early like that, the time it stopped is written
-  to `[live]`. A marker made after it gets a reason in place of a cut. A
-  marker whose stretch crosses that moment is cut from what exists, and
-  the cut says it's short.
-- If the encoder is started again mid-stream, it writes a second file.
+  worth. While live, the recording stops cleanly once less than 256 MB
+  is free, and the outputs carry on. Debug builds take
+  `MOCKINGBIRD_STUDIO_RECORD_QUOTA`, a byte count that stands in for the
+  disk, so a test needn't fill one.
+- When the recording stops early like that, or the writer fails, the
+  encoder writes the time it stopped to `[live]` as `record_stopped`, and
+  the reason as `record_stopped_why`. With no frame written yet, that's
+  the time of the `record` command. The file is finished on a thread of
+  its own, so the frames keep their clock. A marker made after the stop
+  gets a reason in place of a cut, in `prep`'s `not_cut` and in the
+  summary of `cuts`; when every marker was, `cuts` is submitted with no
+  files and that summary. A marker whose stretch crosses the end of what
+  was recorded is cut from what exists, and its segment's label says it's
+  short.
+- If the encoder is started again mid-stream, it writes a second file,
+  `recording-2.mov`.
   `[[recording]]` in `project.toml` lists each file with the clock time it
   starts and ends, and `prep` finds each marker's stretch in the right one
   (M9-8).
@@ -771,7 +792,9 @@ there for every stream. `encoder` is there when Studio is the encoder.
     "state": "live",
     "since": "2026-12-05T14:00:05Z",
     "error": null,
-    "recording": { "path": "/…/recording.mov", "seconds": 5025.2, "bytes": 3812000000 },
+    "recording": { "path": "/…/recording.mov", "seconds": 5025.2, "bytes": 3812000000,
+                   "record_zero": "2026-12-05T14:00:07Z", "frame_zero": "2026-12-05T14:00:05Z",
+                   "writing": true, "dropped": 0, "stopped": null, "error": null },
     "sources": {
       "screen": { "name": "Display 1", "ok": true },
       "camera": { "name": "FaceTime HD Camera", "ok": true },

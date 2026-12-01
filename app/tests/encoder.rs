@@ -401,3 +401,240 @@ fn an_unreadable_config_is_the_microphones_error() {
     fs::write(home.join("encoder/commands/0-stop.json"), "{}").unwrap();
     wait_for("the preview to stop", 5, || lock_free(&home));
 }
+
+/// Leaves a command for the encoder, as core's `command_with` does:
+/// through a temp file and a rename, so it's never read half written.
+fn command(home: &Path, name: &str, body: Value) {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = home.join(format!("encoder/commands/{n:020}-{name}.json"));
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body.to_string()).unwrap();
+    fs::rename(tmp, path).unwrap();
+}
+
+fn newer_status(home: &Path) -> Value {
+    let before = status(home)["updated"].clone();
+    wait_for("a newer status", 3, || status(home)["updated"] != before);
+    status(home)
+}
+
+/// Issue #147: `record` makes the encoder live. With nothing captured
+/// there's no file, but it stays live past the preview's lapse, and only
+/// stream_end (its `stop` command) ends it.
+#[test]
+fn record_makes_the_encoder_live_until_stopped() {
+    let home = home("record");
+    let _cleanup = Cleanup(home.clone());
+    let out = run(
+        &home,
+        &["preview", "--on", "yes", "--json"],
+        &[("MOCKINGBIRD_STUDIO_PREVIEW_SECONDS", "1")],
+    );
+    assert!(out.status.success(), "{out:?}");
+    command(&home, "record", json!({"folder": home}));
+    wait_for("the live state", 2, || status(&home)["state"] == "live");
+    std::thread::sleep(Duration::from_secs(2));
+    let s = newer_status(&home);
+    assert_eq!(s["state"], "live", "{s}");
+    assert_eq!(s["until"], Value::Null, "{s}");
+    let e = cli(&home, &["preview", "--on", "no"]).unwrap_err();
+    assert!(e.contains("stream_end stops it"), "{e}");
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 5, || lock_free(&home));
+    assert_eq!(status(&home)["state"], "stopped");
+}
+
+fn ffprobe(args: &[&str], file: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(args)
+        .args(["-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The test source's frame number, read from the strip at the bottom left
+/// of the frame `t` seconds into `file`.
+fn frame_number(file: &Path, t: f64) -> u64 {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &t.to_string(), "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", "crop=640:40:0:1040"])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (0..16)
+        .filter(|i| out.stdout[20 * 640 + i * 40 + 20] > 128)
+        .map(|i| 1 << i)
+        .sum()
+}
+
+fn seconds_between(from: &Value, to: &Value) -> f64 {
+    let t = |v: &Value| v.as_str().unwrap().parse::<jiff::Timestamp>().unwrap();
+    (t(to) - t(from)).as_secs_f64()
+}
+
+/// Starts the test source recording into `<home>/s`, and answers the
+/// folder once the recording has `secs` seconds.
+fn record_test_source(home: &Path, secs: f64, env: &[(&str, &str)]) -> PathBuf {
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let mut env = env.to_vec();
+    env.push(("MOCKINGBIRD_STUDIO_CAPTURE", "test"));
+    let out = run(home, &["preview", "--on", "yes", "--json"], &env);
+    assert!(out.status.success(), "{out:?}");
+    command(home, "record", json!({"folder": folder}));
+    wait_for("the recording", secs as u64 + 10, || {
+        status(home)["recording"]["seconds"].as_f64().unwrap_or(0.0) >= secs
+            || !status(home)["recording"]["stopped"].is_null()
+    });
+    folder
+}
+
+/// Issue #147: 30 seconds of the test source make a file with both tracks
+/// and the right length, and the frame at a time into it shows that time
+/// on the test source's clock. Needs the GPU and VideoToolbox.
+#[test]
+#[ignore]
+fn thirty_seconds_of_the_test_source_make_a_recording() {
+    let home = home("recording");
+    let _cleanup = Cleanup(home.clone());
+    let folder = record_test_source(&home, 30.0, &[]);
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 15, || lock_free(&home));
+    let s = status(&home);
+    let r = &s["recording"];
+    eprintln!("{r}");
+    let file = folder.join("recording.mov");
+    assert_eq!(r["path"], json!(file));
+    assert_eq!(r["writing"], false, "{r}");
+    assert_eq!(r["bytes"], fs::metadata(&file).unwrap().len(), "{r}");
+
+    let streams = ffprobe(&["-show_entries", "stream=codec_name"], &file);
+    assert_eq!(
+        streams.split_whitespace().collect::<Vec<_>>(),
+        ["h264", "aac"]
+    );
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+        .trim()
+        .parse()
+        .unwrap();
+    let said = r["seconds"].as_f64().unwrap();
+    eprintln!("ffprobe says {length:.2} s, the status {said} s");
+    assert!(said >= 30.0, "{r}");
+    assert!((length - said).abs() < 0.5, "{length} against {said}");
+
+    // The test source's clock counts from frame 0; the file from record_zero.
+    let offset = seconds_between(&r["frame_zero"], &r["record_zero"]);
+    for t in [0.0, 1.5, 10.0, 20.2, 29.0] {
+        let shown = frame_number(&file, t) as f64 / 30.0;
+        eprintln!(
+            "{t:>5.1} s into the file shows {shown:.3} s, expected {:.3}",
+            offset + t
+        );
+        assert!((shown - (offset + t)).abs() < 0.1, "at {t}: {shown}");
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #147: an encoder killed mid-recording leaves a file that plays to
+/// within 5 seconds of the kill. Needs the GPU and VideoToolbox.
+#[test]
+#[ignore]
+fn a_killed_encoder_leaves_a_playable_recording() {
+    let home = home("killed");
+    let _cleanup = Cleanup(home.clone());
+    let folder = record_test_source(&home, 12.0, &[]);
+    let s = newer_status(&home);
+    signal("-KILL", s["pid"].as_u64().unwrap());
+    // At most a second after this status.
+    let killed = s["recording"]["seconds"].as_f64().unwrap() + 1.0;
+    wait_for("the encoder to die", 5, || lock_free(&home));
+    let file = folder.join("recording.mov");
+    let last: f64 = ffprobe(
+        &["-select_streams", "v:0", "-show_entries", "packet=pts_time"],
+        &file,
+    )
+    .lines()
+    .filter_map(|l| l.trim().parse().ok())
+    .fold(0.0, f64::max);
+    eprintln!("killed at about {killed:.1} s; the file plays to {last:.2} s");
+    assert!(last >= killed - 5.0, "{last} against {killed}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #147: a nearly full disk (a small quota here) stops the recording
+/// cleanly, the encoder carries on, and the stop goes to `[live]`. Needs the
+/// GPU and VideoToolbox.
+#[test]
+#[ignore]
+fn a_full_disk_stops_the_recording_and_the_encoder_carries_on() {
+    let home = home("full");
+    let _cleanup = Cleanup(home.clone());
+    let folder = home.join("s");
+    let d = folder.to_str().unwrap();
+    cli(
+        &home,
+        &[
+            "project-new",
+            "--dir",
+            d,
+            "--title",
+            "s",
+            "--workflow",
+            "live",
+        ],
+    )
+    .unwrap();
+    let toml = folder.join("project.toml");
+    let mut text = fs::read_to_string(&toml).unwrap();
+    text.push_str(
+        "\n[live]\nstate = \"live\"\nstarted = \"2026-12-02T14:00:00Z\"\nnext_marker = 1\n",
+    );
+    fs::write(&toml, text).unwrap();
+    record_test_source(
+        &home,
+        60.0,
+        &[("MOCKINGBIRD_STUDIO_RECORD_QUOTA", "400000")],
+    );
+    let s = newer_status(&home);
+    let r = &s["recording"];
+    eprintln!("{r}");
+    assert_eq!(s["state"], "live", "{s}");
+    assert!(s["layouts"][0]["fps"].as_f64().unwrap() > 20.0, "{s}");
+    assert_eq!(r["writing"], false, "{r}");
+    assert!(
+        r["stopped"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("disk was nearly full"),
+        "{r}"
+    );
+    let text = fs::read_to_string(&toml).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("record_stopped ="))
+        .unwrap();
+    assert!(
+        line.contains(r["stopped"]["at"].as_str().unwrap()),
+        "{text}"
+    );
+    // Finished cleanly: ffprobe reads its length.
+    let file = folder.join("recording.mov");
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+        .trim()
+        .parse()
+        .unwrap();
+    let said = r["seconds"].as_f64().unwrap();
+    assert!((length - said).abs() < 0.5, "{length} against {said}");
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 15, || lock_free(&home));
+    fs::remove_dir_all(&home).unwrap();
+}

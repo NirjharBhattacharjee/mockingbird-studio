@@ -48,13 +48,46 @@ pub fn stretch(at: f64, minutes: u64, pad: f64, duration: Option<f64>) -> Option
     (s.mark_from < s.mark_to).then_some(s)
 }
 
+/// What prep makes of a marker, given where the recording stopped early.
+#[derive(Debug, PartialEq)]
+pub enum Cut {
+    Whole(Stretch),
+    /// The marker's stretch crosses the stop: cut from what exists.
+    Short(Stretch),
+    /// Made after the recording stopped: nothing to cut.
+    After,
+    /// Wholly outside the recording for another reason.
+    Outside,
+}
+
+/// A marker at `at` seconds into the recording, of `minutes`, padded by
+/// `pad`, in a recording `length` long that stopped early at `stopped`.
+pub fn cut(at: f64, minutes: u64, pad: f64, length: Option<f64>, stopped: Option<f64>) -> Cut {
+    let Some(stop) = stopped else {
+        return stretch(at, minutes, pad, length).map_or(Cut::Outside, Cut::Whole);
+    };
+    if (at - minutes as f64 * 60.0).max(0.0) >= stop {
+        return Cut::After;
+    }
+    let end = length.map_or(stop, |l| l.min(stop));
+    match stretch(at, minutes, pad, Some(end)) {
+        None => Cut::Outside,
+        // Against the file's end: it may end a little before the stop.
+        Some(s) if at > end => Cut::Short(s),
+        Some(s) => Cut::Whole(s),
+    }
+}
+
+/// Seconds into the recording of a clock time: after its zero, else the
+/// stream's start.
+fn into_recording(at: jiff::Timestamp, live: &Live) -> f64 {
+    (at - live.record_zero.unwrap_or(live.started)).as_secs_f64()
+}
+
 /// Where a marker sits in the recording: OBS's timecode, else its clock time
 /// minus the recording's zero, else minus the stream's start.
 pub fn position(m: &Marker, live: &Live) -> f64 {
-    m.timecode.unwrap_or_else(|| {
-        let zero = live.record_zero.unwrap_or(live.started);
-        (m.at - zero).as_secs_f64()
-    })
+    m.timecode.unwrap_or_else(|| into_recording(m.at, live))
 }
 
 fn table<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
@@ -289,13 +322,36 @@ fn prep(dir: &Path) -> Result<Value> {
     let zero = format_number(&ffprobe, &rec, "start_time").unwrap_or(0.0);
     let cuts = dir.join(CUTS);
     fs::create_dir_all(&cuts).map_err(|e| format!("can't make {}: {e}", cuts.display()))?;
+    let stopped = live.record_stopped.map(|t| into_recording(t, &live));
+    let why = live
+        .record_stopped_why
+        .clone()
+        .unwrap_or_else(|| "it stopped early".into());
     let mut files = vec![];
     let mut segments = serde_json::Map::new();
+    let mut not_cut = vec![];
     for m in &markers {
         let name = format!("{:02}", m.id);
-        let Some(s) = stretch(position(m, &live), m.minutes, pad, length) else {
-            println!("marker {}: outside the recording, skipped", m.id);
-            continue;
+        let at = position(m, &live);
+        let (s, label) = match cut(at, m.minutes, pad, length, stopped) {
+            Cut::Whole(s) => (s, "marked".to_string()),
+            Cut::Short(s) => {
+                let lost = at - s.mark_to;
+                let label = format!(
+                    "marked, short: the recording stopped {lost:.0} s before the marker ({why})"
+                );
+                (s, label)
+            }
+            Cut::After => {
+                let reason = format!("made after the recording stopped ({why})");
+                println!("marker {}: {reason}, no cut", m.id);
+                not_cut.push(json!({"marker": m.id, "reason": reason}));
+                continue;
+            }
+            Cut::Outside => {
+                println!("marker {}: outside the recording, skipped", m.id);
+                continue;
+            }
         };
         let start = keyframe(&ffprobe, &rec, s.from, zero);
         let (video, text) = cut_files(&dir, m.id);
@@ -331,25 +387,54 @@ fn prep(dir: &Path) -> Result<Value> {
         let rel = format!("{CUTS}/{name}.mp4");
         segments.insert(
             rel.clone(),
-            json!([{"label": "marked", "from": s.mark_from - start, "to": s.mark_to - start}]),
+            json!([{"label": label, "from": s.mark_from - start, "to": s.mark_to - start}]),
         );
         files.push(rel);
         files.push(format!("{CUTS}/{name}.txt"));
     }
-    if files.is_empty() {
-        return Err("no marker falls inside the recording".into());
+    let not_cut_line = not_cut
+        .iter()
+        .map(|n| {
+            format!(
+                " Marker {}: {}, no cut.",
+                n["marker"],
+                n["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<String>();
+    if files.is_empty() && not_cut.is_empty() {
+        return Err("no marker falls inside the recording.".into());
     }
-    ops::dispatch(
+    if files.is_empty() {
+        // Every marker came after the recording stopped: the step is done
+        // with no cut, and says why.
+        let step = store::update_project(&dir, |p| {
+            p.submit(
+                CUTS,
+                vec![],
+                Some(format!("No cuts.{not_cut_line}")),
+                Via::Cli,
+                jiff::Timestamp::now(),
+            )?;
+            Ok(json!(p.step(CUTS)?))
+        })?;
+        return Ok(json!({"step": step, "not_cut": not_cut}));
+    }
+    let mut v = ops::dispatch(
         "submit",
         &json!({
             "project": dir,
             "step": CUTS,
             "files": files,
             "segments": Value::Object(segments).to_string(),
-            "summary": format!("{} marked stretches, cut and transcribed by the prep job", files.len() / 2),
+            "summary": format!("{} marked stretches, cut and transcribed by the prep job.{not_cut_line}", files.len() / 2),
         }),
         Via::Cli,
-    )
+    )?;
+    if !not_cut.is_empty() {
+        v["not_cut"] = json!(not_cut);
+    }
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -390,6 +475,37 @@ mod tests {
         // Wholly past the end, or a length unknown.
         assert_eq!(stretch(4000.0, 1, 20.0, Some(3600.0)), None);
         assert_eq!(stretch(120.0, 1, 20.0, None), s(40.0, 140.0, 60.0, 120.0));
+    }
+
+    /// Issue #147: the recording stopped early at 1000 s of a 1000 s file.
+    #[test]
+    fn a_recording_that_stopped_early_cuts_what_exists() {
+        let stop = Some(1000.0);
+        // Before the stop: whole.
+        assert_eq!(
+            cut(600.0, 3, 20.0, Some(1000.0), stop),
+            Cut::Whole(s(400.0, 620.0, 420.0, 600.0).unwrap())
+        );
+        // Crossing it: cut to the stop, and short.
+        assert_eq!(
+            cut(1100.0, 3, 20.0, Some(1000.0), stop),
+            Cut::Short(s(900.0, 1000.0, 920.0, 1000.0).unwrap())
+        );
+        // A file that ends a little before the clock's stop still bounds it.
+        assert_eq!(
+            cut(1100.0, 3, 20.0, Some(998.0), stop),
+            Cut::Short(s(900.0, 998.0, 920.0, 998.0).unwrap())
+        );
+        // A marker between the file's end and the stop is short too.
+        assert_eq!(
+            cut(999.0, 3, 20.0, Some(998.0), stop),
+            Cut::Short(s(799.0, 998.0, 819.0, 998.0).unwrap())
+        );
+        // After it: no cut, whatever the pad reaches.
+        assert_eq!(cut(1100.0, 1, 20.0, Some(1000.0), stop), Cut::After);
+        assert_eq!(cut(1060.0, 1, 20.0, Some(1000.0), stop), Cut::After);
+        // No stop: as before.
+        assert_eq!(cut(4000.0, 1, 20.0, Some(3600.0), None), Cut::Outside);
     }
 
     #[test]

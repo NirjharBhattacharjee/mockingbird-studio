@@ -20,10 +20,18 @@ fn commands_and_status() {
     );
 
     command("preview").unwrap();
+    encoder::command_with("record", json!({"folder": "/s"})).unwrap();
     command("stop").unwrap();
     // A command still being written isn't one yet.
     fs::write(encoder::dir().join("commands/1-live.json.9.0.tmp"), "").unwrap();
-    assert_eq!(take_commands(), ["preview", "stop"]);
+    assert_eq!(
+        take_commands(),
+        [
+            ("preview".into(), json!({})),
+            ("record".into(), json!({"folder": "/s"})),
+            ("stop".into(), json!({})),
+        ]
+    );
     assert!(take_commands().is_empty());
 
     encoder::write_status(json!({"state": "preview"})).unwrap();

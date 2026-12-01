@@ -126,8 +126,8 @@ pub fn write_status(mut status: Value) -> Result<()> {
 }
 
 /// For the encoder process: the commands waiting, oldest first, each
-/// removed as it's taken.
-pub fn take_commands() -> Vec<String> {
+/// removed as it's taken, with what each file holds.
+pub fn take_commands() -> Vec<(String, Value)> {
     let Ok(dir) = fs::read_dir(commands_dir()) else {
         return vec![];
     };
@@ -139,10 +139,12 @@ pub fn take_commands() -> Vec<String> {
     names.sort();
     names
         .into_iter()
-        .filter(|n| fs::remove_file(commands_dir().join(n)).is_ok())
         .filter_map(|n| {
+            let path = commands_dir().join(&n);
+            let body = store::read_json(&path).unwrap_or(Value::Null);
+            fs::remove_file(path).ok()?;
             let (_, rest) = n.split_once('-')?;
-            Some(rest.strip_suffix(".json")?.to_string())
+            Some((rest.strip_suffix(".json")?.to_string(), body))
         })
         .collect()
 }
@@ -150,14 +152,16 @@ pub fn take_commands() -> Vec<String> {
 /// Leaves a command for the encoder: `commands/<n>-<name>.json`, where `n`
 /// orders them.
 pub fn command(name: &str) -> Result<()> {
+    command_with(name, json!({}))
+}
+
+/// A command with what it needs, such as `record`'s `{"folder": …}`.
+pub fn command_with(name: &str, body: Value) -> Result<()> {
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    store::write_json(
-        &commands_dir().join(format!("{n:020}-{name}.json")),
-        &json!({}),
-    )
+    store::write_json(&commands_dir().join(format!("{n:020}-{name}.json")), &body)
 }
 
 /// The encoder's status, as it last wrote it, corrected when it has died
