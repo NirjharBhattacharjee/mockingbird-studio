@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3a2f7a"/>
+      <stop offset="1" stop-color="#14162b"/>
+    </linearGradient>
+    <linearGradient id="bird" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d9dcf2"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#sh)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+  <g transform="translate(-30,10)">
+  <!-- sound arcs from the beak -->
+  <g fill="none" stroke="#ff4d5e" stroke-width="22" stroke-linecap="round">
+    <path d="M 760 330 A 70 70 0 0 1 760 450" opacity="0.95"/>
+    <path d="M 815 290 A 120 120 0 0 1 815 490" opacity="0.55"/>
+  </g>
+  <!-- bird -->
+  <g fill="url(#bird)">
+    <!-- tail -->
+    <path d="M 420 600 L 250 790 Q 245 815 272 812 L 470 660 Z"/>
+    <!-- body + head -->
+    <path d="M 610 300
+             C 670 300 712 340 712 392
+             L 762 402 L 708 428
+             C 700 520 660 610 560 660
+             C 500 690 430 680 400 640
+             C 370 600 380 540 430 500
+             C 480 460 520 430 530 380
+             C 540 330 570 300 610 300 Z"/>
+  </g>
+  <!-- wing -->
+  <path d="M 470 520 C 540 480 610 500 640 540 C 600 600 520 640 440 630 C 470 600 470 560 470 520 Z" fill="#9aa0c8"/>
+  <path d="M 500 575 C 550 560 590 565 615 580" stroke="#ffffff" stroke-opacity="0.6" stroke-width="10" fill="none" stroke-linecap="round"/>
+  <!-- eye = live dot -->
+  <circle cx="635" cy="375" r="26" fill="#ff3b4e"/>
+  <circle cx="643" cy="367" r="8" fill="#ffffff" opacity="0.85"/>
+  </g>
+</svg>
