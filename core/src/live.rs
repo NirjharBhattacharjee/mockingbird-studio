@@ -207,7 +207,7 @@ pub fn held() -> Option<String> {
 }
 
 /// The `project` argument, else the live stream.
-fn project(a: &Args) -> Result<PathBuf> {
+pub(crate) fn project(a: &Args) -> Result<PathBuf> {
     if let Some(p) = a.opt("project") {
         return ops::project_dir(&p);
     }
@@ -608,7 +608,7 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     if studio {
         // Live from here whatever the encoder says: a stream is never ended
         // on a guess, and stream_status reports an encoder that failed.
-        let encoder = match crate::encoder::record(&dir) {
+        let encoder = match crate::encoder::record(&dir, crate::chat::plan(&dir, via)) {
             Ok(s) => {
                 let r = &s["recording"];
                 let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());

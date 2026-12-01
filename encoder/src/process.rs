@@ -7,7 +7,8 @@
 //! and the system sound. The sound is mixed and encoded on the same clock
 //! (sound.rs). The `record` command (`{"folder": …}`) makes it live: the
 //! main layout and the sound go to `recording.mov` in that folder
-//! (record.rs). Sending comes with M10.
+//! (record.rs), and live chat is read on its own thread (core's chat.rs).
+//! Sending comes with M10.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -20,6 +21,7 @@ use image::codecs::jpeg::JpegEncoder;
 use jiff::Timestamp;
 use objc2::rc::autoreleasepool;
 use serde_json::{Value, json};
+use studio_core::chat::Chat;
 use studio_core::encoder;
 
 use crate::Source;
@@ -226,6 +228,8 @@ fn serve() -> Result<(), String> {
     let mut recording: Option<Recording> = None;
     let mut record_error: Option<String> = None;
     let mut into: Option<(String, Timestamp)> = None;
+    // Live chat, read while the YouTube output is connected.
+    let mut chat: Option<Chat> = None;
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -367,6 +371,9 @@ fn serve() -> Result<(), String> {
                         // said in the status, and the stream goes on.
                         state = "live";
                         into = Some((folder.to_string(), Timestamp::now()));
+                        // Nothing is sent before M10-1, so it never reads
+                        // yet: M10-1 tells it when YouTube's output connects.
+                        chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
                         // Nothing captured means nothing recorded.
                         if let Some((_, pipeline)) = &feed {
                             match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
@@ -420,7 +427,7 @@ fn serve() -> Result<(), String> {
                     pipeline.encoders[0].keep(false);
                 }
             }
-            if let Err(e) = encoder::write_status(status(
+            let mut s = status(
                 state,
                 (state == "preview").then_some(until_at),
                 fps,
@@ -429,12 +436,19 @@ fn serve() -> Result<(), String> {
                 &mic,
                 &system,
                 recording_view(&recording, &record_error, &into),
-            )) {
+            );
+            s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
+            if let Err(e) = encoder::write_status(s) {
                 eprintln!("encoder: {e}");
             }
         }
     }
 
+    // Nothing more is asked of Google once the stream stops. Its thread is
+    // waited for last, so a call under way never holds up the recording.
+    if let Some(c) = &chat {
+        c.stop();
+    }
     if let Some((_, pipeline)) = &mut feed {
         autoreleasepool(|_| pipeline.finish())?;
         if let Some(r) = &mut recording {
@@ -453,7 +467,7 @@ fn serve() -> Result<(), String> {
     }
     drop(pictures);
     let _ = writer.join();
-    encoder::write_status(status(
+    let mut s = status(
         "stopped",
         None,
         0.0,
@@ -462,7 +476,9 @@ fn serve() -> Result<(), String> {
         &mic,
         &system,
         recording_view(&recording, &record_error, &into),
-    ))
+    );
+    s["chat"] = chat.map_or(Value::Null, Chat::finish);
+    encoder::write_status(s)
 }
 
 /// Numbers the sound's packets and hands them to the recording.

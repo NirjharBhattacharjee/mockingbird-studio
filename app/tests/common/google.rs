@@ -1,6 +1,6 @@
 //! A stand-in Google on 127.0.0.1 that speaks enough of the token
-//! exchange, the resumable upload and `thumbnails.set`, for the upload and
-//! posting-panel tests. Point `MOCKINGBIRD_STUDIO_GOOGLE` at its `base`.
+//! exchange, the resumable upload, `thumbnails.set`, `liveBroadcasts.list`
+//! and `liveChatMessages.list`, for the upload, posting-panel and chat tests. Point `MOCKINGBIRD_STUDIO_GOOGLE` at its `base`.
 // Not every test file that uses it reads every field.
 #![allow(dead_code)]
 
@@ -41,6 +41,14 @@ pub struct Fake {
     pub inserts: u32,
     /// Content-Range of each PUT to an earlier job's session, `upload_id=old`.
     pub old: Vec<String>,
+    // Live chat.
+    /// The active broadcast's liveChatId; none is active without one.
+    pub live_chat: Option<String>,
+    /// `liveChatMessages.list`'s answers, one per call; then empty pages.
+    pub chat_pages: Vec<Value>,
+    pub chat_quota: bool,
+    /// A second broadcast is live beside `live_chat`'s.
+    pub two_broadcasts: bool,
 }
 
 struct Request {
@@ -185,8 +193,48 @@ fn handle(s: TcpStream, fake: &Mutex<Fake>) {
                 reply(&s, "200 OK", "", "{}");
             }
         }
+        ("GET", "/youtube/v3/liveBroadcasts") => {
+            assert!(req.path.contains("broadcastStatus=active"), "{}", req.path);
+            let mut items: Vec<Value> = f
+                .live_chat
+                .iter()
+                .map(|c| json!({"id": "b1", "snippet": {"liveChatId": c}}))
+                .collect();
+            if f.two_broadcasts {
+                items.push(json!({"id": "b2", "snippet": {"liveChatId": "other"}}));
+            }
+            reply(&s, "200 OK", "", &json!({ "items": items }).to_string());
+        }
+        ("GET", "/youtube/v3/liveChat/messages") => {
+            let current = f
+                .live_chat
+                .as_ref()
+                .is_some_and(|c| req.path.contains(&format!("liveChatId={c}&")));
+            if !current {
+                let e = json!({"error": {"code": 403, "message": "The live chat is no longer live.", "errors": [{"reason": "liveChatEnded"}]}});
+                reply(&s, "403 Forbidden", "", &e.to_string());
+            } else if f.chat_quota {
+                let e = json!({"error": {"code": 403, "message": "The request cannot be completed because you have exceeded your quota.", "errors": [{"reason": "quotaExceeded"}]}});
+                reply(&s, "403 Forbidden", "", &e.to_string());
+            } else if f.chat_pages.is_empty() {
+                let v = json!({"items": [], "pollingIntervalMillis": 1000});
+                reply(&s, "200 OK", "", &v.to_string());
+            } else {
+                let v = f.chat_pages.remove(0);
+                reply(&s, "200 OK", "", &v.to_string());
+            }
+        }
         _ => reply(&s, "404 Not Found", "", "{}"),
     }
+}
+
+/// A chat message as `liveChatMessages.list` gives it.
+pub fn message(id: &str, author_id: &str, name: &str, text: &str) -> Value {
+    json!({
+        "id": id,
+        "snippet": {"type": "textMessageEvent", "publishedAt": "2026-12-05T14:00:00Z", "displayMessage": text},
+        "authorDetails": {"channelId": author_id, "displayName": name},
+    })
 }
 
 pub fn film() -> Vec<u8> {

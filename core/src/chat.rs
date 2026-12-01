@@ -1,0 +1,438 @@
+//! Reading a stream's YouTube live chat (docs/ENCODER.md, Chat).
+//!
+//! `stream_start` decides who reads it with [`plan`]: the channel the
+//! project posts to, or why nobody does. The encoder process runs a
+//! [`Chat`] on its own thread, and it asks Google only while it's told the
+//! YouTube output is connected. It finds the active broadcast
+//! (`liveBroadcasts.list`), then reads its messages
+//! (`liveChatMessages.list`), waiting as long as Google asks and never less
+//! than `[chat] poll_seconds`. Each new message is a line in the stream's
+//! `chat.jsonl`. The access token lives only in the reader's memory.
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::ops::Args;
+use crate::project::{Project, Result, Via};
+use crate::store::{self, PROJECT_FILE};
+use crate::{live, platform, upload, youtube};
+
+pub const FILE: &str = "chat.jsonl";
+const POLL_SECONDS: u64 = 10;
+/// With no active broadcast, how long before asking again.
+const NO_BROADCAST: Duration = Duration::from_secs(30);
+/// After a refusal or a spent quota.
+const RETRY: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_millis(250);
+/// What `chat` returns at most.
+const RECENT: usize = 100;
+
+/// For `stream_start`: `{"label", "poll_seconds"}` when chat is read, else
+/// `{"off": why}`.
+pub(crate) fn plan(dir: &Path, via: Via) -> Value {
+    match reader_label(dir, via) {
+        Ok(label) => json!({"label": label, "poll_seconds": poll_seconds()}),
+        Err(why) => json!({ "off": why }),
+    }
+}
+
+fn reader_label(dir: &Path, via: Via) -> Result<String> {
+    if via == Via::Mcp {
+        return Err("a stream started over MCP records only, so its chat isn't read".into());
+    }
+    let config = store::read_config()?;
+    let reads = platform::platforms_of(&config)?
+        .iter()
+        .any(|p| p.on && p.chat.as_deref() == Some("youtube"));
+    if !reads {
+        return Err("no platform that's on reads YouTube's chat".into());
+    }
+    let p: Project = store::read(&dir.join(PROJECT_FILE))?;
+    let label = upload::channel_of(&p, &config)?;
+    if !config.channel.iter().any(|c| c.label == label && c.chat()) {
+        return Err(format!(
+            "{label} isn't signed in to read chat. Sign in again with youtube_connect and chat"
+        ));
+    }
+    Ok(label)
+}
+
+/// `[chat] poll_seconds`, 10 if left out, at least 1.
+fn poll_seconds() -> u64 {
+    store::read_config()
+        .ok()
+        .and_then(|c| c.rest.get("chat")?.get("poll_seconds")?.as_integer())
+        .map_or(POLL_SECONDS, |s| s.max(1) as u64)
+}
+
+/// One stream's chat, read as one channel.
+pub struct Reader {
+    label: String,
+    file: PathBuf,
+    floor: Duration,
+    token: Option<String>,
+    chat_id: Option<String>,
+    page: Option<String>,
+    seen: HashSet<String>,
+    count: u64,
+    next: Option<Instant>,
+    state: &'static str,
+    error: Option<String>,
+}
+
+impl Reader {
+    /// Picks up `chat.jsonl` where an earlier reader left it.
+    pub fn new(folder: &Path, label: &str, poll_seconds: u64) -> Reader {
+        let file = folder.join(FILE);
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        // A line an earlier reader left half written goes, so the next
+        // starts on a line of its own.
+        let whole = text.rfind('\n').map_or(0, |i| i + 1);
+        if whole < text.len() {
+            let cut = OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|f| f.set_len(whole as u64));
+            if let Err(e) = cut {
+                eprintln!(
+                    "encoder: can't cut the half line off {}: {e}",
+                    file.display()
+                );
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        for line in text[..whole].lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                count += 1;
+                if let Some(id) = v["id"].as_str() {
+                    seen.insert(id.to_string());
+                }
+            }
+        }
+        Reader {
+            label: label.to_string(),
+            file,
+            floor: Duration::from_secs(poll_seconds),
+            token: None,
+            chat_id: None,
+            page: None,
+            seen,
+            count,
+            next: None,
+            state: "stopped",
+            error: None,
+        }
+    }
+
+    /// The state, the count and the last error. Never a message's text.
+    pub fn view(&self) -> Value {
+        json!({"state": self.state, "count": self.count, "error": self.error})
+    }
+
+    /// Asks Google if it's time and the YouTube output is `sending`. Not
+    /// sending, it stops, and asks again as soon as it's sending again.
+    pub fn step(&mut self, now: Instant, sending: bool) {
+        if !sending {
+            if self.state != "stopped" {
+                self.state = "stopped";
+                self.error = None;
+                self.forget();
+                self.next = None;
+            }
+            return;
+        }
+        if self.next.is_some_and(|t| now < t) {
+            return;
+        }
+        let wait = self.ask().unwrap_or_else(|e| {
+            self.state = "failed";
+            self.error = Some(e);
+            RETRY
+        });
+        self.next = Some(now + wait);
+    }
+
+    /// One call to Google, and how long to wait before the next.
+    fn ask(&mut self) -> Result<Duration> {
+        let chat_id = match self.chat_id.clone() {
+            Some(id) => id,
+            None => {
+                let query = [
+                    ("part", "snippet"),
+                    ("broadcastStatus", "active"),
+                    ("broadcastType", "all"),
+                ];
+                let v = self.get("/youtube/v3/liveBroadcasts", &query)?;
+                let found: Vec<&str> = v["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["snippet"]["liveChatId"].as_str())
+                    .collect();
+                let id = match found[..] {
+                    [] => {
+                        self.state = "waiting";
+                        self.error = None;
+                        return Ok(NO_BROADCAST);
+                    }
+                    [id] => id,
+                    _ => {
+                        return Err(format!(
+                            "{} broadcasts are live on {}, so Studio can't tell whose chat to read. End the others",
+                            found.len(),
+                            self.label
+                        ));
+                    }
+                };
+                self.chat_id = Some(id.to_string());
+                // The next call reads it, on this step's clock.
+                return Ok(Duration::ZERO);
+            }
+        };
+        let page = self.page.clone();
+        let mut query = vec![
+            ("liveChatId", chat_id.as_str()),
+            ("part", "snippet,authorDetails"),
+            ("maxResults", "2000"),
+        ];
+        if let Some(p) = &page {
+            query.push(("pageToken", p));
+        }
+        let v = match self.get("/youtube/v3/liveChat/messages", &query) {
+            Ok(v) => v,
+            Err(e) => {
+                // Ended, gone or refused: the next try looks for the
+                // broadcast again. A spent quota keeps the chat it has.
+                if !e.contains("quotaExceeded") && !e.contains("rateLimitExceeded") {
+                    self.forget();
+                }
+                return Err(e);
+            }
+        };
+        self.keep(&v)?;
+        if v["offlineAt"].is_string() {
+            self.forget();
+            self.state = "waiting";
+            self.error = None;
+            return Ok(NO_BROADCAST);
+        }
+        if let Some(p) = v["nextPageToken"].as_str() {
+            self.page = Some(p.to_string());
+        }
+        self.state = "reading";
+        self.error = None;
+        let asked = Duration::from_millis(v["pollingIntervalMillis"].as_u64().unwrap_or(0));
+        Ok(asked.max(self.floor))
+    }
+
+    /// Forgets the broadcast's chat, so the next call finds the broadcast.
+    fn forget(&mut self) {
+        self.chat_id = None;
+        self.page = None;
+    }
+
+    /// Appends the messages not seen before to `chat.jsonl`, in Google's order.
+    fn keep(&mut self, v: &Value) -> Result<()> {
+        let mut lines = String::new();
+        let mut ids = Vec::new();
+        for m in v["items"].as_array().into_iter().flatten() {
+            let Some(id) = m["id"].as_str() else { continue };
+            if self.seen.contains(id) || ids.contains(&id) {
+                continue;
+            }
+            let line = json!({
+                "at": m["snippet"]["publishedAt"],
+                "platform": "youtube",
+                "author_id": m["authorDetails"]["channelId"],
+                "author": m["authorDetails"]["displayName"],
+                "text": m["snippet"]["displayMessage"],
+                "id": id,
+            });
+            lines.push_str(&line.to_string());
+            lines.push('\n');
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut f| f.write_all(lines.as_bytes()))
+            .map_err(|e| format!("can't write {}: {e}", self.file.display()))?;
+        self.count += ids.len() as u64;
+        self.seen.extend(ids.into_iter().map(String::from));
+        Ok(())
+    }
+
+    /// A GET to YouTube's API. A 401 refreshes the token once and asks
+    /// again. An error has Google's reason and message, never the body.
+    fn get(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        let mut refreshed = false;
+        loop {
+            let token = match &self.token {
+                Some(t) => t.clone(),
+                None => {
+                    refreshed = true;
+                    let t = youtube::access_token(&self.label)?;
+                    self.token = Some(t.clone());
+                    t
+                }
+            };
+            let mut req = agent
+                .get(format!("{}{path}", youtube::api()))
+                .header("Authorization", format!("Bearer {token}"));
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            let mut resp = req
+                .call()
+                .map_err(|e| format!("can't reach YouTube: {e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            if status == 401 {
+                self.token = None;
+                if !refreshed {
+                    continue;
+                }
+                return Err(format!(
+                    "Google turned down {}'s sign-in (401). Sign in again with youtube_connect and chat",
+                    self.label
+                ));
+            }
+            if (200..300).contains(&status) {
+                return serde_json::from_str(&body)
+                    .map_err(|_| "YouTube's answer wasn't JSON".into());
+            }
+            return Err(refusal(status, &body));
+        }
+    }
+}
+
+/// Google's reason and message for a refusal.
+fn refusal(status: u16, body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let reason = v["error"]["errors"][0]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    format!("YouTube answered {status}: {reason} {message}")
+        .trim_end()
+        .to_string()
+}
+
+/// The reader on its own thread, for the encoder process.
+pub struct Chat {
+    view: Arc<Mutex<Value>>,
+    sending: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Chat {
+    /// From `plan`'s answer. With `off`, no thread and no call to Google.
+    pub fn start(folder: &Path, plan: &Value) -> Chat {
+        let label = plan["label"].as_str().map(String::from);
+        let first = match &label {
+            Some(_) => json!({"state": "stopped", "count": 0, "error": null}),
+            None => json!({"state": "off", "count": 0, "error": plan["off"]}),
+        };
+        let view = Arc::new(Mutex::new(first));
+        let sending = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = label.map(|label| {
+            let (view, sending, stop) = (view.clone(), sending.clone(), stop.clone());
+            let folder = folder.to_path_buf();
+            let poll = plan["poll_seconds"].as_u64().unwrap_or(POLL_SECONDS);
+            std::thread::spawn(move || {
+                let mut r = Reader::new(&folder, &label, poll);
+                while !stop.load(Ordering::Relaxed) {
+                    r.step(Instant::now(), sending.load(Ordering::Relaxed));
+                    *view.lock().unwrap_or_else(|e| e.into_inner()) = r.view();
+                    std::thread::sleep(TICK);
+                }
+            })
+        });
+        Chat {
+            view,
+            sending,
+            stop,
+            thread,
+        }
+    }
+
+    /// Whether the YouTube output is connected.
+    pub fn sending(&self, on: bool) {
+        self.sending.store(on, Ordering::Relaxed);
+    }
+
+    pub fn view(&self) -> Value {
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Tells the reader to stop; it asks Google nothing more once any call
+    /// under way ends. Doesn't wait.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Stops the reader and waits for its last call to Google to end.
+    pub fn finish(mut self) -> Value {
+        self.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let mut v = self.view();
+        if v["state"] != "off" {
+            v["state"] = json!("stopped");
+        }
+        v
+    }
+}
+
+/// `chat`: the stream's recent messages from `chat.jsonl`, each with `n`,
+/// its line, and `last`, the last line's number, to pass as `after` next
+/// time. `after` gives only those after line `after`.
+pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
+    let dir = live::project(a)?;
+    let path = dir.join(FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+    };
+    // A line still being written is left for the next call.
+    let all: Vec<Value> = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let mut v: Value = serde_json::from_str(l).ok()?;
+            v["n"] = json!(i + 1);
+            Some(v)
+        })
+        .collect();
+    let after = a.number("after").unwrap_or(0.0).max(0.0) as u64;
+    let newer: Vec<Value> = all
+        .iter()
+        .filter(|m| m["n"].as_u64() > Some(after))
+        .cloned()
+        .collect();
+    let recent = newer[newer.len().saturating_sub(RECENT)..].to_vec();
+    let last = all.last().map_or(0, |m| m["n"].as_u64().unwrap_or(0));
+    Ok(json!({"last": last, "messages": recent}))
+}
