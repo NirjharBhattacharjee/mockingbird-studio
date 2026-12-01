@@ -887,10 +887,10 @@ const KEYS: [(&str, &str); 5] = [
     ("card", "Control+Alt+0"),
 ];
 
-/// Every key as `[live] keys` sets it, defaults filled in, and the first
-/// error: a key macOS would refuse, or one key given twice.
-fn keys_of(live: Option<&toml::Value>) -> (Map<String, Value>, Option<String>) {
-    let mut error = None;
+/// Every key as `[live] keys` sets it, defaults filled in, the first key
+/// macOS would refuse, and the first key given twice.
+fn keys_of(live: Option<&toml::Value>) -> (Map<String, Value>, Option<String>, Option<String>) {
+    let (mut error, mut twice) = (None, None);
     let mut keys = Map::new();
     let mut seen: Vec<(u32, &str)> = vec![];
     for (m, default) in KEYS {
@@ -901,7 +901,7 @@ fn keys_of(live: Option<&toml::Value>) -> (Map<String, Value>, Option<String>) {
         match key(text) {
             Err(e) => drop(error.get_or_insert(format!("[live] keys \"{m}\" = {text:?}: {e}"))),
             Ok(k) => match seen.iter().find(|(id, _)| *id == k.id()) {
-                Some((_, other)) => drop(error.get_or_insert(format!(
+                Some((_, other)) => drop(twice.get_or_insert(format!(
                     "[live] keys \"{m}\" = {text:?} is the same key as \"{other}\""
                 ))),
                 None => seen.push((k.id(), m)),
@@ -909,7 +909,7 @@ fn keys_of(live: Option<&toml::Value>) -> (Map<String, Value>, Option<String>) {
         }
         keys.insert(m.into(), text.into());
     }
-    (keys, error)
+    (keys, error, twice)
 }
 
 /// The `[live]` fields `live_settings` writes as text.
@@ -1024,8 +1024,9 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
                         text => drop(table.insert(m, text.into())),
                     }
                 }
-                // Refused before it's written: a key given twice.
-                if let (_, Some(e)) = keys_of(Some(&live.clone().into())) {
+                // Refused before it's written: a key given twice. A key
+                // macOS refuses that was already there doesn't block it.
+                if let (_, _, Some(e)) = keys_of(Some(&live.clone().into())) {
                     return Err(e);
                 }
             }
@@ -1035,7 +1036,8 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
     let config = store::read_config()?;
     let live = config.rest.get("live");
     let field = |k: &str| live.and_then(|l| l.get(k)).and_then(|v| v.as_str());
-    let (keys, error) = keys_of(live);
+    let (keys, error, twice) = keys_of(live);
+    let error = error.or(twice);
     let mut v = json!({
         "folder": field("folder"),
         "keys": keys,

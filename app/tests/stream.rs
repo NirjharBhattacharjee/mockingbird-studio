@@ -564,18 +564,33 @@ fn next_ticks_the_current_section_via_the_window_and_card_hides_it() {
         // backend::window runs it as the window, Via::Window.
         obs_check_up(name, args)
     }
+    ops::dispatch("live_settings", &json!({"card": "on"}), Via::Mcp).unwrap();
     let mut h = open(ticks);
     until(&mut h, "the keys on", keys_on);
+    let title = |h: &Harness<App>| stream::card(&h.ctx).map(|c| c["title"].clone());
     keys::pressed(&h.ctx, "next");
-    until(&mut h, "the tick", |_| toml().contains("done = "));
-    // Intro, the first item, is id 1; Q&A stays unticked.
+    // The tick's reply moves the card on, without waiting for the poll.
+    until(&mut h, "the card on Q&A", |h| {
+        title(h) == Some("Q&A".into())
+    });
+    keys::pressed(&h.ctx, "next");
+    until(&mut h, "both ticked", |_| {
+        toml().matches("done = ").count() == 2
+    });
+    // Intro is id 1, Q&A id 2: two presses, two sections.
     let ticks = TICKS.lock().unwrap().clone();
-    assert_eq!(ticks.len(), 1, "{ticks:?}");
-    assert_eq!(ticks[0]["id"], 1, "{ticks:?}");
-    assert_eq!(toml().matches("done = ").count(), 1, "{}", toml());
+    let ids: Vec<_> = ticks.iter().map(|t| t["id"].clone()).collect();
+    assert_eq!(ids, [1, 2], "{ticks:?}");
+    until(&mut h, "the card on", |h| {
+        settings::with(&h.ctx, |s, _| s.live["card"] == true)
+    });
     assert!(!card::hidden());
     keys::pressed(&h.ctx, "card");
     assert!(card::hidden());
+    keys::pressed(&h.ctx, "card");
+    assert!(!card::hidden());
+    // With [live] card off, the key does nothing.
+    settings::with(&h.ctx, |s, _| s.live["card"] = false.into());
     keys::pressed(&h.ctx, "card");
     assert!(!card::hidden());
     fs::remove_file(home().join("live")).unwrap();

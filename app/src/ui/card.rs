@@ -40,9 +40,12 @@ pub const WARNING: &str = "Viewers may see the card: OBS captures the screen in 
 /// goes live.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 
-/// What the `card` key does: hides the card, or shows it again.
-pub fn toggle() {
-    HIDDEN.fetch_xor(true, Ordering::Relaxed);
+/// What the `card` key does: hides the card, or shows it again. Nothing
+/// while `[live] card` is off.
+pub fn toggle(ctx: &Context) {
+    if settings::with(ctx, |s, _| s.live["card"] == true) {
+        HIDDEN.fetch_xor(true, Ordering::Relaxed);
+    }
 }
 
 /// Whether the `card` key has hidden the card.

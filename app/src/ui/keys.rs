@@ -2,8 +2,8 @@
 //! section (`next`) and hide or show the plan card (`card`), ported from
 //! `app/src/keys.rs` to `global-hotkey`. Registered while a stream is live
 //! and dropped when it ends, so they work with OBS or a game in front.
-//! A mark key calls `mark` and `next` calls `plan_tick`, both recorded as
-//! coming from the window.
+//! A mark key calls `mark` and `next` calls `plan_tick` as the Stream
+//! page's Next button does, both recorded as coming from the window.
 //!
 //! Two faults of the old keys are fixed here. A press that fails is a toast
 //! and a line on the Stream page, not only a line on stderr. And the keys
@@ -78,10 +78,10 @@ pub fn sync(ctx: &Context, register: Register) {
     let mut held = held.lock().unwrap();
     let backend::Page { backend, state } = &mut *held;
     for r in backend.replies() {
-        state.failed = r.result.err().map(|e| match r.to {
-            "next" => format!("The next section key didn't tick: {e}"),
-            m => format!("The {m} minute key didn't mark: {e}"),
-        });
+        state.failed = r
+            .result
+            .err()
+            .map(|e| format!("The {} minute key didn't mark: {e}", r.to));
     }
     let retry =
         state.off.is_some() && want.is_ok() && state.tried.is_none_or(|t| t.elapsed() >= RETRY);
@@ -141,24 +141,11 @@ thread_local! {
     static MANAGER: RefCell<Option<(GlobalHotKeyManager, Vec<HotKey>)>> = const { RefCell::new(None) };
 }
 
-/// What `next` does: ticks the section the Stream page shows as under way,
-/// as its Next button does. Nothing when no section is.
-pub fn next(ctx: &Context) {
-    let Some(id) = stream::card(ctx).map(|c| c["id"].clone()) else {
-        return;
-    };
-    let project = stream::with(ctx, |s, _| s.view["project"].clone());
-    let held = page::<State>(ctx);
-    let held = held.lock().unwrap();
-    held.backend
-        .quiet("plan_tick", json!({"project": project, "id": id}), "next");
-}
-
 /// What a registered key's press does, by its name in `[live] keys`.
 pub fn pressed(ctx: &Context, name: &str) {
     match name {
-        "next" => next(ctx),
-        "card" => card::toggle(),
+        "next" => stream::tick(ctx),
+        "card" => card::toggle(ctx),
         m => press(ctx, m.parse().unwrap_or(5)),
     }
 }

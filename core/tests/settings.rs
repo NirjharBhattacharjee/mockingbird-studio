@@ -242,3 +242,20 @@ fn a_config_with_only_the_three_mark_keys_gets_the_card_keys_default() {
     assert_eq!(v["keys"]["next"], "Control+Alt+Right");
     assert_eq!(v["keys"]["card"], "Control+Alt+0");
 }
+
+#[test]
+fn a_refused_key_already_there_doesnt_block_saving_another() {
+    let _one = setup();
+    fs::write(
+        config(),
+        "projects = []\n\n[live]\nkeys = { \"1\" = \"Alt+1\" }\n",
+    )
+    .unwrap();
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"3\": \"Command+Shift+3\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["3"], "Command+Shift+3", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("keys \"1\""), "{v}");
+}
