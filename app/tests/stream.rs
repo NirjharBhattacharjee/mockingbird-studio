@@ -11,6 +11,8 @@ use eframe::egui::Key;
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+#[cfg(feature = "snapshots")]
+use mockingbird_studio::ui::stream::live::Tab;
 use mockingbird_studio::ui::{App, PAGES, Page, backend, keys, settings, stream};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
@@ -166,10 +168,11 @@ fn plan_set_up_go_live_and_clip_three_minutes() {
     // OBS didn't start recording, so the stream started with a warning.
     h.get_by_label_contains("OBS isn't recording:");
     press(&mut h, "Clip 3 min");
-    until(&mut h, "the mark's row", |h| {
-        h.query_by_label("#1").is_some()
+    until(&mut h, "the mark counted", |h| {
+        h.query_by_label("Marks 1").is_some()
     });
-    h.get_by_label("Clip marks (1)");
+    press(&mut h, "Marks 1");
+    h.get_by_label("#1");
     let toml = toml();
     assert!(toml.contains("minutes = 3"), "{toml}");
     assert!(toml.contains("via = \"window\""), "{toml}");
@@ -208,10 +211,16 @@ fn live_tick_relabel_remove_and_the_pill() {
     ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
     let mut h = open(obs_check_up);
     until(&mut h, "the stream live", live);
-    press(&mut h, "Q&A");
+    // Now and Next, worked out from the plan with OBS.
+    h.get_by_label("Now");
+    h.get_by_role_and_label(Role::CheckBox, "Q&A").click();
+    h.run_steps(2);
     until(&mut h, "the tick", |_| toml().contains("done = "));
     press(&mut h, "Clip 1 min");
-    until(&mut h, "the mark", |h| h.query_by_label("#1").is_some());
+    until(&mut h, "the mark", |h| {
+        h.query_by_label("Marks 1").is_some()
+    });
+    press(&mut h, "Marks 1");
     type_in(&mut h, "#1", "great bit");
     h.key_press(Key::Enter);
     h.run_steps(2);
@@ -454,6 +463,129 @@ fn background_checks_dont_show_working() {
     assert!(h.query_by_label("Working…").is_none());
 }
 
+/// Studio's encoder as `stream_status` will give it (ENCODER.md): YouTube
+/// live, Instagram reconnecting 12 s, X failed, two chat messages and an
+/// open poll. The section is the plan's first item. The rest is real.
+fn studio(name: &str, args: &Value) -> Result<Value, String> {
+    let ago = |s: i64| (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(s)).to_string();
+    if name == "chat" {
+        return Ok(json!({"messages": [
+            {"author": "rifat", "text": "ভাই এটা কিভাবে করলেন?"},
+            {"author": "sam", "text": "see https://example.com/redo for the bug"},
+        ]}));
+    }
+    let mut v = obs_check_up(name, args)?;
+    if name == "stream_status" && v["live"]["state"] == "live" {
+        v.as_object_mut().unwrap().remove("obs");
+        let first = v["plan"]
+            .as_array()
+            .and_then(|p| p.iter().find(|i| i["done"].is_null()));
+        if let Some(i) = first {
+            v["section"] = json!({"id": i["id"], "title": i["title"], "points": ["ask what to build next"],
+                "spent": 730, "planned": 1200, "next": "Tease next week"});
+        }
+        v["encoder"] = json!({
+            "state": "live", "since": ago(5025), "error": null,
+            "recording": {"path": "/tmp/recording.mov", "seconds": 5025.2, "bytes": 3812000000u64},
+            "sources": {"mic": {"name": "Mic", "ok": true, "level": 0.42},
+                        "system_sound": {"on": true, "level": 0.10}},
+            "layouts": [
+                {"name": "horizontal", "width": 1920, "height": 1080, "fps": 30.0, "late": 0.001},
+                {"name": "vertical", "width": 1080, "height": 1920, "fps": 30.0, "late": 0.0},
+            ],
+            "outputs": [
+                {"platform": "youtube", "layout": "horizontal", "state": "live", "kbps": 5980,
+                 "since": ago(5020), "error": null},
+                {"platform": "instagram", "layout": "vertical", "state": "reconnecting", "kbps": 0,
+                 "since": ago(12), "error": null},
+                {"platform": "x", "layout": "horizontal", "state": "failed", "kbps": 0,
+                 "since": ago(40), "error": "the server closed the connection"},
+            ],
+            "chat": {"state": "reading", "count": 2, "error": null},
+            "poll": {"id": 1, "question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"],
+                     "votes": [12, 30, 4], "ends": ago(-42)},
+        });
+    }
+    Ok(v)
+}
+
+#[test]
+fn studio_health_line_tabs_chat_and_next() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}, {"title": "Tease next week"}]));
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(studio);
+    until(&mut h, "the outputs", |h| {
+        h.query_by_label_contains("Instagram ● reconnecting, 1")
+            .is_some()
+    });
+    // X failed: said in red, and the stream runs on with its timer.
+    h.get_by_label_contains("X ● failed, ");
+    h.get_by_label("X: the server closed the connection");
+    h.get_by_label("YouTube ● 6.0 Mbps");
+    h.get_by_label("● LIVE");
+    assert!(live(&h));
+    // No OBS line with Studio's encoder.
+    assert!(h.query_by_label("OBS recording").is_none());
+    h.get_by_label("Horizontal · what YouTube and X get");
+    h.get_by_label("What next?");
+    // The counts on the tabs.
+    h.get_by_label("Chat 2");
+    h.get_by_label("Marks 0");
+    h.get_by_label("Agent 0");
+    press(&mut h, "Clip 1 min");
+    until(&mut h, "the mark counted", |h| {
+        h.query_by_label("Marks 1").is_some()
+    });
+    // A web address in chat is plain text, not a link.
+    press(&mut h, "Chat 2");
+    until(&mut h, "the chat", |h| {
+        h.query_by_label("see https://example.com/redo for the bug")
+            .is_some()
+    });
+    assert!(h.query_by_role(Role::Link).is_none());
+    // Next ticks the section under way.
+    h.get_by_label("• ask what to build next");
+    h.get_by_role_and_label(Role::Button, "Next").click();
+    h.run_steps(2);
+    until(&mut h, "the tick", |_| toml().contains("done = "));
+    // The tick's reply keeps the encoder: still Studio's layout and tab.
+    h.get_by_label("Chat 2");
+    h.get_by_label("rifat");
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+/// However long the plan and the marks, the clip buttons, Next and End
+/// stream stay on a 1200x900 window, with OBS and with Studio's encoder.
+#[test]
+fn end_stream_stays_in_view() {
+    for dispatch in [obs_check_up as backend::Dispatch, studio] {
+        let _one = setup();
+        let items: Vec<Value> = (1..=30)
+            .map(|i| json!({"title": format!("Item {i}"), "minutes": 5}))
+            .collect();
+        let dir = planned(json!(items));
+        ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+        for _ in 0..30 {
+            ops::dispatch("mark", &json!({"minutes": 1, "project": dir}), Via::Mcp).unwrap();
+        }
+        let mut h = open(dispatch);
+        until(&mut h, "the marks", |h| {
+            h.query_by_label("Marks 30").is_some()
+        });
+        for tab in ["Plan", "Marks 30"] {
+            press(&mut h, tab);
+            for label in ["End stream", "Clip 5 min", "Next"] {
+                let r = h.get_by_role_and_label(Role::Button, label).rect();
+                assert!(r.max.y <= 900.0, "{label} at {r:?} with {tab}");
+            }
+        }
+        // The list itself runs off the window.
+        assert!(h.get_by_label("#1").rect().min.y > 900.0);
+        fs::remove_file(home().join("live")).unwrap();
+    }
+}
+
 /// The OBS fake for the PR's images: recording and broadcasting.
 #[cfg(feature = "snapshots")]
 fn obs_live(name: &str, args: &Value) -> Result<Value, String> {
@@ -508,9 +640,9 @@ fn snapshots_stream() {
     run("mark", json!({"minutes": 1, "label": "the demo works"}));
     run("mark", json!({"minutes": 3}));
     run("suggest", json!({"text": "25 min on item 2, planned 20."}));
+    stream::with(&h.ctx, |s, _| s.tab = Tab::Marks);
     until(&mut h, "two marks and the suggestion", |h| {
-        h.query_by_label("#2").is_some()
-            && h.query_by_label("25 min on item 2, planned 20.").is_some()
+        h.query_by_label("#2").is_some() && h.query_by_label("Agent 1").is_some()
     });
     snap(&mut h, "stream-live");
     drop(h);
@@ -521,6 +653,21 @@ fn snapshots_stream() {
     let mut h = open_at(obs_check_up, 2.0);
     until(&mut h, "the stream live", live);
     snap(&mut h, "stream-obs-warning");
+    drop(h);
+    fs::remove_file(home().join("live")).unwrap();
+    fs::remove_dir_all(&project).unwrap();
+    let project = planned(json!([
+        {"title": "Q&A", "minutes": 20, "points": ["ask what to build next"]},
+        {"title": "Tease next week", "minutes": 5},
+    ]));
+    run("stream_start", json!({"project": project}));
+    run("mark", json!({"minutes": 3}));
+    let mut h = open_at(studio, 2.0);
+    stream::with(&h.ctx, |s, _| s.tab = Tab::Chat);
+    until(&mut h, "the chat", |h| {
+        h.query_by_label_contains("example.com").is_some()
+    });
+    snap(&mut h, "stream-live-studio");
     fs::remove_file(home().join("live")).unwrap();
 }
 
