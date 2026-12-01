@@ -498,13 +498,13 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "plan_set",
-        help: "Replace a stream's plan: the things you mean to cover. An item sent with its id keeps its tick; one without gets a new id.",
+        help: "Replace a stream's plan: the things you mean to cover. An item sent with its id keeps its tick, and its points if sent without them; one without an id gets a new one.",
         args: &[
             PROJECT,
             req(
                 "items",
                 Objects,
-                "The items in order: objects with title, and optionally id and minutes.",
+                "The items in order: objects with title, and optionally id, minutes and points (up to 8 lines of up to 120 characters).",
             ),
         ],
         run: live::plan_set,

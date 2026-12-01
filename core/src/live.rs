@@ -74,6 +74,9 @@ pub struct PlanItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minutes: Option<u64>,
+    /// What to say in it: one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<String>,
     /// When it was ticked.
     #[serde(
         default,
@@ -257,9 +260,33 @@ struct ItemIn {
     id: Option<u64>,
     title: String,
     minutes: Option<u64>,
+    points: Option<Vec<String>>,
 }
 
-/// `plan_set`: replaces the plan. An item sent with its id keeps its tick.
+const POINTS: usize = 8;
+const POINT_CHARS: usize = 120;
+
+/// An item's points: at most 8, each one line of at most 120 characters.
+fn points(title: &str, points: &[String]) -> Result<Vec<String>> {
+    if points.len() > POINTS {
+        return Err(format!("{title}: at most {POINTS} points"));
+    }
+    points
+        .iter()
+        .map(|t| {
+            let t = one_line("a point", t)?;
+            if t.chars().count() > POINT_CHARS {
+                return Err(format!(
+                    "{title}: a point is at most {POINT_CHARS} characters"
+                ));
+            }
+            Ok(t)
+        })
+        .collect()
+}
+
+/// `plan_set`: replaces the plan. An item sent with its id keeps its tick,
+/// and its points when it's sent without them.
 pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
     let items: Vec<ItemIn> = a
@@ -286,10 +313,16 @@ pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
                 return Err(format!("items: id {id} is listed twice"));
             }
             let kept = old.iter().find(|o| o.id == id);
+            let title = one_line("an item's title", &i.title)?;
+            let points = match &i.points {
+                Some(p) => points(&title, p)?,
+                None => kept.map(|o| o.points.clone()).unwrap_or_default(),
+            };
             plan.push(PlanItem {
                 id,
-                title: one_line("an item's title", &i.title)?,
+                title,
                 minutes: i.minutes,
+                points,
                 done: kept.and_then(|o| o.done),
                 rest: kept.map(|o| o.rest.clone()).unwrap_or_default(),
             });
