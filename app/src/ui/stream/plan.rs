@@ -22,6 +22,9 @@ pub(super) struct Item {
     title: String,
     minutes: String,
     points: Vec<String>,
+    /// The points were changed here since the last save. Only then are
+    /// they sent, so a save from the window keeps points the agent set.
+    points_edited: bool,
 }
 
 impl Item {
@@ -34,12 +37,12 @@ impl Item {
 /// minutes before it. None for a section with no minutes, and for every
 /// section after one.
 fn starts(items: &[Item]) -> Vec<Option<u64>> {
-    let mut at = Some(0);
+    let mut at = Some(0u64);
     items
         .iter()
         .map(|i| {
             let start = at.filter(|_| i.minutes().is_some());
-            at = start.zip(i.minutes()).map(|(a, m)| a + m);
+            at = start.zip(i.minutes()).map(|(a, m)| a.saturating_add(m));
             start
         })
         .collect()
@@ -68,6 +71,7 @@ pub(super) fn items(v: &Value) -> Vec<Item> {
                 .flatten()
                 .filter_map(|p| p.as_str().map(str::to_string))
                 .collect(),
+            points_edited: false,
         })
         .collect()
 }
@@ -81,6 +85,7 @@ impl State {
             let typed = self.items.iter_mut().filter(|i| !i.title.trim().is_empty());
             for (item, p) in typed.zip(&plan) {
                 item.id = p["id"].as_u64();
+                item.points_edited = false;
             }
         }
     }
@@ -96,15 +101,22 @@ impl State {
             .iter()
             .filter(|i| !i.title.trim().is_empty())
             .map(|i| {
-                let points: Vec<&str> = i
-                    .points
-                    .iter()
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                let mut v = json!({"title": i.title.trim(), "points": points});
-                if let Some(id) = i.id {
-                    v["id"] = id.into();
+                let mut v = json!({"title": i.title.trim()});
+                match i.id {
+                    // Core keeps an item's points when they aren't sent.
+                    Some(id) if !i.points_edited => v["id"] = id.into(),
+                    id => {
+                        if let Some(id) = id {
+                            v["id"] = id.into();
+                        }
+                        let points: Vec<&str> = i
+                            .points
+                            .iter()
+                            .map(|p| p.trim())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        v["points"] = points.into();
+                    }
                 }
                 if let Some(m) = i.minutes() {
                     v["minutes"] = m.into();
@@ -161,7 +173,11 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
             ui.label(RichText::new(format!("In {at}")).color(theme::DIM));
         }
     });
-    let total: u64 = s.items.iter().filter_map(Item::minutes).sum();
+    let total = s
+        .items
+        .iter()
+        .filter_map(Item::minutes)
+        .fold(0u64, u64::saturating_add);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Sections").text_style(theme::section()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -169,8 +185,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         });
     });
     // Which section the card shows, and which refused a ninth point: the
-    // page's own, kept in egui's memory.
-    let (sel_id, full_id) = (Id::new("plan.selected"), Id::new("plan.full"));
+    // page's own, kept in egui's memory for this stream.
+    let at = s.project().to_string();
+    let (sel_id, full_id) = (Id::new(("plan.selected", &at)), Id::new(("plan.full", &at)));
     let mut selected: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
     let mut full: Option<usize> = ui.data(|d| d.get_temp(full_id)).flatten();
     let (mut save, mut moved, mut gone) = (false, None, None);
@@ -253,6 +270,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                         if p.has_focus() {
                             selected = i;
                         }
+                        item.points_edited |= p.changed();
                         s.dirty |= p.changed();
                         save |= p.lost_focus();
                         if ui
@@ -266,16 +284,23 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                 }
                 if let Some(k) = drop {
                     item.points.remove(k);
+                    item.points_edited = true;
                     full = None;
                     s.dirty = true;
                     save = true;
                 }
                 ui.horizontal(|ui| {
                     ui.add_space(64.0);
-                    if ui.small_button("+ point").clicked() {
+                    let titled = !item.title.trim().is_empty();
+                    if ui
+                        .add_enabled(titled, Button::new("+ point").small())
+                        .on_disabled_hover_text("Give the section a title first")
+                        .clicked()
+                    {
                         selected = i;
                         if item.points.len() < POINTS {
                             item.points.push(String::new());
+                            item.points_edited = true;
                             full = None;
                         } else {
                             full = Some(i);
@@ -306,6 +331,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
     }
     if let Some(i) = gone {
         s.items.remove(i);
+        if i < selected {
+            selected -= 1;
+        }
         full = None;
         s.dirty = true;
         save = true;

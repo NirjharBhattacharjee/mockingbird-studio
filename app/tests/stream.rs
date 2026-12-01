@@ -388,6 +388,47 @@ fn plan_sections_points_starts_and_a_ninth_point() {
     snap(&mut h, "stream-plan-full");
 }
 
+#[test]
+fn a_title_typed_here_keeps_the_points_the_agent_set() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Q&A"}]));
+    let mut h = open(obs_check_up);
+    until(&mut h, "the planned stream", |h| {
+        stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    // The agent gives Q&A points after the window has its plan.
+    let id = stream::with(&h.ctx, |s, _| s.view["plan"][0]["id"].clone());
+    let items = json!([{"id": id, "title": "Q&A", "points": ["from the agent"]}]);
+    ops::dispatch(
+        "plan_set",
+        &json!({"project": dir, "items": items}),
+        Via::Mcp,
+    )
+    .unwrap();
+    type_in(&mut h, "1", "!");
+    press(&mut h, "+ Add a section");
+    until(&mut h, "the title saved", |_| toml().contains("Q&A!"));
+    assert!(toml().contains("\"from the agent\""), "{}", toml());
+}
+
+#[test]
+fn deleting_a_section_above_keeps_the_card_on_the_one_selected() {
+    let _one = setup();
+    planned(json!([{"title": "A"}, {"title": "B"}, {"title": "C"}, {"title": "D"}]));
+    let mut h = open(obs_check_up);
+    until(&mut h, "the planned stream", |h| {
+        h.query_by_label("Sections").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    // The card shows C, the third.
+    h.get_by_role_and_label(Role::Label, "3").click();
+    h.run_steps(2);
+    h.get_by_label("C");
+    h.get_all_by_label("×").next().unwrap().click();
+    h.run_steps(2);
+    h.get_by_label("C");
+    assert!(h.query_by_label("D").is_none());
+}
+
 /// Core's refusal to go live while an upload runs.
 fn uploading(name: &str, args: &Value) -> Result<Value, String> {
     match name {
