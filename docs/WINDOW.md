@@ -157,11 +157,13 @@ stream's steps.
   ┌─────────────────────────────────────────────┐
   │ Title  [ Building the clip editor live     ]│
   └─────────────────────────────────────────────┘
-  Plan                                              total 55 min
-   ⋮ 1  Show the new build                 [15] min   ✕
-   ⋮ 2  Q&A                                [20] min   ✕
-   ⋮ 3  Tease next week                    [ 5] min   ✕
-   + Add an item
+  Sections                                          total 55 min
+   ↑↓ 1  Show the new build                [15] min  starts 0:00   ✕
+          • the marker bug from last week                          ✕
+          + point
+   ↑↓ 2  Q&A                               [20] min  starts 0:15   ✕
+   ↑↓ 3  Tease next week                   [ 5] min  starts 0:35   ✕
+   + Add a section
 
   While live: ⌃⌥1 ⌃⌥3 ⌃⌥5 mark the last 1, 3 or 5 minutes.
 
@@ -171,8 +173,10 @@ stream's steps.
 - With no stream project, the title field and Go live make one. The project
   goes in `[live] folder` under `<date> <title>`, the same folder the old
   window suggested. A "Change folder" link opens a native folder picker.
-- Plan rows are editable rows, not a textarea. Drag to reorder, an optional
-  minutes field, and delete. Saving calls `plan_set`.
+- Sections are editable rows, not a textarea. Arrows reorder them, minutes
+  are optional, and each holds up to 8 one-line points (a section needs a
+  title before it takes one). Saving calls `plan_set`, and sends a section's
+  points only when they were changed here, so points the agent set stay.
 - Go live calls `stream_start`. A refusal (an upload is running, another
   stream is live) is shown in plain words next to the button. If OBS
   doesn't start recording, the stream still starts, and the reply's
