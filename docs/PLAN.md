@@ -711,7 +711,9 @@ the window, its binary still answers `mcp`, and "How?" opens the bundled
 Nothing in M7. N1 and N2 above stay as they are (W4). The one thing near
 M7 that would cost money is signing and notarising the `.app`, which needs
 Apple's Developer Program at $99 a year. WINDOW.md leaves it out, so it
-isn't a task: `bundle.sh` writes an unsigned app, as the Tauri build did.
+isn't a task. `bundle.sh` signs ad hoc, or with the free self-signed
+certificate `scripts/sign-local.sh create` makes. Either way the app isn't
+notarized.
 
 ## M8 to M14. Studio as the encoder
 
@@ -1017,7 +1019,7 @@ second, a preview picture per layout five times a second, and `log.txt`.
 Three states: preview, live, stopped. Picture only, from E-S1's capture or
 the test source, on a steady clock: a frame every thirtieth of a second
 whether or not the source delivered a new one. `core/src/encoder.rs`
-starts it the way `jobs.rs` starts the runner, reads its status, writes
+starts it, reads its status, writes
 commands, and notices a dead encoder (no process, or a status more than 5
 seconds old). The `preview` operation. A preview is held to a starting
 stream's rules: `preview` refuses to start while a `youtube` job or a
@@ -1025,7 +1027,11 @@ stream's rules: `preview` refuses to start while a `youtube` job or a
 encoder runs, in any state, the runner starts no job and `jobs` says why.
 A preview stops by itself ten minutes after the last `preview` call. A
 debug-only setting runs the process with no capture and no encoder, so
-tests in CI can drive its files.
+tests in CI can drive its files. With that test source the encoder may be
+spawned directly, the way `jobs.rs` starts the runner. With real capture
+it's started through LaunchServices as a new instance of the bundle
+(`open -n`), found as ENCODER.md's E-S8 notes say, so macOS names Studio
+as the app capturing.
 Done when: tests cover `preview` on reaching the preview state within 2
 seconds with a picture that changes, `preview` off leaving no process and
 a free lock, a second encoder refused, the encoder carrying on after the

@@ -9,7 +9,9 @@ doesn't need to be open.
 From the repo, run `scripts/bundle.sh`. It builds a release and writes
 `target/mockingbird-studio.app`, or the app into the folder you give it
 (`scripts/bundle.sh ~/Applications`). Copy it to `/Applications`. It isn't
-signed or notarized, so the first time, right-click it and choose Open.
+notarized, so the first time, right-click it and choose Open. Run
+`scripts/sign-local.sh create` once first, and macOS keeps the app's Screen
+Recording, Camera and Microphone grants from one build to the next.
 
 The binary inside the bundle is
 `mockingbird-studio.app/Contents/MacOS/mockingbird-studio`. It's the same

@@ -371,8 +371,36 @@ uses.
   It needs no permission, so the whole path from encoder to clips can be
   tested headless. Only debug builds can choose it.
 
-macOS grants Screen Recording, Camera and Microphone to a signed identity.
-That's risk [E-S8](#risks-to-measure).
+macOS grants Screen Recording, Camera and Microphone to a code signature's
+designated requirement. That's risk [E-S8](#risks-to-measure). What E-S8
+found on macOS 26.7:
+
+- An ad-hoc signature's requirement is `cdhash H"…"`, new with every
+  build, so every build is a new app to macOS. `scripts/sign-local.sh
+  create` makes a free self-signed certificate in the login keychain, once.
+  `bundle.sh` signs with it when it's there, and every build's requirement
+  is then the same: `identifier "dev.mockingbird.studio" and certificate
+  leaf = H"…"`. No Apple account and no network.
+- macOS names the process responsible for the capture, not the binary.
+  Started through LaunchServices (`open`), the encoder is Studio. Started
+  from a terminal, it's the terminal, whatever it runs. Claude Desktop
+  starts each MCP server through its own `disclaimer` helper, so the server
+  and its children are named after the server's binary: Studio when Claude
+  Desktop's config names the binary inside the bundle, and a name like
+  `mockingbird_studio-41035df398cac517`, new with each build, when it names
+  a bare binary.
+- So the encoder is always started through LaunchServices, as a new
+  instance of the bundle with `encoder …` as its arguments (`NSWorkspace`
+  with `createsNewApplicationInstance`, or `open -n` from a shell). Then
+  Studio is the app named however the window or the MCP server was
+  started, Claude Code in a terminal included. A process started that way
+  has no pipe to its parent, so the encoder talks over files or a socket.
+- Which bundle: the one the running binary sits in when it's inside a
+  `.app`, otherwise the one LaunchServices knows by the bundle identifier
+  (`open -n -b dev.mockingbird.studio --args encoder …`). With no bundle,
+  real capture is refused and the reply says to run `scripts/bundle.sh`.
+- The no-capture test source needs no permission, so debug builds, tests
+  and CI may spawn the encoder directly, as M9-1 does.
 
 ### Layouts and the compositor
 
@@ -894,8 +922,9 @@ pull request when its part is built.
 1. Look at M8's snapshot images and say what's wrong with the screens.
 2. E-S3: which accounts show a stream URL and key.
 3. E-S7: the line's upload speed, typed into Settings.
-4. E-S8: build twice, and see whether macOS asks for Screen Recording
-   again. Allow Camera and Microphone.
+4. E-S8: run `scripts/sign-local.sh create`, build twice, and see whether
+   macOS asks for Screen Recording again. Allow Camera and Microphone once
+   M9-5 asks for them. A month later, see whether macOS asks again.
 5. E-S5: look at the card in OBS's preview, and in a QuickTime screen
    recording. This decides whether the card can be on by default with OBS.
 6. E-S2: ten minutes to a private YouTube broadcast with the owner's key.

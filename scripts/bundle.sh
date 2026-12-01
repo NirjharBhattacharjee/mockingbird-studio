@@ -1,7 +1,8 @@
 #!/bin/zsh
-# Builds a release and writes an unsigned mockingbird-studio.app into
-# the target folder (CARGO_TARGET_DIR or target/), or into the folder given
-# as the first argument. Installs nothing.
+# Builds a release and writes mockingbird-studio.app into the target
+# folder (CARGO_TARGET_DIR or target/), or into the folder given as the
+# first argument. Installs nothing. Signs with sign-local.sh's certificate
+# if it exists, so macOS keeps the app's permissions across rebuilds.
 set -euo pipefail
 REPO=${0:A:h:h}
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}
@@ -43,7 +44,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>Studio puts your camera in the stream.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Studio puts your voice in the stream.</string>
 </dict>
 </plist>
 PLIST
+if ! "$REPO/scripts/sign-local.sh" "$APP"; then
+  echo "sign-local: certificate signing failed, signing ad hoc (grants won't carry over)" >&2
+  codesign --force --sign - "$APP"
+fi
 echo "$APP"
