@@ -25,7 +25,7 @@ objc2-screen-capture-kit = "0.3"
 objc2-video-toolbox = "0.3"
 objc2-audio-toolbox = "0.3"
 objc2-core-audio-types = "0.3"
-objc2-av-foundation = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 # The encoder process's files (status, commands, lock) are core's; the
 # preview pictures are JPEGs. All already in the lockfile.
 studio-core = { path = "../core" }
