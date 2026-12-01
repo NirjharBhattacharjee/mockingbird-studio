@@ -270,3 +270,40 @@ fn a_preview_nobody_renews_stops_by_itself() {
     let log = fs::read_to_string(home.join("encoder/log.txt")).unwrap();
     assert!(log.contains("no preview call for 1 s"), "{log}");
 }
+
+#[test]
+fn a_stream_waits_for_a_preview_to_stop() {
+    let home = home("stream");
+    let _cleanup = Cleanup(home.clone());
+    let d = home.join("s");
+    let d = d.to_str().unwrap();
+    let args = [
+        "project-new",
+        "--dir",
+        d,
+        "--title",
+        "s",
+        "--workflow",
+        "live",
+    ];
+    cli(&home, &args).unwrap();
+    let pid = cli(&home, &["preview", "--on", "yes"]).unwrap()["pid"].clone();
+
+    let e = cli(&home, &["stream-start", "--project", d]).unwrap_err();
+    assert!(
+        e.contains(&format!("encoder is running (pid {pid})")),
+        "{e}"
+    );
+    assert!(!home.join("live").exists());
+
+    cli(&home, &["preview", "--on", "no"]).unwrap();
+    let out = run(
+        &home,
+        &["stream-start", "--project", d, "--json"],
+        &[(
+            "MOCKINGBIRD_STUDIO_OBS",
+            home.join("no-obs.json").to_str().unwrap(),
+        )],
+    );
+    assert!(out.status.success(), "{out:?}");
+}

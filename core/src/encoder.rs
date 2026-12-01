@@ -39,6 +39,12 @@ fn status_path() -> PathBuf {
     dir().join("status.json")
 }
 
+/// The pid of an encoder that `start` spawned and that hasn't taken its
+/// lock yet.
+fn starting_path() -> PathBuf {
+    dir().join("starting")
+}
+
 fn commands_dir() -> PathBuf {
     dir().join("commands")
 }
@@ -57,11 +63,11 @@ pub fn preview_for() -> Duration {
     short.map_or(PREVIEW_FOR, Duration::from_secs)
 }
 
-/// The encoder's pid while a process holds the lock. A check only: the
-/// lock is let go at once if it was free.
+/// The encoder's pid while a process holds the lock. A check only: a
+/// shared lock, let go at once, so two checkers never see each other.
 pub fn running() -> Option<u32> {
     let mut f = File::open(lock_path()).ok()?;
-    match f.try_lock() {
+    match f.try_lock_shared() {
         Err(TryLockError::WouldBlock) => {
             let mut pid = String::new();
             let _ = f.read_to_string(&mut pid);
@@ -69,6 +75,17 @@ pub fn running() -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// The encoder's pid while it runs or is starting: what holds jobs and
+/// stops a stream starting.
+pub fn busy() -> Option<u32> {
+    running().or_else(|| {
+        let pid: u32 = store::read_json(&starting_path()).ok()?;
+        // Not the starting encoder itself, asking whether it may start.
+        // SAFETY: signal 0 only asks whether the process exists.
+        (pid != std::process::id() && unsafe { libc::kill(pid as i32, 0) } == 0).then_some(pid)
+    })
 }
 
 /// For the encoder process: takes the lock and writes its pid in it, or
@@ -175,7 +192,7 @@ pub fn status() -> Value {
 
 /// Why the runner holds jobs while the encoder runs, in any state.
 pub fn held() -> Option<String> {
-    running().map(|pid| {
+    busy().map(|pid| {
         format!(
             "jobs wait while the encoder runs (pid {pid}); preview on=no stops a preview, and one nobody renews stops by itself"
         )
@@ -218,10 +235,11 @@ pub(crate) fn preview(a: &Args, _: Via) -> Result<Value> {
 
 fn start() -> Result<Value> {
     fs::create_dir_all(dir()).map_err(|e| format!("can't make {}: {e}", dir().display()))?;
-    // Under the live file's lock, which the runner takes before it starts a
-    // job: once the encoder holds its own lock, the runner sees it.
+    // Spawned under the live file's lock, which the runner takes before it
+    // starts a job, and named in `starting` until the encoder holds its own
+    // lock. The wait happens after the lock is let go.
     let pid = store::locked(&live::live_file(), || {
-        if let Some(pid) = running() {
+        if let Some(pid) = busy() {
             command("preview")?;
             return Ok(pid);
         }
@@ -233,16 +251,17 @@ fn start() -> Result<Value> {
         }
         // Old commands were meant for an encoder that has gone.
         let _ = fs::remove_dir_all(commands_dir());
-        jobs::spawn_detached("encoder", &dir().join("log.txt"))?;
-        let mut pid = None;
-        if !wait_for(|| {
-            pid = running();
-            pid.is_some()
-        }) {
-            return Err(format!("the encoder didn't start: {}", last_log_line()));
-        }
-        Ok(pid.unwrap_or(0))
+        let pid = jobs::spawn_detached("encoder", &dir().join("log.txt"))?;
+        store::write_json(&starting_path(), &pid)?;
+        Ok(pid)
     })?;
+    // Its own pid in the lock, not an older encoder's on its way out. The
+    // runner can't start a job meanwhile: it checks `starting` too.
+    let took = wait_for(|| running() == Some(pid));
+    let _ = fs::remove_file(starting_path());
+    if !took {
+        return Err(format!("the encoder didn't start: {}", last_log_line()));
+    }
     // Its first status comes once its picture is up.
     wait_for(|| {
         let s = status();
@@ -262,10 +281,20 @@ fn stop() -> Result<Value> {
     let Some(pid) = running() else {
         return Ok(status());
     };
-    if status()["state"] == "live" {
+    let s = status();
+    if s["state"] == "live" {
         return Err("the encoder is live; stream_end stops it".into());
     }
-    command("stop")?;
+    if s["state"] == "failed" {
+        // Running but not answering: it won't read a command either.
+        let kill = |sig| unsafe { libc::kill(pid as i32, sig) };
+        kill(libc::SIGTERM);
+        if !wait_for(|| running().is_none()) {
+            kill(libc::SIGKILL);
+        }
+    } else {
+        command("stop")?;
+    }
     if !wait_for(|| running().is_none()) {
         return Err(format!(
             "the encoder (pid {pid}) didn't stop in {} seconds",

@@ -407,6 +407,12 @@ pub(crate) fn stream_start(a: &Args, _: Via) -> Result<Value> {
             None if file.exists() => return Err(held().unwrap_or_default()),
             None => {}
         }
+        // Nothing heavy beside a broadcast, and the encoder is.
+        if let Some(pid) = crate::encoder::busy() {
+            return Err(format!(
+                "Studio's encoder is running (pid {pid}); preview on=no stops it, then stream_start"
+            ));
+        }
         // The file first: from here the runner starts nothing. Through a
         // rename, so `mark` never reads half a path.
         let tmp = file.with_extension("tmp");

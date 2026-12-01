@@ -421,12 +421,12 @@ fn ensure_runner() -> Result<()> {
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(e)) => return Err(format!("can't check the runner: {e}")),
     }
-    spawn_detached("runner", &store::home().join("runner.log"))
+    spawn_detached("runner", &store::home().join("runner.log")).map(drop)
 }
 
 /// Starts `mockingbird-studio <mode>` in its own session, so it outlives
-/// whoever started it, with its output appended to `log`.
-pub(crate) fn spawn_detached(mode: &str, log: &Path) -> Result<()> {
+/// whoever started it, with its output appended to `log`. Returns its pid.
+pub(crate) fn spawn_detached(mode: &str, log: &Path) -> Result<u32> {
     let io = |e: std::io::Error| format!("can't start the {mode}: {e}");
     let log = OpenOptions::new()
         .create(true)
@@ -448,9 +448,10 @@ pub(crate) fn spawn_detached(mode: &str, log: &Path) -> Result<()> {
         });
     }
     let mut child = cmd.spawn().map_err(io)?;
+    let pid = child.id();
     // Reaped here so a long-lived MCP server doesn't collect zombies.
     std::thread::spawn(move || child.wait());
-    Ok(())
+    Ok(pid)
 }
 
 /// `mockingbird-studio runner`. Holds `runner.lock` while it runs jobs and

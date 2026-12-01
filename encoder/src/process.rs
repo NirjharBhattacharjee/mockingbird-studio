@@ -25,8 +25,8 @@ use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
 
 const PICTURE_EVERY: u64 = FPS as u64 / 5;
-const COMMANDS_EVERY: u64 = 7;
-const STATUS_EVERY: u64 = FPS as u64;
+const COMMANDS_EVERY: Duration = Duration::from_millis(250);
+const STATUS_EVERY: Duration = Duration::from_secs(1);
 
 pub fn run() -> ExitCode {
     studio_core::jobs::close_inherited();
@@ -123,8 +123,9 @@ fn serve() -> Result<(), String> {
     };
     eprintln!("encoder: previewing from {source_name}");
 
-    // JPEGs are made off the frame thread.
-    let (pictures, inbox) = mpsc::channel::<Picture>();
+    // JPEGs are made off the frame thread. A picture is dropped rather
+    // than queued when the writer is behind.
+    let (pictures, inbox) = mpsc::sync_channel::<Picture>(2);
     let writer = std::thread::spawn(move || {
         for p in inbox {
             if let Err(e) = write_picture(&p) {
@@ -134,7 +135,8 @@ fn serve() -> Result<(), String> {
     });
 
     let since = Timestamp::now();
-    let mut state = "preview";
+    // Going live, and the `live` state, come with M9-3 and M10.
+    let state = "preview";
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str, until_at: Option<Timestamp>, fps: f64, late: f64| -> Value {
@@ -168,6 +170,7 @@ fn serve() -> Result<(), String> {
     let start = Instant::now();
     let (mut n, mut late, mut made) = (0u64, 0u64, 0u64);
     let (mut made_before, mut second) = (0u64, Instant::now());
+    let (mut next_commands, mut next_status) = (start + COMMANDS_EVERY, start + STATUS_EVERY);
     let mut stop = false;
     while !stop {
         let due = start + slot * n as u32;
@@ -181,47 +184,48 @@ fn serve() -> Result<(), String> {
             let behind = ((now - due).as_nanos() / slot.as_nanos()) as u64;
             late += behind;
             n += behind;
-            continue;
-        }
-        let picture = n % PICTURE_EVERY == 0;
-        match &mut feed {
-            Some((source, pipeline)) => autoreleasepool(|_| -> Result<(), String> {
-                if let Some((done, pics)) = pipeline.frame(n, &source.frame(n), picture)? {
-                    made += 1;
-                    // Handed over a slot later than drawn: late after two.
-                    if Instant::now() > start + slot * (done as u32 + 2) {
-                        late += 1;
+        } else {
+            let picture = n % PICTURE_EVERY == 0;
+            match &mut feed {
+                Some((source, pipeline)) => autoreleasepool(|_| -> Result<(), String> {
+                    if let Some((done, pics)) = pipeline.frame(n, &source.frame(n), picture)? {
+                        made += 1;
+                        // Handed over a slot later than drawn: late after two.
+                        if Instant::now() > start + slot * (done as u32 + 2) {
+                            late += 1;
+                        }
+                        pics.into_iter().for_each(|p| drop(pictures.try_send(p)));
                     }
-                    pics.into_iter().for_each(|p| drop(pictures.send(p)));
-                }
-                Ok(())
-            })?,
-            None => {
-                made += 1;
-                if picture {
-                    for l in compose::built_in() {
-                        let _ = pictures.send(stand_in(&l, n));
+                    Ok(())
+                })?,
+                None => {
+                    made += 1;
+                    if picture {
+                        for l in compose::built_in() {
+                            let _ = pictures.try_send(stand_in(&l, n));
+                        }
                     }
                 }
             }
+            n += 1;
         }
-        n += 1;
 
-        if n % COMMANDS_EVERY == 0 {
+        // On the wall clock, not frame numbers, which a late slot skips.
+        let now = Instant::now();
+        if now >= next_commands {
+            next_commands = (next_commands + COMMANDS_EVERY).max(now);
             for c in encoder::take_commands() {
                 match c.as_str() {
-                    "preview" if state == "preview" => {
-                        until = Instant::now() + encoder::preview_for();
+                    "preview" => {
+                        until = now + encoder::preview_for();
                         until_at = Timestamp::now() + encoder::preview_for();
                     }
-                    "preview" => {}
-                    // Sending and recording come with M9-3 and M10.
-                    "live" => state = "live",
                     "stop" => stop = true,
+                    // Going live comes with M9-3 and M10.
                     other => eprintln!("encoder: no command {other:?}, left alone"),
                 }
             }
-            if state == "preview" && Instant::now() >= until {
+            if now >= until {
                 eprintln!(
                     "encoder: no preview call for {} s, so the preview stops",
                     encoder::preview_for().as_secs()
@@ -229,13 +233,16 @@ fn serve() -> Result<(), String> {
                 stop = true;
             }
         }
-        if n % STATUS_EVERY == 0 && !stop {
+        if now >= next_status && !stop {
+            next_status = (next_status + STATUS_EVERY).max(now);
             let fps = (made - made_before) as f64 / second.elapsed().as_secs_f64();
-            (made_before, second) = (made, Instant::now());
-            let until_at = (state == "preview").then_some(until_at);
-            if let Err(e) =
-                encoder::write_status(status(state, until_at, fps, late as f64 / n as f64))
-            {
+            (made_before, second) = (made, now);
+            if let Err(e) = encoder::write_status(status(
+                state,
+                Some(until_at),
+                fps,
+                late as f64 / n.max(1) as f64,
+            )) {
                 eprintln!("encoder: {e}");
             }
         }
