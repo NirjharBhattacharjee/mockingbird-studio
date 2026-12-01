@@ -3,6 +3,8 @@
 //! these need no permission and no GPU.
 
 mod common;
+#[path = "common/google.rs"]
+mod google;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -861,4 +863,98 @@ fn the_test_source_through_three_marks_to_three_cuts() {
     let s = cli(&home, &["status", "--project", &d]).unwrap();
     assert_eq!(s["steps"][0]["state"], "done", "{s}");
     fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #158: chat is read only while the stream is sent to YouTube. A
+/// stream whose YouTube output never connects (no build sends yet), one
+/// started over MCP (record only), one with the YouTube platform off and
+/// one whose channel can't read chat each make no request to Google, and
+/// stream_status has the chat's state and count, never a message.
+#[test]
+fn chat_asks_google_nothing_without_a_youtube_output() {
+    let fake = google::serve(|f| f.live_chat = Some("chat1".into()));
+    let base = fake.lock().unwrap().base.clone();
+    const BOTH: &str = "[\"https://www.googleapis.com/auth/youtube.upload\", \"https://www.googleapis.com/auth/youtube.readonly\"]";
+    let platform = |on: bool| {
+        format!(
+            "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\non = {on}\nchat = \"youtube\"\n"
+        )
+    };
+    let channel = |scopes: &str| format!("\n[[channel]]\nlabel = \"main\"\nscopes = {scopes}\n");
+    let upload_only = "[\"https://www.googleapis.com/auth/youtube.upload\"]";
+    let cases = [
+        (
+            "chat-cli",
+            platform(true) + &channel(BOTH),
+            false,
+            "stopped",
+            "",
+        ),
+        (
+            "chat-mcp",
+            platform(true) + &channel(BOTH),
+            true,
+            "off",
+            "records only",
+        ),
+        (
+            "chat-off",
+            platform(false) + &channel(BOTH),
+            false,
+            "off",
+            "no platform",
+        ),
+        (
+            "chat-scope",
+            platform(true) + &channel(upload_only),
+            false,
+            "off",
+            "isn't signed in to read chat",
+        ),
+    ];
+    for (name, config, mcp, state, why) in cases {
+        let (home, d) = studio_stream(name, &config);
+        let _cleanup = Cleanup(home.clone());
+        let keys = home.join("keys");
+        fs::create_dir_all(keys.join("mockingbird-studio-stream-key")).unwrap();
+        fs::write(keys.join("mockingbird-studio-stream-key/yt"), "key").unwrap();
+        let secret = json!({"client_id": "id", "client_secret": "s", "refresh_token": "r"});
+        fs::write(keys.join("main"), secret.to_string()).unwrap();
+        let env = [
+            NONE,
+            ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keys.to_str().unwrap()),
+            ("MOCKINGBIRD_STUDIO_GOOGLE", base.as_str()),
+        ];
+        let v = if mcp {
+            let mut c = Client::start_env(&home, &env);
+            c.call("stream_start", json!({"project": d})).0
+        } else {
+            cli_env(&home, &["stream-start", "--project", &d], &env).unwrap()
+        };
+        assert_eq!(v["encoder"]["state"], "live", "{name}: {v}");
+        // Two of the encoder's status seconds, for the reader to ask if it would.
+        std::thread::sleep(Duration::from_millis(2500));
+        let s = cli_env(&home, &["stream-status"], &env).unwrap();
+        let chat = &s["encoder"]["chat"];
+        assert_eq!(chat["state"], state, "{name}: {chat}");
+        assert_eq!(chat["count"], 0, "{name}: {chat}");
+        if why.is_empty() {
+            assert!(chat["error"].is_null(), "{name}: {chat}");
+        } else {
+            assert!(
+                chat["error"].as_str().unwrap().contains(why),
+                "{name}: {chat}"
+            );
+        }
+        assert_eq!(
+            chat.as_object().unwrap().len(),
+            3,
+            "state, count, error only: {chat}"
+        );
+        let v = cli_env(&home, &["stream-end", "--project", &d], &env).unwrap();
+        assert_eq!(v["encoder"]["chat"]["state"], state, "{name}: {v}");
+        let paths = fake.lock().unwrap().paths.clone();
+        assert!(paths.is_empty(), "{name} asked Google: {paths:?}");
+        fs::remove_dir_all(&home).unwrap();
+    }
 }

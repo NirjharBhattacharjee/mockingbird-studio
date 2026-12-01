@@ -180,6 +180,21 @@ pub fn check_idle(p: &Project, step: &str) -> Result<()> {
     }
 }
 
+/// The channel label a project posts to: its niche's channel, or the only
+/// one signed in. Live chat is read as the same channel.
+pub(crate) fn channel_of(p: &Project, config: &Config) -> Result<String> {
+    let niche = p
+        .niche
+        .as_ref()
+        .and_then(|id| config.niche.iter().find(|n| &n.id == id));
+    match (niche.and_then(|n| n.channel.clone()), &config.channel[..]) {
+        (Some(label), _) => Ok(label),
+        (None, [only]) => Ok(only.label.clone()),
+        (None, []) => Err("no channel is signed in. Sign in with youtube_connect".into()),
+        (None, _) => Err("there's more than one channel; set the niche's channel".into()),
+    }
+}
+
 /// The channel label a project posts to and the visibility it asks for.
 /// `private` is a second post asked for through MCP.
 fn target(p: &Project, config: &Config, step: &str, private: bool) -> Result<(String, Visibility)> {
@@ -187,14 +202,7 @@ fn target(p: &Project, config: &Config, step: &str, private: bool) -> Result<(St
         .niche
         .as_ref()
         .and_then(|id| config.niche.iter().find(|n| &n.id == id));
-    let label = match (niche.and_then(|n| n.channel.clone()), &config.channel[..]) {
-        (Some(label), _) => label,
-        (None, [only]) => only.label.clone(),
-        (None, []) => return Err("no channel is signed in. Sign in with youtube_connect".into()),
-        (None, _) => {
-            return Err("there's more than one channel; set the niche's channel".into());
-        }
-    };
+    let label = channel_of(p, config)?;
     // PRD F5: an approval of this round that came through MCP posts private.
     let round = p.step(step)?.round;
     let by_mcp = p

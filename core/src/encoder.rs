@@ -335,10 +335,11 @@ pub(crate) fn report() -> Value {
 }
 
 /// For `stream_start`: makes the running encoder live, recording into
-/// `folder`, and waits for its first frame to be written. The reply is its
+/// `folder` and reading chat as `chat` says (`chat::plan`), and waits for
+/// its first frame to be written. The reply is its
 /// status, with `recording.record_zero` once that frame is in the file.
-pub(crate) fn record(folder: &Path) -> Result<Value> {
-    command_with("record", json!({ "folder": folder }))?;
+pub(crate) fn record(folder: &Path, chat: Value) -> Result<Value> {
+    command_with("record", json!({ "folder": folder, "chat": chat }))?;
     // The file starts at the next keyframe, up to two seconds on, and the
     // status is written once a second.
     wait_up_to(WAIT, || {

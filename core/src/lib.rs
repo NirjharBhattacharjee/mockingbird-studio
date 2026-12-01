@@ -1,5 +1,6 @@
 //! The studio-core library: everything the app does, without the window.
 
+pub mod chat;
 pub mod cli;
 pub mod encoder;
 pub mod flv;
