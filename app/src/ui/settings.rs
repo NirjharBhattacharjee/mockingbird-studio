@@ -535,7 +535,17 @@ fn youtube(s: &mut State, b: &Backend, ui: &mut Ui) {
                 } else {
                     "not signed in"
                 };
-                ui.label(format!("{label}{title} · {signed}"));
+                let chat = if c["chat"] == true { " · reads chat" } else { "" };
+                ui.label(format!("{label}{title} · {signed}{chat}"));
+                if c["signed_in"] == true
+                    && c["chat"] != true
+                    && ui
+                        .button("Let Studio read this channel's chat")
+                        .on_hover_text("Signs in again in your browser and asks Google to let Studio read the channel")
+                        .clicked()
+                {
+                    b.send("youtube_connect", json!({"label": label, "chat": true}), "youtube");
+                }
                 let key = format!("channel {label}");
                 if s.confirm.as_deref() == Some(&key) {
                     ui.label("Disconnect and revoke the token?");

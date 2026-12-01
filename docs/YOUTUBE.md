@@ -27,9 +27,15 @@ Open **Google Auth Platform** (it may say **OAuth consent screen**) and press
 - Audience: **External**.
 
 Under **Data Access**, add the scope
-`https://www.googleapis.com/auth/youtube.upload`. It's the only one the app
-asks for. It can upload a video and set its thumbnail, and it can't read,
-edit or delete anything on the channel.
+`https://www.googleapis.com/auth/youtube.upload`. It can upload a video and
+set its thumbnail, and it can't read, edit or delete anything on the
+channel. It's the only one the app asks for unless you turn chat on.
+
+If you want Studio to read your live chat while you stream, add
+`https://www.googleapis.com/auth/youtube.readonly` too. It lets the app
+read your whole channel, including your live broadcasts and their chat, and
+change nothing. YouTube has no narrower scope for chat. The app asks for it
+only when you turn chat on (step 7).
 
 ## 4. Make the client
 
@@ -75,6 +81,21 @@ secret and the refresh token in the macOS Keychain, under
 
 A niche posts to the channel whose label is in its `channel` field.
 
+## 7. Turning chat on
+
+To let Studio read a channel's live chat, press **Settings → Let Studio
+read this channel's chat** beside the channel, or run:
+
+```sh
+mockingbird-studio youtube-connect --label main --chat
+```
+
+It signs in again with the client you already gave, and the consent page
+asks for both the upload and the read permission. If you allow upload but
+not reading, uploads keep working and chat stays off; the reply says so.
+A channel signed in before chat existed keeps uploading as it did, with
+chat off.
+
 ## Checking and signing out
 
 ```sh
@@ -82,7 +103,8 @@ mockingbird-studio youtube-status
 mockingbird-studio youtube-disconnect --label main
 ```
 
-`youtube-status` lists each label and whether it's signed in. It never shows
+`youtube-status` lists each label, whether it's signed in and whether it
+may read chat. It never shows
 a token. `youtube-disconnect` revokes the token at Google, deletes it from
 the Keychain and takes the label off the list. You can also remove the app's access at
 [myaccount.google.com/permissions](https://myaccount.google.com/permissions).

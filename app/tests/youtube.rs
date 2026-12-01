@@ -25,6 +25,7 @@ const CODE: &str = "test-code-4/0Ab";
 const ACCESS: &str = "ya29.test-access-token-never-shown";
 const REFRESH: &str = "1//test-refresh-token-never-shown";
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
+const CHAT: &str = "https://www.googleapis.com/auth/youtube.readonly";
 
 #[derive(Default)]
 struct Google {
@@ -32,6 +33,10 @@ struct Google {
     redirect: String,
     exchanged: bool,
     revoked: Vec<String>,
+    /// The scope the consent page was asked for.
+    asked: String,
+    /// What Google grants. Empty: what was asked.
+    grant: String,
 }
 
 fn form(s: &str) -> HashMap<String, String> {
@@ -85,7 +90,6 @@ fn handle(s: TcpStream, g: &Mutex<Google>) {
         "/auth" => {
             let q = form(query);
             assert_eq!(q["client_id"], CLIENT_ID);
-            assert_eq!(q["scope"], SCOPE, "the upload scope and nothing else");
             assert_eq!(q["response_type"], "code");
             assert_eq!(q["code_challenge_method"], "S256");
             assert_eq!(q["access_type"], "offline");
@@ -94,6 +98,7 @@ fn handle(s: TcpStream, g: &Mutex<Google>) {
                 let mut g = g.lock().unwrap();
                 g.challenge = q["code_challenge"].clone();
                 g.redirect = q["redirect_uri"].clone();
+                g.asked = q["scope"].clone();
             }
             reply(&s, "200 OK", "{}");
             drop(s);
@@ -121,9 +126,14 @@ fn handle(s: TcpStream, g: &Mutex<Google>) {
                 "the PKCE verifier matches its challenge"
             );
             g.exchanged = true;
+            let scope = if g.grant.is_empty() {
+                &g.asked
+            } else {
+                &g.grant
+            };
             let tokens = json!({
                 "access_token": ACCESS, "refresh_token": REFRESH, "expires_in": 3599,
-                "scope": SCOPE, "token_type": "Bearer",
+                "scope": scope, "token_type": "Bearer",
             });
             reply(&s, "200 OK", &tokens.to_string());
         }
@@ -214,7 +224,13 @@ fn a_sign_in_runs_end_to_end_and_no_reply_file_or_log_holds_the_token() {
         ],
     );
     assert_eq!(r["signed_in"], true);
+    assert_eq!(r["chat"], false);
     assert!(google.lock().unwrap().exchanged);
+    assert_eq!(
+        google.lock().unwrap().asked,
+        SCOPE,
+        "without chat: the upload scope and nothing else"
+    );
     let item_path = keychain.path().join("main");
     let mode = std::fs::metadata(&item_path).unwrap().permissions().mode();
     assert_eq!(
@@ -234,11 +250,36 @@ fn a_sign_in_runs_end_to_end_and_no_reply_file_or_log_holds_the_token() {
     seen += &format!("{status}\n{line}");
     assert_eq!(status["channels"][0]["label"], "main");
     assert_eq!(status["channels"][0]["signed_in"], true);
+    assert_eq!(status["channels"][0]["chat"], false);
     let tools = mcp.request("tools/list", json!({}));
     for name in ["youtube_connect", "youtube_status", "youtube_disconnect"] {
         assert!(tools.to_string().contains(name), "{name}");
     }
     drop(mcp);
+
+    // Turning chat on signs in again with the client already kept.
+    let r = run(&mut seen, &["youtube-connect", "--label", "main", "--chat"]);
+    assert_eq!(google.lock().unwrap().asked, format!("{SCOPE} {CHAT}"));
+    assert_eq!(r["chat"], true);
+    assert!(r.get("note").is_none());
+    let r = run(&mut seen, &["youtube-status"]);
+    assert_eq!(r["channels"][0]["chat"], true);
+    assert_eq!(r["channels"].as_array().unwrap().len(), 1, "{r}");
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(config.contains(CHAT), "{config}");
+
+    // Google grants less than was asked: upload stays, chat goes off and the
+    // reply says so.
+    google.lock().unwrap().grant = SCOPE.into();
+    let r = run(&mut seen, &["youtube-connect", "--label", "main", "--chat"]);
+    assert_eq!(google.lock().unwrap().asked, format!("{SCOPE} {CHAT}"));
+    assert_eq!((&r["signed_in"], &r["chat"]), (&json!(true), &json!(false)));
+    assert!(
+        r["note"].as_str().unwrap().contains("chat stays off"),
+        "{r}"
+    );
+    let r = run(&mut seen, &["youtube-status"]);
+    assert_eq!(r["channels"][0]["chat"], false);
 
     let r = run(&mut seen, &["youtube-disconnect", "--label", "main"]);
     assert_eq!(r["revoked"], true);
@@ -340,4 +381,30 @@ fn disconnect_removes_a_label_whose_token_is_already_gone() {
     );
     let (ok, _, err) = run(&["youtube-disconnect", "--label", "gone"]);
     assert!(!ok && err.contains("isn't signed in"), "{err}");
+}
+
+/// A channel signed in before scopes were kept: still signed in, chat off.
+/// Its uploads are tests/upload.rs, whose `[[channel]]` has no scopes.
+#[test]
+fn an_old_sign_in_reads_as_upload_only() {
+    let home = tempfile::tempdir().unwrap();
+    let keychain = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "projects = []\n\n[[channel]]\nlabel = \"old\"\n",
+    )
+    .unwrap();
+    let item =
+        json!({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "refresh_token": REFRESH});
+    std::fs::write(keychain.path().join("old"), item.to_string()).unwrap();
+    let out = Command::new(BIN)
+        .args(["youtube-status", "--json"])
+        .env("MOCKINGBIRD_STUDIO_HOME", home.path())
+        .env("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.path())
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["channels"][0]["signed_in"], true, "{r}");
+    assert_eq!(r["channels"][0]["chat"], false);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(REFRESH));
 }
