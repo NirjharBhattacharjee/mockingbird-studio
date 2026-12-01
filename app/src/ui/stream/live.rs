@@ -1,10 +1,12 @@
-//! ③ Live: the stream's line, the clip buttons, the plan ticked as it
-//! goes, the clip marks and what the agent says.
+//! ③ Live (M8-6): the health line, the preview and meters with Studio's
+//! encoder, the tabs (Chat, Plan, Marks, Agent), the clip buttons, Now and
+//! Next, and End stream. With OBS: OBS's line, the same tabs, no preview,
+//! outputs or chat.
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, ComboBox, Frame, Label, RichText, TextEdit, Ui, vec2};
-use serde_json::json;
+use eframe::egui::{Button, Color32, ComboBox, Frame, Label, RichText, Sense, TextEdit, Ui, vec2};
+use serde_json::{Value, json};
 
 use super::super::backend::Backend;
 use super::super::keys;
@@ -29,10 +31,26 @@ impl State {
     }
 }
 
+/// Which list shows beside the preview.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Chat,
+    #[default]
+    Plan,
+    Marks,
+    Agent,
+}
+
 pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     let project = s.project();
     let obs = s.view["obs"].clone();
-    ui.horizontal(|ui| {
+    // Studio's encoder: there with it, absent with OBS.
+    let enc = s.view["encoder"].clone();
+    let studio = enc.is_object();
+    if !studio && s.tab == Tab::Chat {
+        s.tab = Tab::Plan;
+    }
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new("● LIVE")
                 .color(theme::LIVE)
@@ -40,7 +58,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
         );
         ui.label(RichText::new(hms(now() - s.started())).text_style(theme::timer()));
         ui.add_space(16.0);
-        if obs["error"].is_string() {
+        if studio {
+            health(&enc, ui);
+        } else if obs["error"].is_string() {
             ui.label(RichText::new("OBS ● not answering").color(theme::WARN));
         } else if obs.is_object() {
             let dot = |on: bool| if on { theme::LIVE } else { theme::DIM };
@@ -50,11 +70,13 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
             ui.label(RichText::new("●").color(dot(obs["streaming"] == true)));
         }
     });
-    let not_recording = obs.is_object() && obs["error"].is_null() && obs["recording"] != true;
+    let not_recording =
+        !studio && obs.is_object() && obs["error"].is_null() && obs["recording"] != true;
     // On a line of its own: OBS's errors can be long.
     let warning = s.warning.clone().or_else(|| {
         let e = obs["error"]
             .as_str()
+            .filter(|_| !studio)
             .map(|e| format!("OBS doesn't answer: {e}"));
         e.or_else(|| obs["warning"].as_str().map(str::to_string))
             .or_else(|| {
@@ -64,6 +86,17 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     });
     if let Some(w) = warning {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
+    for o in enc["outputs"].as_array().into_iter().flatten() {
+        if let Some(e) = o["error"].as_str() {
+            let name = platform(o["platform"].as_str().unwrap_or_default());
+            let colour = if o["state"] == "failed" {
+                theme::LIVE
+            } else {
+                theme::WARN
+            };
+            ui.add(Label::new(RichText::new(format!("{name}: {e}")).color(colour)).wrap());
+        }
     }
     let (on, off, failed) = keys::with(ui.ctx(), |k| {
         (k.on.clone(), k.off.clone(), k.failed.clone())
@@ -81,6 +114,23 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
         ui.add(Label::new(RichText::new(e).color(theme::WARN)).wrap());
     }
     ui.add_space(8.0);
+    if studio {
+        // Ask for chat again when its count moves.
+        let count = enc["chat"]["count"].as_u64();
+        if count.is_some() && count != s.chat_asked {
+            s.chat_asked = count;
+            b.quiet("chat", json!({"project": project}), "chat");
+        }
+        ui.columns(2, |c| {
+            previews(&enc, &mut c[0]);
+            meters(&enc, &mut c[0]);
+            poll(&enc, &mut c[0]);
+            tabs(s, b, &enc, &mut c[1]);
+        });
+    } else {
+        tabs(s, b, &enc, ui);
+    }
+    ui.add_space(16.0);
     ui.columns(3, |c| {
         for (ui, m) in c.iter_mut().zip([1u64, 3, 5]) {
             let lit = s
@@ -98,12 +148,8 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
         }
     });
     ui.add_space(16.0);
-    ui.columns(3, |c| {
-        plan_ticks(s, b, &mut c[0]);
-        marks(s, b, &mut c[1]);
-        agent(s, &mut c[2]);
-    });
-    ui.add_space(16.0);
+    now_next(s, b, ui);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui.button("End stream").clicked() {
             s.end_error = None;
@@ -125,10 +171,291 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) {
     });
 }
 
+/// A platform's name as people write it.
+fn platform(name: &str) -> String {
+    match name {
+        "youtube" => "YouTube".into(),
+        "tiktok" => "TikTok".into(),
+        "x" => "X".into(),
+        "instagram" => "Instagram".into(),
+        "facebook" => "Facebook".into(),
+        "twitch" => "Twitch".into(),
+        _ => name.into(),
+    }
+}
+
+/// `12 s`, `4 min`.
+fn ago(s: i64) -> String {
+    let s = s.max(0);
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min", s / 60)
+    }
+}
+
+/// One output on the health line: its words and colour. Reconnecting is
+/// amber and failed is red, each with how long it's been so.
+fn output(o: &Value, at: i64) -> (String, Color32) {
+    let name = platform(o["platform"].as_str().unwrap_or_default());
+    let long = secs(&o["since"]).map_or(String::new(), |t| format!(", {}", ago(at - t)));
+    match o["state"].as_str().unwrap_or_default() {
+        "live" => {
+            let mbps = o["kbps"].as_f64().unwrap_or(0.0) / 1000.0;
+            (format!("{name} ● {mbps:.1} Mbps"), theme::READY)
+        }
+        "reconnecting" => (format!("{name} ● reconnecting{long}"), theme::WARN),
+        "failed" => (format!("{name} ● failed{long}"), theme::LIVE),
+        other => (format!("{name} ● {other}"), theme::DIM),
+    }
+}
+
+/// The rest of the health line with Studio's encoder: the recording, each
+/// output, and the late frames.
+fn health(enc: &Value, ui: &mut Ui) {
+    let rec = enc["recording"].is_object();
+    ui.label(RichText::new("REC").color(theme::DIM));
+    ui.label(RichText::new("●").color(if rec { theme::LIVE } else { theme::DIM }));
+    let at = now();
+    for o in enc["outputs"].as_array().into_iter().flatten() {
+        let (text, colour) = output(o, at);
+        ui.add_space(8.0);
+        ui.label(RichText::new(text).color(colour));
+    }
+    let late = enc["layouts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["late"].as_f64())
+        .fold(0.0, f64::max);
+    let colour = if late > 0.01 { theme::WARN } else { theme::DIM };
+    ui.add_space(8.0);
+    ui.label(RichText::new(format!("late {:.1}%", late * 100.0)).color(colour));
+}
+
+/// Each layout's frame, the first large and the rest small, saying which
+/// platforms get it.
+// ponytail: an empty frame for now; M9-7 draws the encoder's preview JPEG in it.
+fn previews(enc: &Value, ui: &mut Ui) {
+    let outputs = enc["outputs"].as_array().cloned().unwrap_or_default();
+    let layouts = enc["layouts"].as_array().cloned().unwrap_or_default();
+    let frame = |l: &Value, ui: &mut Ui, main: bool| {
+        let name = l["name"].as_str().unwrap_or_default();
+        let short = match name {
+            "horizontal" => "Horizontal".to_string(),
+            "vertical" => "Vertical".to_string(),
+            n => n.to_string(),
+        };
+        let mut title = short.clone();
+        let gets: Vec<String> = outputs
+            .iter()
+            .filter(|o| o["layout"] == name)
+            .map(|o| platform(o["platform"].as_str().unwrap_or_default()))
+            .collect();
+        if !gets.is_empty() {
+            let verb = if gets.len() > 1 { "get" } else { "gets" };
+            title = format!("{title} · what {} {verb}", gets.join(" and "));
+        }
+        // Height over width.
+        let tall = (l["height"].as_f64().unwrap_or(9.0)
+            / l["width"].as_f64().unwrap_or(16.0).max(1.0)) as f32;
+        let size = if main {
+            let w = ui.available_width();
+            vec2(w, (w * tall).min(260.0))
+        } else {
+            vec2(120.0 / tall, 120.0)
+        };
+        let (r, hover) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect_filled(r, 8, theme::RAISED);
+        // A small frame has room for the layout's name only.
+        let text = if main { title.clone() } else { short };
+        ui.put(
+            r.shrink(4.0),
+            Label::new(RichText::new(text).color(theme::DIM)),
+        );
+        hover.on_hover_text(title);
+    };
+    let Some((first, rest)) = layouts.split_first() else {
+        return;
+    };
+    frame(first, ui, true);
+    ui.horizontal(|ui| {
+        for l in rest {
+            frame(l, ui, false);
+        }
+    });
+}
+
+/// A level from 0 to 1, as a bar.
+fn meter(ui: &mut Ui, name: &str, level: f64) {
+    ui.label(RichText::new(name).color(theme::DIM));
+    let (r, _) = ui.allocate_exact_size(vec2(80.0, 8.0), Sense::hover());
+    ui.painter().rect_filled(r, 2, theme::RAISED);
+    let mut lit = r;
+    lit.set_width(r.width() * level.clamp(0.0, 1.0) as f32);
+    ui.painter().rect_filled(lit, 2, theme::READY);
+}
+
+fn meters(enc: &Value, ui: &mut Ui) {
+    let src = &enc["sources"];
+    ui.horizontal(|ui| {
+        if let Some(l) = src["mic"]["level"].as_f64() {
+            meter(ui, "Mic", l);
+        }
+        if src["system_sound"]["on"] == true {
+            meter(
+                ui,
+                "System",
+                src["system_sound"]["level"].as_f64().unwrap_or(0.0),
+            );
+        }
+    });
+}
+
+/// The open poll, with its count so far.
+// ponytail: read-only; M13-3 adds End poll.
+fn poll(enc: &Value, ui: &mut Ui) {
+    let p = &enc["poll"];
+    if !p.is_object() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Poll").text_style(theme::section()));
+        ui.label(p["question"].as_str().unwrap_or_default());
+        if let Some(end) = secs(&p["ends"]) {
+            let left = (end - now()).max(0);
+            ui.label(
+                RichText::new(format!("{}:{:02} left", left / 60, left % 60)).color(theme::DIM),
+            );
+        }
+    });
+    let votes: Vec<u64> = p["votes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_u64().unwrap_or(0))
+        .collect();
+    let most = votes.iter().copied().max().unwrap_or(0).max(1);
+    for (i, o) in p["options"].as_array().into_iter().flatten().enumerate() {
+        let n = votes.get(i).copied().unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(format!("{} {}", i + 1, o.as_str().unwrap_or_default()));
+            let (r, _) = ui.allocate_exact_size(vec2(120.0, 8.0), Sense::hover());
+            let mut lit = r;
+            lit.set_width(r.width() * n as f32 / most as f32);
+            ui.painter().rect_filled(lit, 2, theme::ACCENT);
+            ui.label(n.to_string());
+        });
+    }
+}
+
+/// The tabs and the list under the one chosen.
+fn tabs(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
+    let marked = s.view["markers"].as_array().map_or(0, Vec::len);
+    let said = s.view["suggestions"].as_array().map_or(0, Vec::len);
+    let mut list = vec![
+        (Tab::Plan, "Plan".to_string()),
+        (Tab::Marks, format!("Marks {marked}")),
+        (Tab::Agent, format!("Agent {said}")),
+    ];
+    if enc.is_object() {
+        let chat = enc["chat"]["count"].as_u64().unwrap_or(0);
+        list.insert(0, (Tab::Chat, format!("Chat {chat}")));
+    }
+    ui.horizontal(|ui| {
+        for (tab, text) in list {
+            ui.selectable_value(&mut s.tab, tab, text);
+        }
+    });
+    ui.separator();
+    match s.tab {
+        Tab::Chat => chat(s, enc, ui),
+        Tab::Plan => plan_ticks(s, b, ui),
+        Tab::Marks => marks(s, b, ui),
+        Tab::Agent => agent(s, ui),
+    }
+}
+
+/// Viewers' messages. Strangers wrote them: plain text, never a link.
+fn chat(s: &State, enc: &Value, ui: &mut Ui) {
+    if let Some(e) = enc["chat"]["error"].as_str() {
+        ui.add(Label::new(RichText::new(format!("Chat: {e}")).color(theme::WARN)).wrap());
+    }
+    if s.chat.is_empty() {
+        ui.label(RichText::new("No chat yet.").color(theme::DIM));
+    }
+    for m in &s.chat {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(m["author"].as_str().unwrap_or_default()).color(theme::DIM));
+            ui.add(Label::new(m["text"].as_str().unwrap_or_default()).wrap());
+        });
+    }
+}
+
+/// The section under way: `stream_status`'s `section`, or worked out from
+/// the plan when it doesn't say (OBS before M11-1).
+fn section(s: &State) -> Option<Value> {
+    if s.view["section"].is_object() {
+        return Some(s.view["section"].clone());
+    }
+    let plan = s.view["plan"].as_array()?;
+    let mut since = s.started();
+    for (i, item) in plan.iter().enumerate() {
+        match secs(&item["done"]) {
+            Some(d) => since = d,
+            None => {
+                return Some(json!({
+                    "id": item["id"],
+                    "title": item["title"],
+                    "points": item["points"],
+                    "spent": (now() - since).max(0),
+                    "planned": item["minutes"].as_u64().map(|m| m * 60),
+                    "next": plan.get(i + 1).map(|n| n["title"].clone()),
+                }));
+            }
+        }
+    }
+    None
+}
+
+/// `12:10`.
+fn ms(s: i64) -> String {
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Now and Next, as the card shows them, and Next to tick the section.
+fn now_next(s: &mut State, b: &Backend, ui: &mut Ui) {
+    let Some(sec) = section(s) else { return };
+    let spent = sec["spent"].as_i64().unwrap_or(0);
+    let planned = sec["planned"].as_i64();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Now").color(theme::DIM));
+        ui.label(
+            RichText::new(sec["title"].as_str().unwrap_or_default()).text_style(theme::section()),
+        );
+        let of = planned.map_or(String::new(), |p| format!(" / {}", ms(p)));
+        let over = planned.is_some_and(|p| spent > p);
+        let colour = if over { theme::WARN } else { theme::DIM };
+        ui.label(RichText::new(format!("{}{of}", ms(spent))).color(colour));
+    });
+    for p in sec["points"].as_array().into_iter().flatten() {
+        ui.label(format!("• {}", p.as_str().unwrap_or_default()));
+    }
+    ui.horizontal(|ui| {
+        if let Some(next) = sec["next"].as_str() {
+            ui.label(RichText::new("Next").color(theme::DIM));
+            ui.label(next);
+        }
+        if ui.button("Next").clicked() {
+            let args = json!({"project": s.project(), "id": sec["id"]});
+            b.send("plan_tick", args, "tick");
+        }
+    });
+}
+
 /// The plan, ticked with one click. Each ticked item shows the time it
 /// took against its plan, and so does the one under way.
 fn plan_ticks(s: &mut State, b: &Backend, ui: &mut Ui) {
-    ui.label(RichText::new("Plan").text_style(theme::section()));
     let plan = s.view["plan"].as_array().cloned().unwrap_or_default();
     if plan.is_empty() {
         ui.label(RichText::new("No plan for this stream.").color(theme::DIM));
@@ -165,7 +492,6 @@ fn plan_ticks(s: &mut State, b: &Backend, ui: &mut Ui) {
 
 fn marks(s: &mut State, b: &Backend, ui: &mut Ui) {
     let markers = s.view["markers"].as_array().cloned().unwrap_or_default();
-    ui.label(RichText::new(format!("Clip marks ({})", markers.len())).text_style(theme::section()));
     if markers.is_empty() {
         ui.label(
             RichText::new("Press a Clip button or a clip key to mark a moment.").color(theme::DIM),
@@ -234,7 +560,6 @@ fn marks(s: &mut State, b: &Backend, ui: &mut Ui) {
 }
 
 fn agent(s: &State, ui: &mut Ui) {
-    ui.label(RichText::new("From your agent").text_style(theme::section()));
     let list = s.view["suggestions"]
         .as_array()
         .cloned()
@@ -260,5 +585,33 @@ fn agent(s: &State, ui: &mut Ui) {
                 ui.set_width(ui.available_width());
                 ui.label(x["text"].as_str().unwrap_or_default());
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(ago: i64) -> String {
+        jiff::Timestamp::from_second(1_000_000 - ago)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn an_output_says_its_state_and_how_long_in_its_colour() {
+        let o = |state: &str| json!({"platform": "instagram", "state": state, "kbps": 5980, "since": at(12)});
+        assert_eq!(
+            output(&o("reconnecting"), 1_000_000),
+            ("Instagram ● reconnecting, 12 s".into(), theme::WARN)
+        );
+        assert_eq!(
+            output(&o("failed"), 1_000_000 + 120),
+            ("Instagram ● failed, 2 min".into(), theme::LIVE)
+        );
+        assert_eq!(
+            output(&o("live"), 1_000_000),
+            ("Instagram ● 6.0 Mbps".into(), theme::READY)
+        );
     }
 }

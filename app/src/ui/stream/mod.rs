@@ -4,7 +4,7 @@
 //! drawn by its own file. Review itself is on the Clips page.
 
 mod after;
-mod live;
+pub mod live;
 mod plan;
 mod setup;
 
@@ -80,6 +80,12 @@ pub struct State {
     asking: bool,
     /// The pass the ended stream was last drawn on.
     seen: Option<u64>,
+    /// The live page's tab.
+    pub tab: live::Tab,
+    /// Chat's recent messages, as `chat` last said.
+    chat: Vec<Value>,
+    /// The chat count `chat` was last asked at.
+    chat_asked: Option<u64>,
 }
 
 /// Core's refusal to go live while an upload or a render runs, in plain
@@ -304,6 +310,7 @@ impl State {
             }
             "marker" | "view" | "tick" => self.show(v),
             "status" => self.status = v,
+            "chat" => self.chat = v["messages"].as_array().cloned().unwrap_or_default(),
             _ => {}
         }
     }
