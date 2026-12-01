@@ -197,6 +197,26 @@ fn a_crashed_runner_leaves_its_jobs_interrupted() {
     );
 }
 
+#[test]
+fn the_runner_keeps_no_descriptor_it_was_started_with() {
+    // fd 9 is a pipe without close-on-exec, as a pipe another thread was
+    // still making is when a caller forks: the runner mustn't hold it open.
+    let home = home("fds");
+    let began = Instant::now();
+    let sh = format!("'{BIN}' job-start --kind tool --tool nap --values secs=1 --json 9>&1 | cat");
+    let out = Command::new("/bin/sh")
+        .args(["-c", &sh])
+        .env("MOCKINGBIRD_STUDIO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the pipe stayed open {:?}",
+        began.elapsed()
+    );
+}
+
 fn mb_start(home: &Path, project: &Path, tool: &str, args: Value) -> Result<Value, String> {
     let (p, a) = (project.to_str().unwrap(), args.to_string());
     let argv = [
