@@ -85,6 +85,17 @@ fn a_stream_from_plan_to_end() {
     let items = r#"[{"title": "Show the build", "minutes": 15}, {"title": "Questions"}]"#;
     let v = ok(&home, &["plan-set", "--project", &d, "--items", items]);
     assert_eq!(v["plan"][1]["id"], 2);
+    let e = err(
+        &home,
+        &[
+            "plan-set",
+            "--project",
+            &d,
+            "--items",
+            r#"[{"title": "Long", "minutes": 1441}]"#,
+        ],
+    );
+    assert!(e.contains("at most 1440 minutes"), "{e}");
     ok(&home, &["plan-tick", "--project", &d, "--id", "1"]);
     let items = r#"[{"id": 1, "title": "Show the new build"}, {"title": "Wrap up"}]"#;
     let v = ok(&home, &["plan-set", "--project", &d, "--items", items]);
