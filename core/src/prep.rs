@@ -408,7 +408,11 @@ fn prep(dir: &Path) -> Result<Value> {
     if files.is_empty() {
         // Every marker came after the recording stopped: the step is done
         // with no cut, and says why.
+        // The guard and the round's copy `submit` keeps, as it would.
         let step = store::update_project(&dir, |p| {
+            for s in p.later(CUTS) {
+                crate::upload::check_idle(p, &s)?;
+            }
             p.submit(
                 CUTS,
                 vec![],
@@ -416,7 +420,9 @@ fn prep(dir: &Path) -> Result<Value> {
                 Via::Cli,
                 jiff::Timestamp::now(),
             )?;
-            Ok(json!(p.step(CUTS)?))
+            let s = p.step(CUTS)?;
+            crate::rounds::keep(&dir, CUTS, s.round, &s.outputs)?;
+            Ok(json!(s))
         })?;
         return Ok(json!({"step": step, "not_cut": not_cut}));
     }
