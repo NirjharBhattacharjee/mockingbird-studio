@@ -1,0 +1,260 @@
+//! The Stream page's Set up step with Studio as the encoder, on a home of
+//! its own. Platforms, layouts, keys and the go-live check are the real
+//! operations, keys in the Keychain's test folder. The encoder isn't in
+//! this build, so `stream_status` gets ENCODER.md's sample `encoder` block.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use eframe::egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use mockingbird_studio::ui::{App, backend, settings};
+use serde_json::{Value, json};
+use studio_core::{ops, project::Via};
+
+fn root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| tempfile::tempdir().unwrap().keep())
+}
+
+fn home() -> PathBuf {
+    root().join("home")
+}
+
+fn keychain() -> PathBuf {
+    root().join("keychain")
+}
+
+/// One test at a time, each with `config` after `[live]`'s folder and a
+/// Keychain with no keys.
+fn setup(config: &str) -> MutexGuard<'static, ()> {
+    static ENV: Once = Once::new();
+    static ONE: Mutex<()> = Mutex::new(());
+    ENV.call_once(|| {
+        fs::create_dir_all(home()).unwrap();
+        // SAFETY: set once, before any test reads the environment.
+        unsafe {
+            std::env::set_var("MOCKINGBIRD_STUDIO_HOME", home());
+            std::env::set_var("MOCKINGBIRD_STUDIO_OBS", root().join("no-obs.json"));
+            std::env::set_var("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain());
+        }
+    });
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_dir_all(keychain());
+    let streams = root().join("streams");
+    fs::create_dir_all(&streams).unwrap();
+    let config = format!("projects = []\n[live]\nfolder = {streams:?}\n{config}");
+    fs::write(home().join("config.toml"), config).unwrap();
+    one
+}
+
+/// Studio as the encoder, a 20 Mbps line, YouTube horizontal and
+/// Instagram vertical.
+const TWO: &str = r#"encoder = "studio"
+upload_mbps = 20
+[[platform]]
+name = "youtube"
+url = "rtmps://a.rtmps.youtube.com/live2"
+layout = "horizontal"
+[[platform]]
+name = "instagram"
+url = "rtmps://live-upload.instagram.com:443/rtmp"
+layout = "vertical"
+"#;
+
+fn key(name: &str, key: &str) {
+    let args = json!({"name": name, "key": key});
+    ops::dispatch("platform_key_set", &args, Via::Cli).unwrap();
+}
+
+/// The real operations, OBS there, and ENCODER.md's sample `encoder`
+/// block in `stream_status`.
+fn sample(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "obs_check" => Ok(json!({"reachable": true, "port": 4455, "version": "31.0.0",
+            "recording": false, "streaming": false})),
+        "stream_status" => {
+            let mut v = backend::window(name, args)?;
+            v["encoder"] = json!({
+                "state": "preview", "since": null, "error": null, "recording": null,
+                "sources": {
+                    "screen": {"name": "Display 1", "ok": true},
+                    "camera": {"name": "FaceTime HD Camera", "ok": true},
+                    "mic": {"name": "MacBook Pro Microphone", "ok": true, "level": 0.42},
+                    "system_sound": {"on": true, "level": 0.10}
+                },
+                "layouts": [], "outputs": [], "chat": null, "poll": null
+            });
+            Ok(v)
+        }
+        _ => backend::window(name, args),
+    }
+}
+
+fn open(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size([1200.0, 900.0])
+        .with_pixels_per_point(scale)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch));
+    until(&mut h, "setup done", |h| {
+        settings::with(&h.ctx, |s, _| s.ready())
+    });
+    h.get_by_label("Set up the stream →").click_accesskit();
+    h.run_steps(2);
+    h
+}
+
+fn until(h: &mut Harness<App>, what: &str, done: impl Fn(&Harness<App>) -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    h.step();
+    while !done(h) {
+        assert!(
+            Instant::now() < end,
+            "never saw {what}: {:?}",
+            h.state().toasts
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        h.step();
+    }
+    h.run_steps(2);
+}
+
+fn shows(h: &Harness<App>, text: &str) -> bool {
+    h.query_by_label_contains(text).is_some()
+}
+
+fn enabled(h: &Harness<App>, label: &str) -> bool {
+    !h.get_by_label_contains(label)
+        .accesskit_node()
+        .is_disabled()
+}
+
+#[test]
+fn two_layouts_each_with_its_platforms_and_one_switched_off() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "both previews", |h| {
+        shows(h, "Horizontal 1920×1080") && shows(h, "Vertical 1080×1920")
+    });
+    h.get_by_label("→ youtube");
+    h.get_by_label("→ instagram");
+    h.get_by_label("Display 1");
+    h.get_by_label_contains("about 11.3 Mbps for 2 platforms");
+    assert!(enabled(&h, "● Go live on 2 platforms"));
+    assert!(enabled(&h, "Record only"));
+    h.get_by_role_and_label(Role::CheckBox, "instagram").click();
+    h.run_steps(2);
+    until(&mut h, "the total dropping", |h| {
+        shows(h, "about 6.4 Mbps for 1 platform") && !shows(h, "Vertical 1080×1920")
+    });
+    h.get_by_label("● Go live on 1 platform");
+    let config = fs::read_to_string(home().join("config.toml")).unwrap();
+    assert!(config.contains("on = false"), "{config}");
+}
+
+#[test]
+fn a_problem_disables_both_buttons_until_the_key_is_pasted() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the problem", |h| {
+        shows(h, "✕ instagram has no stream key")
+    });
+    h.get_by_label("Fix what's marked ✕ above to go live.");
+    assert!(!enabled(&h, "● Go live on 2 platforms"));
+    assert!(!enabled(&h, "Record only"));
+    let field = Role::PasswordInput;
+    h.get_by_role_and_label(field, "instagram").focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(field, "instagram")
+        .type_text("ig-pasted");
+    h.run_steps(1);
+    // YouTube's row has a Save key too, off while its field is empty.
+    h.query_all_by_label("Save key")
+        .find(|n| !n.accesskit_node().is_disabled())
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    let stored = keychain().join("mockingbird-studio-stream-key/instagram");
+    until(&mut h, "the key stored and the problem gone", |h| {
+        stored.exists() && !shows(h, "✕ instagram")
+    });
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "ig-pasted");
+    let typed = h.get_by_role_and_label(field, "instagram");
+    assert_eq!(typed.value().unwrap_or_default(), "");
+    assert!(enabled(&h, "● Go live on 2 platforms"));
+    assert!(!shows(&h, "ig-pasted"));
+}
+
+#[test]
+fn the_upload_line_turns_amber_over_three_quarters() {
+    let _one = setup(&TWO.replace("upload_mbps = 20", "upload_mbps = 12"));
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the amber line", |h| {
+        shows(h, "94% of your line, over three quarters may drop frames")
+    });
+    // A warning doesn't stop the stream.
+    assert!(enabled(&h, "● Go live on 2 platforms"));
+}
+
+#[test]
+fn without_the_encoder_set_up_says_it_isnt_in_this_build() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(backend::window, 1.0);
+    until(&mut h, "the check", |h| shows(h, "Horizontal 1920×1080"));
+    h.get_by_label("Studio's encoder isn't in this build yet.");
+    assert!(!enabled(&h, "● Go live on 2 platforms"));
+}
+
+#[test]
+fn obs_as_the_encoder_shows_obs_and_no_platforms() {
+    let _one = setup(&TWO.replace("encoder = \"studio\"", "encoder = \"obs\""));
+    let mut h = open(sample, 1.0);
+    h.get_by_label("Set up");
+    // The footer says it too.
+    until(&mut h, "OBS's state", |h| {
+        h.query_all_by_label("● ready").count() == 2
+    });
+    h.get_by_label("Clip keys");
+    assert!(!shows(&h, "Platforms"));
+    assert!(enabled(&h, "● Go live"));
+}
+
+/// The images for the PR, at 2x, into `target/snapshots/`. Not run in CI.
+#[cfg(feature = "snapshots")]
+#[test]
+fn snapshot() {
+    let out: PathBuf = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots").into();
+    fs::create_dir_all(&out).unwrap();
+    let three = format!(
+        "{TWO}[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://push.tiktok.example/live\"\nlayout = \"vertical\"\non = false\n"
+    );
+    let _one = setup(&three);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(sample, 2.0);
+    until(&mut h, "the screen", |h| shows(h, "Vertical 1080×1920"));
+    h.run_steps(5);
+    h.render()
+        .unwrap()
+        .save(out.join("setup-studio.png"))
+        .unwrap();
+    drop(h);
+    drop(_one);
+    let _one = setup("");
+    let mut h = open(sample, 2.0);
+    until(&mut h, "OBS's state", |h| {
+        h.query_all_by_label("● ready").count() == 2
+    });
+    h.run_steps(5);
+    h.render().unwrap().save(out.join("setup-obs.png")).unwrap();
+}
