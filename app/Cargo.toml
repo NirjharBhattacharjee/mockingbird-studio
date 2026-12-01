@@ -35,6 +35,8 @@ base64 = "0.22"
 sha2 = "0.10"
 form_urlencoded = "1"
 egui_kittest = { version = "0.33", features = ["eframe"] }
+objc2-core-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
 
 # AVPlayer needs the main thread, so this test has its own main.
 [[test]]

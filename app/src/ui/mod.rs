@@ -6,6 +6,7 @@ pub mod keys;
 pub mod theme;
 
 mod activity;
+mod card;
 mod ideas;
 mod post;
 mod review;
@@ -146,6 +147,7 @@ impl App {
                 }
             });
         self.toasts(ctx);
+        card::show(ctx);
     }
 
     fn take(&mut self, reply: Reply) {
@@ -343,6 +345,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.ui(ctx);
     }
+
+    /// Clear, so the plan card's window can be translucent. The main window
+    /// paints its own background over the whole of itself.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
 }
 
 /// Opens `path` with the app macOS picks for it. A path, never an address.
@@ -360,7 +368,10 @@ pub fn run() -> ExitCode {
         viewport: ViewportBuilder::default()
             .with_title("mockingbird studio")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            // The GL surface of every window follows this one, and the
+            // plan card is translucent.
+            .with_transparent(card::wanted()),
         ..Default::default()
     };
     let opened = eframe::run_native(
