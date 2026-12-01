@@ -161,6 +161,105 @@ fn a_spent_quota_is_tried_again_once_a_minute() {
 }
 
 #[test]
+fn an_ended_broadcast_is_left_for_the_next_one() {
+    let w = world(|f| {
+        f.live_chat = Some("chat1".into());
+        f.chat_pages =
+            vec![json!({"items": [message("m1", "UCa", "rifat", "hi")], "nextPageToken": "p1"})];
+    });
+    let mut r = Reader::new(w.folder.path(), "main", 10);
+    let t = Instant::now();
+    r.step(t, true);
+    r.step(t, true);
+    assert_eq!(r.view()["count"], 1);
+
+    // The broadcast ends and another starts.
+    {
+        let mut f = w.fake.lock().unwrap();
+        f.live_chat = Some("chat2".into());
+        f.chat_pages =
+            vec![json!({"items": [message("n1", "UCb", "maya", "back")], "nextPageToken": "q1"})];
+    }
+    r.step(secs(t, 10), true);
+    let v = r.view();
+    assert_eq!(v["state"], "failed");
+    assert!(
+        v["error"].as_str().unwrap().contains("liveChatEnded"),
+        "{v}"
+    );
+    r.step(secs(t, 70), true);
+    r.step(secs(t, 70), true);
+    assert_eq!(r.view()["state"], "reading");
+    let calls = w.calls();
+    assert!(
+        calls[3].starts_with("GET /youtube/v3/liveBroadcasts"),
+        "{calls:?}"
+    );
+    assert!(calls[4].contains("liveChatId=chat2"), "{calls:?}");
+    assert!(!calls[4].contains("pageToken"), "{calls:?}");
+    let ids: Vec<String> = w
+        .lines()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(ids, ["m1", "n1"]);
+
+    // A chat that says it went offline is let go too, without an error.
+    w.fake.lock().unwrap().chat_pages =
+        vec![json!({"items": [], "offlineAt": "2026-12-05T15:00:00Z"})];
+    r.step(secs(t, 80), true);
+    assert_eq!(r.view()["state"], "waiting");
+    r.step(secs(t, 110), true);
+    assert!(
+        w.calls()
+            .last()
+            .unwrap()
+            .starts_with("GET /youtube/v3/liveBroadcasts")
+    );
+}
+
+#[test]
+fn two_live_broadcasts_are_said_and_neither_read() {
+    let w = world(|f| {
+        f.live_chat = Some("chat1".into());
+        f.two_broadcasts = true;
+    });
+    let mut r = Reader::new(w.folder.path(), "main", 10);
+    r.step(Instant::now(), true);
+    let v = r.view();
+    assert_eq!(v["state"], "failed");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("2 broadcasts are live on main"),
+        "{v}"
+    );
+    assert_eq!(w.calls().len(), 1);
+}
+
+#[test]
+fn a_half_written_line_is_cut_before_the_next() {
+    let w = world(|f| {
+        f.live_chat = Some("chat1".into());
+        f.chat_pages = vec![json!({"items": [message("m2", "UCb", "maya", "2")]})];
+    });
+    let file = w.folder.path().join("chat.jsonl");
+    let first = json!({"id": "m1", "author_id": "UCa", "author": "rifat", "text": "hi"});
+    std::fs::write(&file, format!("{first}\n{{\"id\": \"m")).unwrap();
+    let mut r = Reader::new(w.folder.path(), "main", 10);
+    assert_eq!(r.view()["count"], 1);
+    r.step(Instant::now(), true);
+    r.step(Instant::now(), true);
+    let ids: Vec<String> = w
+        .lines()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(ids, ["m1", "m2"]);
+}
+
+#[test]
 fn no_broadcast_is_asked_about_every_30_seconds() {
     let w = world(|_| {});
     let mut r = Reader::new(w.folder.path(), "main", 10);
@@ -230,7 +329,7 @@ fn chat_returns_the_messages_after_a_line() {
     ];
     cli(home.path(), &args);
     let none = cli(home.path(), &["chat", "--project", d]);
-    assert_eq!(none, json!({"count": 0, "messages": []}));
+    assert_eq!(none, json!({"last": 0, "messages": []}));
 
     let lines: String = ["a", "b", "c"]
         .iter()
@@ -244,7 +343,7 @@ fn chat_returns_the_messages_after_a_line() {
     // A line still being written is left out.
     std::fs::write(dir.join("chat.jsonl"), lines + "{\"id\": \"d").unwrap();
     let all = cli(home.path(), &["chat", "--project", d]);
-    assert_eq!(all["count"], 3);
+    assert_eq!(all["last"], 3);
     let after = cli(home.path(), &["chat", "--project", d, "--after", "1"]);
     let got: Vec<(u64, &str)> = after["messages"]
         .as_array()

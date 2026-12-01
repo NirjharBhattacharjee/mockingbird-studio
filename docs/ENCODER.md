@@ -703,7 +703,7 @@ arguments can change in the task that builds each one.
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
 | `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. |
 | `preview` | on | Starts or stops the encoder in its preview state. Refused while an upload or a render on the user's command is running. |
-| `chat` | project?, after? | Up to 100 recent messages from the stream's `chat.jsonl`, each with its line number; `after` gives those after that line. |
+| `chat` | project?, after? | Up to 100 recent messages from the stream's `chat.jsonl`, each with its line number, and `last`, the line to pass as `after` next time. |
 | `chat_show` | id?, project? | Puts one message on the stream until the next, or with no id takes it off. |
 | `poll_set` | project, polls | Replaces the planned polls, as `plan_set` does the plan. |
 | `poll_start` | id?, question?, options?, seconds? | Opens a planned poll, or a new one. |

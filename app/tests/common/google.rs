@@ -47,6 +47,8 @@ pub struct Fake {
     /// `liveChatMessages.list`'s answers, one per call; then empty pages.
     pub chat_pages: Vec<Value>,
     pub chat_quota: bool,
+    /// A second broadcast is live beside `live_chat`'s.
+    pub two_broadcasts: bool,
 }
 
 struct Request {
@@ -193,21 +195,25 @@ fn handle(s: TcpStream, fake: &Mutex<Fake>) {
         }
         ("GET", "/youtube/v3/liveBroadcasts") => {
             assert!(req.path.contains("broadcastStatus=active"), "{}", req.path);
-            let items: Vec<Value> = f
+            let mut items: Vec<Value> = f
                 .live_chat
                 .iter()
                 .map(|c| json!({"id": "b1", "snippet": {"liveChatId": c}}))
                 .collect();
+            if f.two_broadcasts {
+                items.push(json!({"id": "b2", "snippet": {"liveChatId": "other"}}));
+            }
             reply(&s, "200 OK", "", &json!({ "items": items }).to_string());
         }
         ("GET", "/youtube/v3/liveChat/messages") => {
-            let chat = f.live_chat.clone().unwrap();
-            assert!(
-                req.path.contains(&format!("liveChatId={chat}")),
-                "{}",
-                req.path
-            );
-            if f.chat_quota {
+            let current = f
+                .live_chat
+                .as_ref()
+                .is_some_and(|c| req.path.contains(&format!("liveChatId={c}&")));
+            if !current {
+                let e = json!({"error": {"code": 403, "message": "The live chat is no longer live.", "errors": [{"reason": "liveChatEnded"}]}});
+                reply(&s, "403 Forbidden", "", &e.to_string());
+            } else if f.chat_quota {
                 let e = json!({"error": {"code": 403, "message": "The request cannot be completed because you have exceeded your quota.", "errors": [{"reason": "quotaExceeded"}]}});
                 reply(&s, "403 Forbidden", "", &e.to_string());
             } else if f.chat_pages.is_empty() {

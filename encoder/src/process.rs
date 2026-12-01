@@ -444,8 +444,11 @@ fn serve() -> Result<(), String> {
         }
     }
 
-    // Nothing more is asked of Google once the stream stops.
-    let chat_left = chat.map_or(Value::Null, Chat::finish);
+    // Nothing more is asked of Google once the stream stops. Its thread is
+    // waited for last, so a call under way never holds up the recording.
+    if let Some(c) = &chat {
+        c.stop();
+    }
     if let Some((_, pipeline)) = &mut feed {
         autoreleasepool(|_| pipeline.finish())?;
         if let Some(r) = &mut recording {
@@ -474,7 +477,7 @@ fn serve() -> Result<(), String> {
         &system,
         recording_view(&recording, &record_error, &into),
     );
-    s["chat"] = chat_left;
+    s["chat"] = chat.map_or(Value::Null, Chat::finish);
     encoder::write_status(s)
 }
 

@@ -92,9 +92,25 @@ impl Reader {
     /// Picks up `chat.jsonl` where an earlier reader left it.
     pub fn new(folder: &Path, label: &str, poll_seconds: u64) -> Reader {
         let file = folder.join(FILE);
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        // A line an earlier reader left half written goes, so the next
+        // starts on a line of its own.
+        let whole = text.rfind('\n').map_or(0, |i| i + 1);
+        if whole < text.len() {
+            let cut = OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|f| f.set_len(whole as u64));
+            if let Err(e) = cut {
+                eprintln!(
+                    "encoder: can't cut the half line off {}: {e}",
+                    file.display()
+                );
+            }
+        }
         let mut seen = HashSet::new();
         let mut count = 0;
-        for line in fs::read_to_string(&file).unwrap_or_default().lines() {
+        for line in text[..whole].lines() {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 count += 1;
                 if let Some(id) = v["id"].as_str() {
@@ -129,8 +145,7 @@ impl Reader {
             if self.state != "stopped" {
                 self.state = "stopped";
                 self.error = None;
-                self.chat_id = None;
-                self.page = None;
+                self.forget();
                 self.next = None;
             }
             return;
@@ -157,15 +172,26 @@ impl Reader {
                     ("broadcastType", "all"),
                 ];
                 let v = self.get("/youtube/v3/liveBroadcasts", &query)?;
-                let found = v["items"]
+                let found: Vec<&str> = v["items"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find_map(|b| b["snippet"]["liveChatId"].as_str());
-                let Some(id) = found else {
-                    self.state = "waiting";
-                    self.error = None;
-                    return Ok(NO_BROADCAST);
+                    .filter_map(|b| b["snippet"]["liveChatId"].as_str())
+                    .collect();
+                let id = match found[..] {
+                    [] => {
+                        self.state = "waiting";
+                        self.error = None;
+                        return Ok(NO_BROADCAST);
+                    }
+                    [id] => id,
+                    _ => {
+                        return Err(format!(
+                            "{} broadcasts are live on {}, so Studio can't tell whose chat to read. End the others",
+                            found.len(),
+                            self.label
+                        ));
+                    }
                 };
                 self.chat_id = Some(id.to_string());
                 // The next call reads it, on this step's clock.
@@ -181,8 +207,24 @@ impl Reader {
         if let Some(p) = &page {
             query.push(("pageToken", p));
         }
-        let v = self.get("/youtube/v3/liveChat/messages", &query)?;
+        let v = match self.get("/youtube/v3/liveChat/messages", &query) {
+            Ok(v) => v,
+            Err(e) => {
+                // Ended, gone or refused: the next try looks for the
+                // broadcast again. A spent quota keeps the chat it has.
+                if !e.contains("quotaExceeded") && !e.contains("rateLimitExceeded") {
+                    self.forget();
+                }
+                return Err(e);
+            }
+        };
         self.keep(&v)?;
+        if v["offlineAt"].is_string() {
+            self.forget();
+            self.state = "waiting";
+            self.error = None;
+            return Ok(NO_BROADCAST);
+        }
         if let Some(p) = v["nextPageToken"].as_str() {
             self.page = Some(p.to_string());
         }
@@ -190,6 +232,12 @@ impl Reader {
         self.error = None;
         let asked = Duration::from_millis(v["pollingIntervalMillis"].as_u64().unwrap_or(0));
         Ok(asked.max(self.floor))
+    }
+
+    /// Forgets the broadcast's chat, so the next call finds the broadcast.
+    fn forget(&mut self) {
+        self.chat_id = None;
+        self.page = None;
     }
 
     /// Appends the messages not seen before to `chat.jsonl`, in Google's order.
@@ -257,9 +305,15 @@ impl Reader {
                 .map_err(|e| format!("can't reach YouTube: {e}"))?;
             let status = resp.status().as_u16();
             let body = resp.body_mut().read_to_string().unwrap_or_default();
-            if status == 401 && !refreshed {
+            if status == 401 {
                 self.token = None;
-                continue;
+                if !refreshed {
+                    continue;
+                }
+                return Err(format!(
+                    "Google turned down {}'s sign-in (401). Sign in again with youtube_connect and chat",
+                    self.label
+                ));
             }
             if (200..300).contains(&status) {
                 return serde_json::from_str(&body)
@@ -331,9 +385,15 @@ impl Chat {
         self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Tells the reader to stop; it asks Google nothing more once any call
+    /// under way ends. Doesn't wait.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     /// Stops the reader and waits for its last call to Google to end.
     pub fn finish(mut self) -> Value {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -346,7 +406,8 @@ impl Chat {
 }
 
 /// `chat`: the stream's recent messages from `chat.jsonl`, each with `n`,
-/// its line. `after` gives only those after line `after`.
+/// its line, and `last`, the last line's number, to pass as `after` next
+/// time. `after` gives only those after line `after`.
 pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
     let dir = live::project(a)?;
     let path = dir.join(FILE);
@@ -372,5 +433,6 @@ pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
         .cloned()
         .collect();
     let recent = newer[newer.len().saturating_sub(RECENT)..].to_vec();
-    Ok(json!({"count": all.len(), "messages": recent}))
+    let last = all.last().map_or(0, |m| m["n"].as_u64().unwrap_or(0));
+    Ok(json!({"last": last, "messages": recent}))
 }
