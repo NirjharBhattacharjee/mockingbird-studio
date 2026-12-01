@@ -969,10 +969,21 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
             let named = a.opt("recording");
             if let Some(r) = &named {
                 a_file(r)?;
+                if !crate::recordings::files(&read(&dir)?)?.is_empty() {
+                    return Err("recording: this stream was recorded in several files, listed in [[recording]]; stream_end takes them from there, so leave recording out".into());
+                }
             }
             // Stopped, or dead: its file as it stands either way.
-            let last = crate::encoder::end();
-            crate::recordings::ended(&dir, &last)?;
+            let mut last = crate::encoder::end();
+            // The stream ends all the same: a stream is never left live on
+            // a note it couldn't write.
+            if let Err(e) = crate::recordings::ended(&dir, &last) {
+                let note = format!("can't note where the last file ended: {e}");
+                last["warning"] = json!(match last["warning"].as_str() {
+                    Some(w) => format!("{w}; {note}"),
+                    None => note,
+                });
+            }
             encoder = Some(last);
             if live.record_zero.is_none()
                 && let Some(zero) = crate::encoder::record_zero(&dir)

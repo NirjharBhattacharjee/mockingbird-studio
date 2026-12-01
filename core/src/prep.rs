@@ -78,6 +78,21 @@ pub fn cut(at: f64, minutes: u64, pad: f64, length: Option<f64>, stopped: Option
     }
 }
 
+/// A short cut's label: how far into the marker the recording began again
+/// and why it had stopped, and how long before the marker it stopped and
+/// why, whichever apply.
+fn short_label(began: Option<(f64, String)>, ended: Option<(f64, String)>) -> String {
+    let parts: Vec<String> =
+        began
+            .map(|(s, why)| format!("the recording began again {s:.0} s into the marker ({why})"))
+            .into_iter()
+            .chain(ended.map(|(s, why)| {
+                format!("the recording stopped {s:.0} s before the marker ({why})")
+            }))
+            .collect();
+    format!("marked, short: {}", parts.join(", and "))
+}
+
 /// Seconds into the recording of a clock time: after its zero, else the
 /// stream's start. With several files, the first file's zero.
 pub(crate) fn into_recording(at: jiff::Timestamp, live: &Live) -> f64 {
@@ -377,36 +392,30 @@ fn prep(dir: &Path) -> Result<Value> {
     for m in &markers {
         let name = format!("{:02}", m.id);
         let at = position(m, &live);
-        // The file that holds it, where it sits in that file, the cut, and
-        // why a short cut is short or a marker isn't cut.
-        let (i, at, c, why, began_late) = if several.is_empty() {
+        // The file that holds it, where it sits in that file, the cut, why
+        // the file before it stopped when the stretch began in the gap, and
+        // why this file stopped when the stretch runs past its end.
+        let (i, at, c, late, ended) = if several.is_empty() {
             let c = cut(at, m.minutes, pad, probed[0].0, stopped);
-            (0, at, c, why.clone(), false)
+            (0, at, c, None, Some(why.clone()))
         } else if spans.is_empty() {
-            (0, at, Cut::Outside, why.clone(), false)
+            (0, at, Cut::Outside, None, Some(why.clone()))
         } else {
             let p = crate::recordings::place(&spans, at, m.minutes, pad);
             let i = p.file;
-            let late = p.began_late && !p.ended_early && !matches!(p.cut, Cut::After);
-            let why = recs[if late { i - 1 } else { i }].3.clone();
-            (i, at - spans[i].0, p.cut, why, late)
+            let late =
+                (p.began_late && !matches!(p.cut, Cut::After)).then(|| recs[i - 1].3.clone());
+            let ended = (late.is_none() || p.ended_early).then(|| recs[i].3.clone());
+            (i, at - spans[i].0, p.cut, late, ended)
         };
+        let why = ended.clone().unwrap_or_default();
         let gap = i + 1 < recs.len();
         let (s, label) = match c {
             Cut::Whole(s) => (s, "marked".to_string()),
-            Cut::Short(s) if began_late => {
-                let lost = s.mark_from - (at - (m.minutes * 60) as f64);
-                let label = format!(
-                    "marked, short: the recording began again {lost:.0} s into the marker ({why})"
-                );
-                (s, label)
-            }
             Cut::Short(s) => {
-                let lost = at - s.mark_to;
-                let label = format!(
-                    "marked, short: the recording stopped {lost:.0} s before the marker ({why})"
-                );
-                (s, label)
+                let began = late.map(|w| (s.mark_from - (at - (m.minutes * 60) as f64), w));
+                let ended = ended.map(|w| (at - s.mark_to, w));
+                (s, short_label(began, ended))
             }
             Cut::After => {
                 let reason = if gap {
@@ -525,6 +534,25 @@ mod tests {
             mark_from,
             mark_to,
         })
+    }
+
+    /// Gateway's review of #193: a marker that began in the gap and runs
+    /// past a short second file says both.
+    #[test]
+    fn a_short_label_says_each_end_that_was_lost() {
+        let w = |s: &str| s.to_string();
+        assert_eq!(
+            short_label(Some((20.0, w("killed"))), Some((5.0, w("disk full")))),
+            "marked, short: the recording began again 20 s into the marker (killed), and the recording stopped 5 s before the marker (disk full)"
+        );
+        assert_eq!(
+            short_label(None, Some((5.0, w("disk full")))),
+            "marked, short: the recording stopped 5 s before the marker (disk full)"
+        );
+        assert_eq!(
+            short_label(Some((20.0, w("killed"))), None),
+            "marked, short: the recording began again 20 s into the marker (killed)"
+        );
     }
 
     #[test]

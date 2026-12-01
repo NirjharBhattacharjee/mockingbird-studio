@@ -494,7 +494,12 @@ leaves everything up to the last few seconds playable.
   stretch that crosses the gap is cut from what that file has, with a
   segment that says it's short. A marker made while no encoder ran gets a
   reason in place of a cut. A stream recorded in one file has no
-  `[[recording]]`.
+  `[[recording]]`. One restart runs at a time: a second waits, then finds
+  the encoder running and is refused. An encoder that's still running is
+  never started again, even when its recording stopped early (a full
+  disk): that stream records nothing more until `stream_end`. With
+  several files, `stream_end` takes them from `[[recording]]` and refuses
+  a `recording` argument.
 
 ### Send
 

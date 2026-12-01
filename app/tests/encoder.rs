@@ -834,7 +834,8 @@ fn a_dead_encoder_is_reported_and_the_stream_still_ends() {
 /// Issue #153: stream_start on a stream whose encoder died starts it again.
 /// `[[recording]]` lists both files, the first ended where the dead
 /// encoder last said, with why; stream_end ends the second. A second start
-/// while the encoder runs is refused.
+/// while the encoder runs is refused, and so is the second of two restarts
+/// at once.
 #[test]
 fn a_dead_encoder_starts_again_and_both_files_are_listed() {
     let (home, d) = studio_stream("restart", "");
@@ -848,7 +849,16 @@ fn a_dead_encoder_starts_again_and_both_files_are_listed() {
     signal("-KILL", first);
     wait_for("the encoder to die", 5, || lock_free(&home));
 
-    let v = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap();
+    // Two restarts at once: one starts it, the other waits and is refused.
+    let both: Vec<Result<Value, String>> = std::thread::scope(|t| {
+        let start = || cli_env(&home, &["stream-start", "--project", &d], &env);
+        let (a, b) = (t.spawn(start), t.spawn(start));
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    let refused: Vec<&String> = both.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(refused.len(), 1, "{both:?}");
+    assert!(refused[0].contains("already live"), "{both:?}");
+    let v = both.into_iter().find_map(Result::ok).unwrap();
     assert_eq!(v["restarted"], true, "{v}");
     assert_eq!(v["encoder"]["state"], "live", "{v}");
     assert_ne!(v["encoder"]["pid"].as_u64().unwrap(), first, "{v}");

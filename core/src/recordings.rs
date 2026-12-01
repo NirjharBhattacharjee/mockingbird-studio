@@ -69,9 +69,11 @@ fn begun(s: &Value, dir: &Path) -> Recording {
 /// the status's own time. Left alone when the status is of another file.
 fn close(file: &mut Recording, s: &Value, dir: &Path) {
     let r = encoder::recording_of(s, dir);
-    if r.is_null() || r["path"].as_str() != file.path.as_deref() {
+    let path = r["path"].as_str();
+    if r.is_null() || file.path.is_some() && path != file.path.as_deref() {
         return;
     }
+    file.path = file.path.take().or(path.map(str::to_string));
     file.start = file.start.or(time(&r["record_zero"]));
     let stopped = &r["stopped"];
     let length = r["seconds"].as_f64().map(SignedDuration::from_secs_f64);
@@ -106,9 +108,31 @@ pub(crate) fn ended(dir: &Path, s: &Value) -> Result<()> {
 /// `stream_start` on a stream that's live on Studio's encoder: starts the
 /// encoder again when it has stopped, recording into the next file. The
 /// file before is ended where the encoder last said, and both are listed.
+/// One restart at a time: a second waits for the first, then finds the
+/// encoder running and is refused.
 pub(crate) fn restart(dir: &Path, via: Via) -> Result<Value> {
-    if encoder::status()["state"] == "live" {
+    let lock = encoder::dir().join("restart");
+    std::fs::create_dir_all(encoder::dir())
+        .map_err(|e| format!("can't make {}: {e}", encoder::dir().display()))?;
+    store::locked(&lock, || restart_now(dir, via))
+}
+
+fn restart_now(dir: &Path, via: Via) -> Result<Value> {
+    let s = encoder::status();
+    // A recording that stopped early, its encoder still running, isn't
+    // started again: the encoder is live, and a second would kill it.
+    if s["state"] == "live" && !encoder::recording_of(&s, dir)["stopped"].is_null() {
+        return Err("this stream's recording stopped while its encoder runs on; it isn't started again mid-stream, so nothing more is recorded until stream_end".into());
+    }
+    if s["state"] == "live" {
         return Err("this stream is already live, and its encoder is running".into());
+    }
+    // Only a dead or hung encoder is started again, never one starting.
+    if let Some(pid) = encoder::busy().filter(|_| s["state"] != "failed") {
+        return Err(format!(
+            "the encoder is {} (pid {pid}); wait until it's live or has failed",
+            s["state"].as_str().unwrap_or("starting")
+        ));
     }
     // A hung encoder is stopped; a dead one is left as it is.
     let last = encoder::end();
@@ -129,7 +153,11 @@ pub(crate) fn restart(dir: &Path, via: Via) -> Result<Value> {
         }
         live::put_list(p, "recording", &list)
     })?;
-    encoder::start(true)?;
+    // A refused start, said as a refused restart.
+    encoder::start(true).map_err(|e| {
+        let e = e.strip_prefix("no preview now: ").unwrap_or(&e);
+        format!("{e}; the stream stays live")
+    })?;
     let s = match encoder::record(dir, crate::chat::plan(dir, via)) {
         Ok(s) => s,
         Err(e) => {

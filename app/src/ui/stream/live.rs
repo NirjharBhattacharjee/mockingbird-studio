@@ -100,16 +100,22 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     if let Some(w) = warning {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
-    // The encoder died: the stream stays live, and it can start again into
-    // a second file.
-    if studio && enc["state"] == "failed" {
+    // The encoder stopped (died, or a restart that failed left it
+    // stopped): the stream stays live, and it can start again into a
+    // second file. One restart at a time.
+    let down = enc["state"]
+        .as_str()
+        .is_some_and(|st| !matches!(st, "live" | "starting"));
+    if studio && down {
         let why = enc["error"].as_str().unwrap_or("it stopped");
         let line =
             format!("The encoder stopped: {why}. Nothing is recorded until it starts again.");
         ui.add(Label::new(RichText::new(line).color(theme::LIVE)).wrap());
         ui.horizontal(|ui| {
-            if ui.button("Start the encoder again").clicked() {
+            let again = Button::new("Start the encoder again");
+            if ui.add_enabled(!s.restarting, again).clicked() {
                 s.restart_error = None;
+                s.restarting = true;
                 b.send("stream_start", json!({"project": project}), "restart");
             }
             if let Some(e) = &s.restart_error {

@@ -925,13 +925,14 @@ fn dead_encoder(name: &str, args: &Value) -> Result<Value, String> {
         v["encoder"] = if RESTARTED.load(SeqCst) {
             json!({"state": "live", "error": null, "recording": {"path": "/tmp/recording-2.mov"}})
         } else {
-            json!({"state": "failed", "error": "the encoder stopped without saying why", "log": "x"})
+            // A restart that failed leaves it stopped, not failed.
+            json!({"state": "stopped", "error": "the encoder stopped without saying why"})
         };
     }
     Ok(v)
 }
 
-/// Issue #153: a dead encoder is said on the Live page in red, with a
+/// Issue #153: a stopped encoder is said on the Live page in red, with a
 /// button that starts it again through stream_start; the stream stays live.
 #[test]
 fn a_dead_encoder_is_offered_a_restart() {
