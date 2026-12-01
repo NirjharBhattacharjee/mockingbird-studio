@@ -15,6 +15,7 @@ use studio_core::platform::Layout;
 
 use crate::compose::{Compositor, scale};
 use crate::encode::Encoder;
+use crate::popups::{self, Drawn};
 
 /// Preview pictures are this wide.
 pub const PREVIEW_WIDTH: usize = 640;
@@ -61,6 +62,8 @@ pub struct Pipeline {
     compositor: Compositor,
     pub encoders: Vec<Encoder>,
     drawing: Option<Drawing>,
+    /// Per layout and source: the chat pop-ups up, if any.
+    chat: Vec<Vec<Option<Retained<CIImage>>>>,
 }
 
 impl Pipeline {
@@ -79,13 +82,40 @@ impl Pipeline {
             compositor: Compositor::new(),
             encoders,
             drawing: None,
+            chat: vec![],
         })
     }
 
     /// Draws every layout once and waits, encoding nothing: Core Image
     /// compiles its kernels on the first draw, before the clock starts.
-    pub fn warm(&self, screen: &CIImage, camera: Option<&CIImage>) -> Result<(), String> {
-        self.start(0, screen, camera, true).map(drop)
+    /// With empty pop-ups and without, so the first chat message costs no
+    /// frame either.
+    pub fn warm(&mut self, screen: &CIImage, camera: Option<&CIImage>) -> Result<(), String> {
+        let empty = |l: &Layout| {
+            l.source
+                .iter()
+                .map(|s| (s.kind == "chat").then(|| vec![0; (s.w * s.h * 4) as usize]))
+                .collect()
+        };
+        self.set_chat(self.layouts.iter().map(empty).collect());
+        self.start(0, screen, camera, true)?.wait()?;
+        self.set_chat(vec![]);
+        self.start(0, screen, camera, true)?.wait()
+    }
+
+    /// The chat pop-ups on every frame from the next on.
+    pub fn set_chat(&mut self, drawn: Drawn) {
+        self.chat = drawn
+            .into_iter()
+            .zip(&self.layouts)
+            .map(|(pictures, l)| {
+                pictures
+                    .into_iter()
+                    .zip(&l.source)
+                    .map(|(rgba, s)| popups::image(rgba?, s.w as usize, s.h as usize))
+                    .collect()
+            })
+            .collect();
     }
 
     fn start(
@@ -101,10 +131,11 @@ impl Pipeline {
             buffers: vec![],
             pictures: vec![],
         };
-        for (layout, encoder) in self.layouts.iter().zip(&self.encoders) {
+        for (i, (layout, encoder)) in self.layouts.iter().zip(&self.encoders).enumerate() {
+            let chat = self.chat.get(i).map_or(&[][..], Vec::as_slice);
             let image = self
                 .compositor
-                .compose(layout, screen, camera, self.fit_screen);
+                .compose(layout, screen, camera, chat, self.fit_screen);
             let (lw, lh) = (layout.width as usize, layout.height as usize);
             let buffer = encoder.buffer()?;
             let into = unsafe {
@@ -237,6 +268,70 @@ mod tests {
                 image::ExtendedColorType::Rgb8,
             )
             .unwrap();
+            eprintln!("wrote {}", path.display());
+        }
+    }
+
+    /// Pop-ups show on both layouts' frames: inside the chat rectangle,
+    /// nothing outside it changes, the Bangla one lowest. The pictures go
+    /// to `$LAYOUT_PICTURES`, or the temp folder, for the pull request.
+    #[test]
+    #[ignore]
+    fn pop_ups_show_in_both_layouts_chat_rectangles() {
+        let c = config(
+            "[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://a/b\"\nlayout = \"vertical\"\n",
+        );
+        let mut p = Pipeline::new(platform::in_use(&c).unwrap(), false).unwrap();
+        let source = TestSource::new();
+        let msg = |id: &str, text: &str| {
+            popups::Message::of(&serde_json::json!({"id": id, "author": "rifat", "text": text}))
+                .unwrap()
+        };
+        let shown = [
+            msg("a", "this is so good 🎉🔥 can you share the repo? 👀"),
+            msg("b", "ভাই এটা কিভাবে করলেন? স্ক্রিপ্ট আর ক্ষমতা দুটোই দেখান"),
+        ];
+        let mut draw = |chat: Drawn| -> Vec<Picture> {
+            p.set_chat(chat);
+            autoreleasepool(|_| {
+                let f = source.frame(0);
+                p.frame(0, &f, Some(&f), true).unwrap();
+            });
+            p.finish().unwrap().unwrap().1
+        };
+        let layouts = platform::in_use(&c).unwrap();
+        let before = draw(vec![]);
+        let after = draw(popups::draw(&shown, &layouts));
+        let dir = std::env::var("LAYOUT_PICTURES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        for ((l, a), b) in layouts.iter().zip(&before).zip(&after) {
+            let s = l.source.iter().find(|s| s.kind == "chat").unwrap();
+            let k = PREVIEW_WIDTH as f64 / l.width as f64;
+            let (x, y) = (s.x as f64 * k, s.y as f64 * k);
+            let (r, bottom) = (x + s.w as f64 * k, y + s.h as f64 * k);
+            let (mut inside, mut lowest) = (0, 0);
+            for (i, (p, q)) in a.rgba.chunks(4).zip(b.rgba.chunks(4)).enumerate() {
+                if (0..3).all(|c| p[c].abs_diff(q[c]) < 12) {
+                    continue;
+                }
+                let (px, py) = ((i % a.width) as f64, (i / a.width) as f64);
+                // A pixel either side for the preview's scaling.
+                assert!(
+                    px >= x - 1.0 && px <= r + 1.0 && py >= y - 1.0 && py <= bottom + 1.0,
+                    "{}: changed at {px},{py}",
+                    l.name
+                );
+                inside += 1;
+                lowest = lowest.max(py as i64);
+            }
+            assert!(inside > 2000, "{}: {inside} pixels changed", l.name);
+            // Stacked up from the rectangle's bottom.
+            assert!((lowest - bottom as i64).abs() < 4, "{}: {lowest}", l.name);
+            let rgb: Vec<u8> = b.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let path = dir.join(format!("chat-{}.jpg", l.name));
+            let (w, h) = (b.width as u32, b.height as u32);
+            image::save_buffer(&path, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
             eprintln!("wrote {}", path.display());
         }
     }

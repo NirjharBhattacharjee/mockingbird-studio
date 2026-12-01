@@ -573,6 +573,66 @@ fn thirty_seconds_of_the_test_source_make_a_recording() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// The mean grey of the horizontal layout's chat rectangle, bottom third,
+/// where a lone pop-up sits, in the frame `t` seconds into `file`.
+fn chat_grey(file: &Path, t: f64) -> f64 {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &t.to_string(), "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", "crop=200:40:32:1000"])
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    out.stdout.iter().map(|b| f64::from(*b)).sum::<f64>() / out.stdout.len() as f64
+}
+
+/// Issue #159: a message that arrives while recording pops up in the
+/// recording's chat rectangle for its seconds; one there before the start,
+/// and one with a hidden word, don't. Needs the GPU, VideoToolbox and
+/// ffmpeg.
+#[test]
+#[ignore]
+fn chat_pops_up_in_the_recording() {
+    let home = home("popups");
+    let _cleanup = Cleanup(home.clone());
+    let config = home.join("config.toml");
+    let was = fs::read_to_string(&config).unwrap_or_default();
+    fs::write(
+        &config,
+        format!("{was}\n[chat]\nseconds = 4\nhide = [\"spam\"]\n"),
+    )
+    .unwrap();
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let line = |id: &str, text: &str| {
+        format!("{{\"id\":\"{id}\",\"author\":\"rifat\",\"text\":\"{text}\"}}\n")
+    };
+    let mut chat = line("old", "before the start");
+    fs::write(folder.join("chat.jsonl"), &chat).unwrap();
+    record_test_source(&home, 4.0, &[]);
+    let recorded = || status(&home)["recording"]["seconds"].as_f64().unwrap();
+    let mut add = |id: &str, text: &str| {
+        chat.push_str(&line(id, text));
+        fs::write(folder.join("chat.jsonl"), &chat).unwrap();
+    };
+    add("bad", "buy SPAMcoin now, buy it now");
+    wait_for("the hidden one to be passed over", 10, || recorded() >= 7.0);
+    add("new", "ভাই এটা কিভাবে করলেন, স্ক্রিপ্ট দেখান");
+    wait_for("the pop-up to come and go", 20, || recorded() >= 14.0);
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 15, || lock_free(&home));
+
+    let file = folder.join("recording.mov");
+    let grey: Vec<f64> = (0..13).map(|t| chat_grey(&file, f64::from(t))).collect();
+    eprintln!("the chat rectangle's grey, a second at a time: {grey:.0?}");
+    let clear = grey[0];
+    let up: Vec<usize> = (0..13).filter(|&t| grey[t] < clear * 0.75).collect();
+    assert!(!up.is_empty() && up.len() <= 5, "up at {up:?}: {grey:?}");
+    assert!(up[0] >= 7, "up before it arrived, at {up:?}: {grey:?}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 /// Issue #147: an encoder killed mid-recording leaves a file that plays to
 /// within 5 seconds of the kill. Needs the GPU and VideoToolbox.
 #[test]

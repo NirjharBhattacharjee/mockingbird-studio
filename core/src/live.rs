@@ -1320,12 +1320,7 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
         "upload_mbps": live
             .and_then(|l| l.get("upload_mbps"))
             .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64))),
-        "popups": config
-            .rest
-            .get("chat")
-            .and_then(|c| c.get("popups"))
-            .and_then(|p| p.as_str())
-            .unwrap_or("all"),
+        "popups": crate::chat::Popups::of(&config).show,
         "error": error,
     });
     match crate::render::RenderBackend::from_config() {

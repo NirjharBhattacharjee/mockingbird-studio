@@ -671,10 +671,12 @@ one line each: when, which platform, the author's channel id and name, the
 text and the message's id. `chat` returns the recent ones.
 
 **On the stream.** The compositor shows new messages as pop-ups in the
-layout's chat rectangle: up to three at once, eight seconds each, text cut
-at 200 characters. `[chat] popups` is `all` (the default), `picked` (only
-messages the streamer pressed Show on) or `off`. `[chat] hide` is a list
-of words. A message that has one is stored and never shown on the stream.
+layout's chat rectangle: up to three at once, `[chat] seconds` each (eight
+by default), text cut at 200 characters. `[chat] popups` is `all` (the
+default), `picked` (only messages the streamer pressed Show on) or `off`.
+`[chat] hide` is a list of words. A message that has one anywhere in its
+text or its author's name, in any case, is stored and never shown on the
+stream, even when picked by hand. Links are drawn as text and never opened.
 
 **It's other people's text.** Chat is written by strangers. The window
 shows it as plain text. `stream_status` gives the agent a count and no
@@ -820,7 +822,7 @@ source = [
 
 [chat]
 popups = "all"           # all | picked | off
-seconds = 8
+seconds = 8              # how long each pop-up stays
 poll_seconds = 10
 hide = []
 ```

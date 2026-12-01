@@ -44,14 +44,16 @@ impl Compositor {
 
     /// `layout`'s frame: each source in its rectangle, fitted or filled, in
     /// the list's order, as a recipe: nothing is drawn until it's rendered.
-    /// The camera is left out when there's none; chat and polls are drawn
-    /// with M12-3 and M13-2. With `fit_screen`, as for a window, the screen
-    /// is fitted, never cropped.
+    /// The camera is left out when there's none. `chat` has a picture of
+    /// the pop-ups at its size for each chat source with any up, by the
+    /// source's place in the list; polls are drawn with M13-2. With
+    /// `fit_screen`, as for a window, the screen is fitted, never cropped.
     pub fn compose(
         &self,
         layout: &Layout,
         screen: &CIImage,
         camera: Option<&CIImage>,
+        chat: &[Option<Retained<CIImage>>],
         fit_screen: bool,
     ) -> Retained<CIImage> {
         let (width, height) = (layout.width as f64, layout.height as f64);
@@ -59,11 +61,15 @@ impl Compositor {
         let mut frame = unsafe {
             CIImage::imageWithColor(&CIColor::blackColor()).imageByCroppingToRect(canvas)
         };
-        for s in &layout.source {
+        for (i, s) in layout.source.iter().enumerate() {
             let (source, fit) = match s.kind.as_str() {
                 "screen" => (screen, s.fit || fit_screen),
                 "camera" => match camera {
                     Some(c) => (c, s.fit),
+                    None => continue,
+                },
+                "chat" => match chat.get(i).and_then(Option::as_deref) {
+                    Some(c) => (c, true),
                     None => continue,
                 },
                 _ => continue,

@@ -75,6 +75,73 @@ fn poll_seconds() -> u64 {
         .map_or(POLL_SECONDS, |s| s.max(1) as u64)
 }
 
+/// `[chat]`'s pop-ups on the stream: `popups` (`all`, `picked` or `off`),
+/// the `seconds` each stays up and the `hide` words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Popups {
+    pub show: String,
+    pub seconds: f64,
+    pub hide: Vec<String>,
+}
+
+impl Popups {
+    /// From `config.toml`: all, 8 seconds and no words where it's left out
+    /// or isn't one of those.
+    pub fn of(c: &store::Config) -> Popups {
+        let chat = c.rest.get("chat");
+        let get = |k: &str| chat.and_then(|t| t.get(k));
+        let show = get("popups")
+            .and_then(|v| v.as_str())
+            .filter(|s| ["picked", "off"].contains(s))
+            .unwrap_or("all");
+        let seconds = get("seconds")
+            .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64)))
+            .filter(|s| *s > 0.0)
+            .unwrap_or(8.0);
+        let hide = get("hide")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str())
+            .map(fold)
+            .filter(|w| !w.is_empty())
+            .collect();
+        Popups {
+            show: show.into(),
+            seconds,
+            hide,
+        }
+    }
+
+    /// Whether a message's text or its author's name has a hide word in it,
+    /// in any case and anywhere, so `spam` hides `Spammer` too: a word
+    /// hidden by mistake costs a pop-up, one shown by mistake is on the
+    /// stream.
+    pub fn hides(&self, text: &str, author: &str) -> bool {
+        let (text, author) = (fold(text), fold(author));
+        self.hide
+            .iter()
+            .any(|w| text.contains(w.as_str()) || author.contains(w.as_str()))
+    }
+}
+
+/// Text as hide words are matched: lowercase, each run of spaces one
+/// space, without the invisible joiners and spaces, and Bangla's ড়, ঢ়
+/// and য় as a letter and a dot, since a keyboard may type them either way.
+fn fold(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}' => {}
+            '\u{9dc}' => out.push_str("\u{9a1}\u{9bc}"),
+            '\u{9dd}' => out.push_str("\u{9a2}\u{9bc}"),
+            '\u{9df}' => out.push_str("\u{9af}\u{9bc}"),
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One stream's chat, read as one channel.
 pub struct Reader {
     label: String,
@@ -453,7 +520,7 @@ pub(crate) fn chat(a: &Args, _: Via) -> Result<Value> {
 }
 
 /// `chat_show`: tells the encoder to put the message `id` up until the
-/// next, or with no id to take it down. The encoder draws it (M12-3).
+/// next, or with no id to take it down. The encoder draws it.
 pub(crate) fn chat_show(a: &Args, _: Via) -> Result<Value> {
     let dir = live::project(a)?;
     if crate::encoder::running().is_none() {
@@ -462,12 +529,23 @@ pub(crate) fn chat_show(a: &Args, _: Via) -> Result<Value> {
     let id = a.opt("id").filter(|i| !i.is_empty());
     if let Some(id) = &id {
         let text = fs::read_to_string(dir.join(FILE)).unwrap_or_default();
-        let known = text
+        let Some(m) = text
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .any(|m| m["id"] == id.as_str());
-        if !known {
+            .find(|m| m["id"] == id.as_str())
+        else {
             return Err(format!("no chat message {id:?} in this stream"));
+        };
+        // The encoder checks again: config.toml may change before it draws.
+        let popups = Popups::of(&store::read_config()?);
+        if popups.show == "off" {
+            return Err("[chat] popups is off, so nothing is shown on the stream".into());
+        }
+        let word = |k: &str| m[k].as_str().unwrap_or_default();
+        if popups.hides(word("text"), word("author")) {
+            return Err(format!(
+                "{id:?} has a word from [chat] hide, so it's never shown on the stream"
+            ));
         }
     }
     crate::encoder::command_with("chat_show", json!({ "id": id }))?;
@@ -497,5 +575,28 @@ mod tests {
         assert!(began.elapsed() < FINISH * 2, "{:?}", began.elapsed());
         assert_eq!(v["state"], "stopped", "{v}");
         assert_eq!(v["count"], 3, "{v}");
+    }
+
+    #[test]
+    fn popups_read_from_the_chat_table() {
+        let c = |t: &str| toml::from_str::<store::Config>(t).unwrap();
+        let p = Popups::of(&c(""));
+        assert_eq!((p.show.as_str(), p.seconds, p.hide.len()), ("all", 8.0, 0));
+        let p = Popups::of(&c(
+            "[chat]\npopups = \"picked\"\nseconds = 5\nhide = [\" Spam \", \"\", \"গালি\", 3]\n",
+        ));
+        assert_eq!((p.show.as_str(), p.seconds), ("picked", 5.0));
+        assert_eq!(p.hide, ["spam", "গালি"]);
+        assert!(p.hides("buy SPAMCOIN now", ""));
+        assert!(p.hides("এটা গালি না", ""));
+        assert!(p.hides("hello", "SpamBot"));
+        assert!(!p.hides("hello", "rifat"));
+        // An invisible space in the word, and য় typed either way.
+        assert!(p.hides("s\u{200b}pam", ""));
+        let p = Popups::of(&c("[chat]\nhide = [\"ভ\u{9df}\", \"buy now\"]\n"));
+        assert!(p.hides("ভ\u{9af}\u{9bc}", "") && p.hides("Buy \n now", ""));
+        // Anything else is the default.
+        let p = Popups::of(&c("[chat]\npopups = \"some\"\nseconds = -1\n"));
+        assert_eq!((p.show.as_str(), p.seconds), ("all", 8.0));
     }
 }

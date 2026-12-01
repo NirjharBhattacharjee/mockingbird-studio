@@ -26,7 +26,7 @@ use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMSampleBuffer;
 use serde_json::{Value, json};
-use studio_core::chat::Chat;
+use studio_core::chat::{Chat, Popups};
 use studio_core::output::{self, Output, Packet, Target};
 use studio_core::platform::{self, Layout};
 use studio_core::{encoder, sources};
@@ -35,6 +35,7 @@ use crate::Source;
 use crate::camera::Camera;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
+use crate::popups::Drawer;
 use crate::record::Recording;
 use crate::send;
 use crate::sound::{self, Mic, Sound};
@@ -220,7 +221,7 @@ fn serve() -> Result<bool, String> {
                 system["error"] = json!(e);
             }
             let window = m == "display" && chose.screen.starts_with("window:");
-            let pipeline = Pipeline::new(layouts.clone(), window)?;
+            let mut pipeline = Pipeline::new(layouts.clone(), window)?;
             // With a camera chosen, its kernels too, from the screen's frame.
             let with_camera = m == "display" && chose.camera.is_some();
             autoreleasepool(|_| {
@@ -278,6 +279,8 @@ fn serve() -> Result<bool, String> {
     let mut record_only = Value::Null;
     // Live chat, read while the YouTube output is connected.
     let mut chat: Option<Chat> = None;
+    // Its messages as pop-ups on the frames.
+    let mut popups: Option<Drawer> = None;
     // The outputs while live; the clock's seconds when it went live, which
     // their times count from; the sound's configuration; and which
     // layouts' outputs have been given their head.
@@ -376,6 +379,9 @@ fn serve() -> Result<bool, String> {
             match &mut feed {
                 Some((source, pipeline)) => autoreleasepool(|_| -> Result<(), String> {
                     let kept = keep(pipeline, &outputs, &recording);
+                    if let Some(drawn) = popups.as_ref().and_then(Drawer::latest) {
+                        pipeline.set_chat(drawn);
+                    }
                     let cam = camera
                         .as_ref()
                         .and_then(Camera::latest)
@@ -451,6 +457,13 @@ fn serve() -> Result<bool, String> {
                         state = "live";
                         into = Some((folder.to_string(), Timestamp::now()));
                         record_only = body["record_only"].clone();
+                        if feed.is_some() {
+                            let settings = || {
+                                let c = studio_core::store::read_config().ok()?;
+                                Some(Popups::of(&c))
+                            };
+                            popups = Some(Drawer::start(folder.as_ref(), &layouts, settings));
+                        }
                         // It reads while YouTube's output is connected.
                         chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
                         let names: Vec<String> = body["platforms"]
@@ -492,6 +505,10 @@ fn serve() -> Result<bool, String> {
                             rekeyed.push(name);
                         }
                     }
+                    "chat_show" => match &popups {
+                        Some(p) => p.pick(body["id"].as_str().map(String::from)),
+                        None => eprintln!("encoder: not live, so no chat message is shown"),
+                    },
                     "stop" => stop = true,
                     other => eprintln!("encoder: no command {other:?}, left alone"),
                 }
