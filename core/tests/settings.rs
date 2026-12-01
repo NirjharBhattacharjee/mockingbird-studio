@@ -77,6 +77,26 @@ fn live_settings_round_trips_and_keeps_the_rest() {
 }
 
 #[test]
+fn the_card_follows_the_encoder_until_it_is_set() {
+    let _one = setup();
+    let card = || run("live_settings", json!({})).unwrap()["card"].clone();
+    fs::write(config(), "projects = []\n").unwrap();
+    assert_eq!(card(), false, "unset with OBS");
+    fs::write(config(), "projects = []\n\n[live]\nencoder = \"studio\"\n").unwrap();
+    assert_eq!(card(), true, "unset with Studio");
+    run("live_settings", json!({"card": "off"})).unwrap();
+    assert_eq!(card(), false);
+    let before = fs::read_to_string(config()).unwrap();
+    let e = run("live_settings", json!({"card": "maybe"})).unwrap_err();
+    assert!(e.contains("on or off"), "{e}");
+    assert_eq!(fs::read_to_string(config()).unwrap(), before);
+    // Empty clears it: back to the encoder's default.
+    run("live_settings", json!({"card": ""})).unwrap();
+    assert!(!fs::read_to_string(config()).unwrap().contains("card"));
+    assert_eq!(card(), true);
+}
+
+#[test]
 fn a_key_that_wont_register_changes_nothing() {
     let _one = setup();
     fs::write(config(), "projects = []\n\n[live]\nlanguage = \"en\"\n").unwrap();

@@ -653,6 +653,11 @@ pub const OPS: &[Op] = &[
                 "obs or studio. Studio's own encoder isn't in this build yet, so studio is refused.",
             ),
             opt(
+                "card",
+                Text,
+                "on or off: the plan card while live. Empty goes back to the default: on with Studio's encoder, off with OBS, whose capture can't leave the card out.",
+            ),
+            opt(
                 "upload_mbps",
                 Number,
                 "Your line's upload in Mbps, from your own speed test. go_live_check warns over 75% of it.",

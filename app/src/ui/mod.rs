@@ -378,9 +378,9 @@ pub fn run() -> ExitCode {
             .with_title("mockingbird studio")
             .with_inner_size([1200.0, 780.0])
             .with_min_inner_size([900.0, 600.0])
-            // The GL surface of every window follows this one, and the
-            // plan card is translucent.
-            .with_transparent(card::wanted()),
+            // Always: the GL surface of every window follows this one's,
+            // and the plan card, which may open mid-run, is translucent.
+            .with_transparent(true),
         ..Default::default()
     };
     let opened = eframe::run_native(
