@@ -778,12 +778,12 @@ feeds = ["https://example.com/feed.xml"]
   M4 adds GET on the feed addresses you listed.
 - No telemetry and no update check. The app has no account of its own. The
   one sign-in is to your own Google account, and everything but posting
-  works without it.
+  and, once it's built, reading your own live chat works without it.
 - The encoder (M8 to M14, [ENCODER.md](./ENCODER.md)) adds two network
   uses, both only while a stream is live: the broadcast, over RTMPS, to the
-  ingest address of each platform the user turned on, and reading the
-  stream's chat from YouTube's API. While live, nothing but the broadcast
-  is uploaded.
+  ingest address of each platform the user turned on, and the live chat of
+  each of those platforms that has an API, read through that API. Today
+  that's YouTube's. While live, nothing but the broadcast is uploaded.
 - The Google token is in the Keychain. No operation returns it and nothing
   logs it. A platform's stream key is kept the same way.
 - Nothing is posted before the upload step's approval is in `project.toml`.

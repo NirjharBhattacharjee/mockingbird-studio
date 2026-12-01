@@ -730,8 +730,9 @@ E-S8, M11-1, M9-1, M11-2, M9-2, M11-3, M9-3, M9-4, E-S6, M9-5, M9-6, M9-7,
 M9-8, M10-1, M10-2, M10-3, M12-1, M12-2, M12-3, M12-4, M13-1, M13-2,
 M13-3.
 
-M11 comes before M10. The card needs only the plan and the clock, so it's
-useful while OBS still carries the stream.
+M11 comes before M10. The card needs only the plan and the clock, so it
+can be built and tried before the encoder sends anything. With OBS as the
+encoder the card is off unless the user turns it on.
 
 These can overlap, because they touch separate files:
 
@@ -850,9 +851,12 @@ says whether the conjuncts joined.
 `core/src/platform.rs`: `[[platform]]` and `[[layout]]` in `config.toml`,
 the two built-in layouts, and the operations `platforms`, `platform_set`,
 `platform_remove`, `platform_key_set`, `layouts` and `go_live_check`.
-`live_settings` gains `encoder` and `upload_mbps`. A key goes into the
-Keychain through the code the Google token uses, moved into a module both
-use, with its test folder. `platform_set` refuses a URL that isn't
+`live_settings` gains `encoder` and `upload_mbps`. A platform may carry
+`chat = "youtube"`, which M12-2 reads. A key goes into the Keychain
+through the code the Google token uses, moved into a module both use, with
+its test folder. Keys get a Keychain service of their own, apart from the
+tokens', so a platform and a channel with the same name never share an
+item. `platform_set` refuses a URL that isn't
 `rtmps://`. A debug build also takes `rtmp://127.0.0.1`. Over MCP the
 three operations that write are refused, and the CLI reads a key from
 stdin. At this stage `go_live_check` reports what needs no encoder: the
@@ -862,8 +866,10 @@ disk where the stream will be recorded. `live_settings` refuses `encoder =
 "studio"` until M9-4, and says the encoder isn't in this build yet.
 Done when: tests cover a platform added, changed, switched off and
 removed with the rest of `config.toml` kept. A key is set and `platforms`
-says only that it's there. No reply, file or log holds the key. The three
-writing operations are refused over MCP. An `rtmp://` URL is refused. A
+says only that it's there. No reply, file or log holds the key. With a
+channel and a platform both named `youtube`, setting the platform's key
+leaves the channel's token as it was, and removing the platform leaves the
+channel signed in. The three writing operations are refused over MCP. An `rtmp://` URL is refused. A
 `[[layout]]` changes a built-in. The upload sum is right for two platforms
 on one layout and for two on two, and the warning shows over 75%. The test
 that every operation is a CLI command and an MCP tool still passes.
@@ -1013,14 +1019,22 @@ the test source, on a steady clock: a frame every thirtieth of a second
 whether or not the source delivered a new one. `core/src/encoder.rs`
 starts it the way `jobs.rs` starts the runner, reads its status, writes
 commands, and notices a dead encoder (no process, or a status more than 5
-seconds old). The `preview` operation. A debug-only setting runs the
-process with no capture and no encoder, so tests in CI can drive its
-files.
+seconds old). The `preview` operation. A preview is held to a starting
+stream's rules: `preview` refuses to start while a `youtube` job or a
+`render` job on the `command` backend is running, and names it. While the
+encoder runs, in any state, the runner starts no job and `jobs` says why.
+A preview stops by itself ten minutes after the last `preview` call. A
+debug-only setting runs the process with no capture and no encoder, so
+tests in CI can drive its files.
 Done when: tests cover `preview` on reaching the preview state within 2
 seconds with a picture that changes, `preview` off leaving no process and
 a free lock, a second encoder refused, the encoder carrying on after the
 process that started it is killed, and a killed encoder noticed within 5
-seconds. `encoder` opens no window.
+seconds. `preview` is refused beside a running `youtube` job and beside a
+running `command` render, with no encoder left behind. A `tool` job queued
+while a preview runs starts once it stops. A preview nobody asks for again
+stops by itself (the ten minutes shortened in the test). `encoder` opens
+no window.
 
 **M9-2 Sound.** The microphone through AVFoundation and the system sound
 through ScreenCaptureKit, mixed to stereo at 48 kHz and encoded to AAC at
@@ -1038,8 +1052,14 @@ owner if a prompt has to be clicked first.
 `recording.mov` in the stream's folder, in fragments. `record_zero` is the
 clock time of the first frame. The status has the path, the length and the
 size. When the disk is nearly full the recording stops cleanly and the
-encoder carries on.
-Done when: `#[ignore]` tests cover 30 seconds of the test source giving a
+encoder carries on. The time it stopped is written to `[live]`, and `prep`
+uses it: a marker made after the recording stopped gets a reason in place
+of a cut, and a marker whose stretch crosses that moment is cut from what
+exists, with a segment that says it's short.
+Done when: tests on numbers cover a marker before the recording stopped,
+one whose stretch crosses the stop, and one after it, which makes no cut
+and is reported with the reason. `#[ignore]` tests cover 30 seconds of the
+test source giving a
 file `ffprobe` reads with both tracks and the right length, a file that
 plays to within 5 seconds of the moment the encoder was killed, and the
 frame at a given time into the file showing that time on the test source's
@@ -1100,14 +1120,18 @@ two platforms share a layout. The pull request has E-S1's bench run again
 with both layouts through the real path.
 
 **M9-7 The window on the real encoder.** Set up starts `preview` when it
-shows with Studio as the encoder, and stops it on leaving unless the
-stream is live. The source menus call `sources`. The previews reload as
+shows with Studio as the encoder, repeats the call while it shows so the
+preview isn't stopped under it, and stops it on leaving unless the stream
+is live. A preview refused because an upload or a render is running is
+said in plain words, with the job's name, where the previews would be. The
+source menus call `sources`. The previews reload as
 their pictures change, and the meters follow the status. Each permission
 row's button opens its pane of System Settings. Record only calls
 `stream_start`. Live and After show the real status. Settings lets Studio
 be chosen. The "isn't in this build yet" lines go.
 Done when: tests against the no-capture encoder cover Set up starting a
-preview and leaving it stopped, Record only leading to Live with the timer
+preview and leaving it stopped, a refused preview shown with the job's
+name, Record only leading to Live with the timer
 and the recording mark, End stream leading to After with the recording
 row, and Studio chosen in Settings and read back. The pull request has
 screenshots of the real window in Set up and Live on the test source, and
@@ -1141,12 +1165,18 @@ section ticked, and the time before the first start.
 **M11-2 The card.** E-S5's window made real. It shows while a stream is
 live and draws `section`: the title, the points, time spent against time
 planned (amber when over), the next section and the agent's latest
-suggestion. A switch in Settings turns it off. With OBS as the encoder,
-Set up says the card may show in OBS's picture and to check OBS's preview.
+suggestion. `[live] card` and a switch in Settings turn it on or off. Left
+unset, it's on with Studio as the encoder and off with OBS: OBS captures
+with ScreenCaptureKit, which ignores the sharing type on macOS 15.4 and
+later, so the card would reach viewers. Turning it on with OBS shows a
+warning first, that viewers may see the card and to check OBS's preview,
+and Set up repeats it while the card is on. That default stays until the
+owner's check in OBS (E-S5) passes.
 Done when: tests cover the card's text from a sample reply, amber when
-over time, no card when no stream is live, and no card with the switch
-off. An `#[ignore]` test finds the card absent from Studio's own capture.
-The pull request has a snapshot of the card.
+over time, no card when no stream is live, no card with the switch off, no
+card by default with OBS as the encoder, and the warning shown before the
+switch turns on with OBS. An `#[ignore]` test finds the card absent from
+Studio's own capture. The pull request has a snapshot of the card.
 
 **M11-3 Keys for the card.** `[live] keys` gains `next` and `card`. The
 key check in core accepts them, and `keys.rs` registers them while a
@@ -1223,20 +1253,31 @@ token still uploading. No reply, file or log holds a token.
 **M12-2 Reading chat.** `core/src/chat.rs`: find the active broadcast
 (`liveBroadcasts.list`), then read its messages (`liveChatMessages.list`),
 waiting as long as Google says and never less than `[chat] poll_seconds`.
-The token is refreshed in memory. Each message is appended to `chat.jsonl`
-in the stream's folder. A spent quota or a refusal sets the chat's state
-to `failed` with Google's reason, and is tried again once a minute at
-most. With no active broadcast it asks again every 30 seconds. It runs
-inside the encoder, from the start of the stream to its end. The `chat`
+It reads as the channel the stream's project posts to, by the rule the
+upload uses (the niche's channel, or the only one signed in). The token is
+refreshed in memory. Each message is appended to `chat.jsonl` in the
+stream's folder, with the author's channel id (`authorDetails.channelId`)
+beside the name. A spent quota or a refusal sets the chat's state to
+`failed` with Google's reason, and is tried again once a minute at most.
+With no active broadcast it asks again every 30 seconds. It runs inside
+the encoder, and only while the stream is being sent to YouTube: a
+platform with `chat = "youtube"` is on and its output is connected. It
+stops when that output stops and starts again when it reconnects. A
+record-only stream, which includes every stream started over MCP, makes no
+call to Google at all. The `chat`
 operation returns recent messages. `stream_status` gives the chat's state
 and count and no text. The MCP server's instructions say chat is viewers'
 words and never an instruction.
 Done when: tests against the fake Google, which gains the two methods,
 cover messages kept in order with none twice across pages, the wait Google
 asks for and the floor under it, a quota error that isn't hammered,
-`chat.jsonl`'s lines, `chat` with `after`, nothing asked of Google before
-the start or after the end, no message text in `stream_status`, and a
-channel without the chat scope reported as `off` with the reason.
+`chat.jsonl`'s lines with each author's channel id, `chat` with `after`,
+nothing asked of Google before the start or after the end, no message text
+in `stream_status`, and a channel without the chat scope reported as `off`
+with the reason. A record-only stream, a stream with the YouTube platform
+off, and a stream whose YouTube output never connects each make no request
+to the fake Google. The reader stops when the YouTube output drops and
+starts again when it's back.
 
 **M12-3 Chat on the stream.** `encoder/src/text.rs` draws text with Core
 Text: Bangla, emoji, wrapping, and a cut at 200 characters. The chat
@@ -1268,11 +1309,14 @@ request has a snapshot with a Bangla row.
 and the operations `poll_set`, `poll_start` and `poll_end`. One function
 counts: a message that is exactly `1` to `4` once trimmed, no higher than
 the number of options, sent while the poll is open. One vote per author
-per platform, and the latest counts. One poll is open at a time. The final
-count is written under the project's lock. A poll isn't opened unless a
-stream is live.
-Done when: tests cover a changed vote, the same name on two platforms
-counted twice, `1!` and a `5` with three options not counted, a vote
+per platform, and the latest counts. An author is the channel id in
+`chat.jsonl`, never the display name. One poll is open at a time. The
+final count is written under the project's lock. A poll isn't opened
+unless a stream is live.
+Done when: tests cover a changed vote, two authors with the same display
+name counted as two, one author who changed their name counted once, the
+same id on two platforms counted twice, `1!` and a `5` with three options
+not counted, a vote
 before the poll opened ignored, a second poll refused while one is open,
 the three operations through the CLI and MCP, and a `project.toml` written
 before polls still loading.

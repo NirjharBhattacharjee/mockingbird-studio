@@ -104,9 +104,10 @@ What they agree on, and what the redesign follows:
 
 ## The window, redesigned (M8)
 
-The sidebar, the look and every page but Stream stay as
-[WINDOW.md](./WINDOW.md) has them. The Stream page goes from four states to
-five, and says where you are in them:
+The sidebar, the look and most pages stay as [WINDOW.md](./WINDOW.md) has
+them. Three change: the Stream page, and the parts of
+[Settings and Welcome](#settings-and-welcome) that follow the encoder. The
+Stream page goes from four states to five, and says where you are in them:
 
 ```
   ① Plan ─── ② Set up ─── ③ Live ─── ④ After ─── ⑤ Clips
@@ -257,7 +258,9 @@ says where it was saved.
 
 - Settings gains an **Encoder** group: OBS or Studio, the platforms (the
   same rows as Set up), and the line's upload speed. The OBS group shows
-  only while OBS is the encoder.
+  only while OBS is the encoder. A switch turns the plan card on or off.
+  With OBS as the encoder it starts off, and turning it on warns that
+  viewers may see the card.
 - Welcome's required rows follow the encoder. With OBS: OBS reachable, as
   today. With Studio: screen recording, camera and microphone allowed, each
   with a button that opens that pane of System Settings.
@@ -337,6 +340,17 @@ writing preview pictures, sending and recording nothing. Set up runs it.
 starts and stops the first. `stream_start` moves a previewing encoder to
 live, or starts one. `stream_end` stops it.
 
+A preview is held to the rules of a stream that's about to start. It
+captures and encodes, and it's one press from going live.
+
+- `preview` refuses to start while an upload, or a render on the user's
+  command, is running, as `stream_start` does, and names the job.
+- While the encoder runs, in any state, the runner starts no job, and
+  `jobs` says why.
+- A preview stops by itself ten minutes after the last `preview` call, so
+  a Set up screen left open doesn't hold jobs back for good. The window
+  repeats the call while Set up shows.
+
 If the encoder dies mid-stream, the stream stays live. A stream is never
 ended on a guess (LIVE.md), because ending it lets heavy jobs start.
 `stream_status` says the encoder stopped and when, and the window offers to
@@ -411,6 +425,10 @@ leaves everything up to the last few seconds playable.
   go-live check refuses under 1 GB free and warns under three hours'
   worth. While live, the recording stops cleanly before the disk fills,
   and the outputs carry on.
+- When the recording stops early like that, the time it stopped is written
+  to `[live]`. A marker made after it gets a reason in place of a cut. A
+  marker whose stretch crosses that moment is cut from what exists, and
+  the cut says it's short.
 - If the encoder is started again mid-stream, it writes a second file.
   `[[recording]]` in `project.toml` lists each file with the clock time it
   starts and ends, and `prep` finds each marker's stretch in the right one
@@ -443,11 +461,15 @@ name = "youtube"
 url = "rtmps://a.rtmps.youtube.com/live2"   # copied from Live Control Room
 layout = "horizontal"
 on = true
+chat = "youtube"                            # whose chat API to read. Left out: none
 key_set = "2026-12-05T09:00:00Z"            # when. The key is in the Keychain.
 ```
 
-The key is in the Keychain under the platform's name. No operation returns
-it, and no file or log holds it.
+The key is in the Keychain under a service of its own, apart from the one
+that holds Google's tokens. A platform and a signed-in channel can then
+share a name, and `youtube` is the likely one, without either overwriting
+or deleting the other. No operation returns the key, and no file or log
+holds it.
 
 What's known about each platform, from the sources linked. The owner's own
 accounts decide what's true for them ([E-S3](#risks-to-measure)).
@@ -494,14 +516,21 @@ agent's latest suggestion. It shows only while a stream is live. Two keys
 drive it, because it can't be clicked: next section (⌃⌥→) and hide or show
 (⌃⌥0).
 
-**Why viewers never see it.** Studio's capture leaves out every Studio
-window, so the card can't be in the picture Studio sends. The card's
-window also sets its sharing type to none, which older capture paths
-honour. And Set up's preview shows exactly what's sent.
+**Why viewers never see it, with Studio as the encoder.** Studio's capture
+leaves out every Studio window, so the card can't be in the picture Studio
+sends. The card's window also sets its sharing type to none, which older
+capture paths honour. And Set up's preview shows exactly what's sent.
 
-With OBS as the encoder only the sharing type stands between the card and
-the stream, and newer macOS may ignore it. Set up says so, and
-[E-S5](#risks-to-measure) measures it.
+**With OBS as the encoder, the card is off unless you turn it on.** OBS
+captures the screen with ScreenCaptureKit, and on macOS 15.4 and later
+ScreenCaptureKit ignores the sharing type. The capture is OBS's, so Studio
+can't leave the card out of it, and a card on a captured display would
+reach viewers. So `[live] card`, left unset, is on with Studio's encoder
+and off with OBS. Turning it on with OBS shows a warning first: viewers
+may see the card, so look at OBS's preview before going live. That stays
+the default until the owner's check in OBS
+([E-S5](#risks-to-measure)) finds a way to keep it out. Capturing one
+window in OBS, not the whole display, is the likely one.
 
 **The window closed.** The card is part of the window, so with the window
 closed there's no card. The section it would show is in `stream_status`
@@ -513,7 +542,16 @@ either way.
 official live-chat API. Instagram's needs a server on the internet that
 Meta can call, which a local app doesn't have. None of those is promised.
 
-**Reading.** The encoder process reads chat while the stream is live:
+**Reading.** The encoder process reads chat, and only while it's sending
+to YouTube: a platform marked `chat = "youtube"` is on, and its output is
+connected. A record-only stream makes no call to Google, and that includes
+every stream started over MCP. With YouTube off, nothing asks Google for
+broadcasts. The reader stops when that output stops, and starts again when
+it reconnects.
+
+It reads as the channel the stream's project posts to: its niche's
+channel, or the only one signed in. That's the rule the upload already
+uses.
 
 1. `liveBroadcasts.list` with `broadcastStatus=active` finds the
    broadcast, and its `snippet.liveChatId` names the chat.
@@ -536,8 +574,8 @@ measures a real stream and says whether the streaming method is worth
 adding.
 
 **Storing.** Messages are appended to `chat.jsonl` in the stream's folder,
-one line each: when, which platform, the author's name, the text and the
-message's id. `chat` returns the recent ones.
+one line each: when, which platform, the author's channel id and name, the
+text and the message's id. `chat` returns the recent ones.
 
 **On the stream.** The compositor shows new messages as pop-ups in the
 layout's chat rectangle: up to three at once, eight seconds each, text cut
@@ -578,7 +616,11 @@ votes = [12, 30, 4]               # written when it closes
   (⌃⌥P opens the next planned poll and closes an open one). One poll is
   open at a time.
 - While it's open, a chat message that is exactly `1`, `2`, `3` or `4` is
-  a vote. One vote per author per platform, and the latest counts.
+  a vote. One vote per author per platform, and the latest counts. An
+  author is the channel id YouTube sends with each message
+  (`authorDetails.channelId`), read from `chat.jsonl`. It isn't the
+  display name: two people can share a name, and one person can change
+  theirs mid-poll.
 - The live count is a compositor source, drawn in the layout's poll
   rectangle. The result stays up for 15 seconds after the poll closes.
 - The final count is written to `project.toml`.
@@ -598,13 +640,13 @@ arguments can change in the task that builds each one.
 | Operation | Arguments | Does |
 |---|---|---|
 | `platforms` | | Lists the platforms: name, URL, layout, on or off, whether there's a key and when it was set. Never the key. |
-| `platform_set` | name, url?, layout?, on? | Adds or changes a platform. Refuses a URL that isn't `rtmps://`. |
+| `platform_set` | name, url?, layout?, on?, chat? | Adds or changes a platform. Refuses a URL that isn't `rtmps://`. |
 | `platform_remove` | name | Removes it and deletes its key. |
 | `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. The CLI reads the key from stdin. |
 | `layouts` | | The built-in layouts and the ones in `config.toml`. |
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
 | `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. |
-| `preview` | on | Starts or stops the encoder in its preview state. |
+| `preview` | on | Starts or stops the encoder in its preview state. Refused while an upload or a render on the user's command is running. |
 | `chat` | project?, after?, limit? | Recent chat messages from the stream's `chat.jsonl`. |
 | `chat_show` | id?, project? | Puts one message on the stream until the next, or with no id takes it off. |
 | `poll_set` | project, polls | Replaces the planned polls, as `plan_set` does the plan. |
@@ -627,15 +669,17 @@ Changed:
 - `youtube_connect` takes `chat`, and `youtube_status` says whether a
   channel may read chat.
 
-**What an agent may not do.** These are the plan's choices, in the spirit
+**What's refused over MCP.** These are the plan's choices, in the spirit
 of D3 (an approval through MCP posts private):
 
 - Over MCP, `stream_start` never goes on air. It starts a record-only
   stream and says so. Going live on a platform takes the window or the
   CLI.
 - Over MCP, `platform_set`, `platform_remove` and `platform_key_set` are
-  refused. An agent can't change where the stream goes, and a key never
-  passes through a chat.
+  refused, so where the stream goes isn't changed through MCP and a key
+  never passes through a chat.
+
+Both limit the MCP server. Neither stops an agent that can run the CLI.
 
 ### Settings
 
@@ -643,8 +687,15 @@ of D3 (an approval through MCP posts private):
 [live]
 encoder = "obs"          # obs | studio
 upload_mbps = 20         # your line, from your own speed test
-keys = { "1" = "Control+Alt+1", "3" = "Control+Alt+3", "5" = "Control+Alt+5",
-         next = "Control+Alt+Right", card = "Control+Alt+0", poll = "Control+Alt+P" }
+# card = true            # left out: on with Studio's encoder, off with OBS
+
+[live.keys]              # the table `keys = { … }` holds today, with three more
+"1" = "Control+Alt+1"
+"3" = "Control+Alt+3"
+"5" = "Control+Alt+5"
+next = "Control+Alt+Right"
+card = "Control+Alt+0"
+poll = "Control+Alt+P"
 
 [sources]
 screen = "display:1"     # display:<number> or window:<app>
@@ -721,8 +772,12 @@ is `connecting`, `live`, `reconnecting` or `failed`. `chat.state` is
   greps for it.
 - An output connects only over TLS, only to a platform that's on, only
   while live.
-- An agent can't put the user on air or change where the stream goes (see
-  [Operations](#operations)).
+- Over MCP, `stream_start` records only, and the operations that change
+  platforms or keys are refused (see [Operations](#operations)). That
+  limits the MCP server. It doesn't stop an agent that can run the CLI.
+- A record-only stream contacts nobody: no platform, and not Google.
+- A stream key has its own place in the Keychain, apart from Google's
+  tokens, so neither can overwrite the other.
 - The capture leaves out Studio's own windows. What's captured otherwise
   is what the user chose in Sources: one display or one window.
 - Chat is strangers' text. It's shown as plain text, kept out of
@@ -767,7 +822,7 @@ a click on a macOS prompt.
 | E-S2 | Whether a platform's ingest accepts our RTMPS client | Publish to `ffmpeg -listen 1` and check the result with `ffprobe`. Then 10 minutes to a private YouTube broadcast. | Task E-S2, then the owner | M10 |
 | E-S3 | Which of the owner's accounts can get a stream key | Look at each account. Write down the URL, whether it's `rtmps://`, and how long a key lasts. What's known is in [Platforms and keys](#platforms-and-keys). | Owner | Which platforms M10 is checked against |
 | E-S4 | YouTube's chat quota over a two-hour stream | The arithmetic is in [Chat](#chat). On a real stream: units used, and how late a message is. Read Google's quota table again: on 2 December it lists uploads under a count of their own, which would leave chat the whole 10,000. | Owner, after M12 | Whether to add the streaming chat method |
-| E-S5 | Whether the card stays out of a capture on the owner's macOS | A translucent always-on-top egui window with sharing type none. Capture the screen three ways: ScreenCaptureKit leaving out our windows, ScreenCaptureKit leaving out nothing, and `screencapture`. Then the owner looks at it in OBS. | Task E-S5, then the owner | M11-2, M9-5 |
+| E-S5 | Whether the card stays out of a capture on the owner's macOS | A translucent always-on-top egui window with sharing type none. Capture the screen three ways: ScreenCaptureKit leaving out our windows, ScreenCaptureKit leaving out nothing, and `screencapture`. Then the owner looks at it in OBS. Until that check passes, the card is off by default with OBS. | Task E-S5, then the owner | M11-2, M9-5 |
 | E-S6 | Sound and picture drifting apart over two hours | Two hours of the test source, then compare where a tick sounds and where it shows at the start and at the end of the recording. Then a clap in front of the real camera and microphone. | Task E-S6, then the owner | M10 |
 | E-S7 | Whether the owner's line carries every output | The owner's own speed test, typed into Settings. The app contacts no speed-test host. | Owner | How many platforms to turn on |
 | E-S8 | Permissions for an unsigned app. macOS grants Screen Recording, Camera and Microphone to a code signature, and an ad-hoc signature changes with every build. | Sign with a free self-signed certificate and compare the signature's designated requirement across two builds. Find which app macOS names when the encoder is started from the window, from a terminal and from Claude Desktop's MCP server. Note whether macOS asks again each month to confirm screen recording. | Task E-S8, then the owner clicks the prompts | M9-5 |
@@ -781,13 +836,13 @@ a click on a macOS prompt.
 | | Spikes | Know whether the Mac holds two encodes, whether the RTMP client works against another server, whether the card hides, and whether permissions survive a rebuild. | 5 |
 | M9 | Encode and record | Capture screen, camera, mic and system sound into a layout, see it in the window, record it, mark clips against it, and get clips after the stream. No network. | 8 |
 | M10 | Go live | Stream to a platform over RTMPS, then to several at once, each with its layout. Bandwidth shown first. Each output reconnects by itself. | 3 |
-| M11 | Plan card | See the current section's points on a card viewers can't see. Works with OBS too. | 3 |
+| M11 | Plan card | See the current section's points on a card viewers can't see. With OBS as the encoder it's off unless turned on. | 3 |
 | M12 | Chat | Read YouTube's chat, pop it up on the stream, list it in the window. | 4 |
 | M13 | Polls | Run a poll from the plan or a key. The result is drawn on the stream and saved. | 3 |
 | M14 | Drift nudges | Nothing yet. Needs the owner's decision on live transcription. | 0 |
 
 M11 comes before M10 in the merge order. It needs only the plan and the
-clock, so the card is useful while OBS still carries the stream.
+clock, so it can be built and tried before the encoder sends anything.
 
 ## The plan's own choices
 
@@ -817,13 +872,15 @@ Each has a default the plan uses on autopilot.
 | 3 | The production list (E10): sound alerts, scene switches. | Nothing planned until the owner lists them. |
 | 4 | When the OBS path can go. | It stays. `[live] encoder` is `obs` until the owner changes it in Settings. |
 | 5 | Asking for `youtube.readonly`. | Only when chat is turned on, with one more sign-in. |
-| 6 | An agent going on air. | Never: over MCP, `stream_start` records only. |
-| 7 | An agent changing platforms or keys. | Never: those operations are refused over MCP. |
+| 6 | Going on air over MCP. | Refused: over MCP, `stream_start` records only. |
+| 7 | Changing platforms or keys over MCP. | Refused. |
 | 8 | Plain `rtmp://`. | Refused. If a platform the owner wants offers nothing else, that's a rule to change first. |
 | 9 | Which chat messages pop up. | All of them, less the hidden words. `picked` and `off` are settings. |
 | 10 | The card with the window closed. | No card. It's part of the window. |
 | 11 | Default bitrates. | 6,000 kbps horizontal, 4,500 vertical, 128 for sound, 30 frames a second. |
 | 12 | What's recorded. | The horizontal layout only. |
+| 13 | The card with OBS as the encoder. | Off unless turned on, with a warning, until the check in OBS (E-S5) passes. |
+| 14 | A preview holding jobs back. | It does, like a live stream, and stops by itself after ten minutes with nobody asking for it. |
 
 ## The owner's checks
 
@@ -837,7 +894,7 @@ pull request when its part is built.
 4. E-S8: build twice, and see whether macOS asks for Screen Recording
    again. Allow Camera and Microphone.
 5. E-S5: look at the card in OBS's preview, and in a QuickTime screen
-   recording.
+   recording. This decides whether the card can be on by default with OBS.
 6. E-S2: ten minutes to a private YouTube broadcast with the owner's key.
 7. E-S6: a clap in front of the camera at the start and the end of a long
    recording.
