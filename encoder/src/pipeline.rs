@@ -61,9 +61,16 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// The built-in layouts, each with its own H.264 session.
-    pub fn new() -> Result<Pipeline, String> {
-        let layouts = compose::built_in();
+    /// The built-in layouts, each with its own H.264 session. With
+    /// `fit_screen`, as for a window, the screen is fitted into its
+    /// rectangle and never cropped.
+    pub fn new(fit_screen: bool) -> Result<Pipeline, String> {
+        let mut layouts = compose::built_in();
+        if fit_screen {
+            for l in &mut layouts {
+                l.sources[0].1 = false;
+            }
+        }
         let encoders = layouts
             .iter()
             .map(|l| Encoder::new(l.width, l.height, l.kbps))

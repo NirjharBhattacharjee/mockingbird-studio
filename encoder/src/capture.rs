@@ -79,7 +79,8 @@ pub struct Capture {
 
 impl Capture {
     /// Starts capturing `screen` (`display:<n>` or `window:<app>`) at its
-    /// own shape, covering `width`×`height` (see [`size`]), and the system sound into `sound` if
+    /// own shape, covering `width`×`height` for a display and fitted
+    /// inside it for a window (see [`size`]), and the system sound into `sound` if
     /// given (leaving out this app's own). Every mockingbird-studio
     /// window is left out unless `ours` says to keep them, as a test
     /// does. Never asks for Screen Recording: without it, this fails and
@@ -151,7 +152,8 @@ impl Capture {
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
             // Its own shape, no border: the compositor fits or fills it.
-            let (w, h) = self::size(size.0, size.1, width, height);
+            let cover = screen.starts_with("display:");
+            let (w, h) = self::size(size.0, size.1, width, height, cover);
             config.setWidth(w);
             config.setHeight(h);
             config.setScalesToFit(true);
@@ -263,11 +265,16 @@ impl Capture {
     }
 }
 
-/// The size to capture a `sw`×`sh` source at: its own shape, scaled to
-/// cover `width`×`height`, in even pixels. A 16:10 display comes at
-/// 1920×1200 for a 1920×1080 canvas, so filling the canvas only crops.
-pub fn size(sw: f64, sh: f64, width: usize, height: usize) -> (usize, usize) {
-    let s = (width as f64 / sw).max(height as f64 / sh);
+/// The size to capture a `sw`×`sh` source at, in even pixels: its own
+/// shape, scaled to cover `width`×`height` for a display (a 16:10 display
+/// comes at 1920×1200 for a 1920×1080 canvas, so filling it only crops)
+/// or to fit inside it for a window, which is never cropped. Never more
+/// than twice the canvas on a side, so an odd shape can't ask for a huge
+/// buffer.
+pub fn size(sw: f64, sh: f64, width: usize, height: usize, cover: bool) -> (usize, usize) {
+    let (sx, sy) = (width as f64 / sw, height as f64 / sh);
+    let s = if cover { sx.max(sy) } else { sx.min(sy) };
+    let s = s.min(2.0 * sx).min(2.0 * sy);
     let even = |v: f64| ((v / 2.0).round() as usize * 2).max(2);
     (even(sw * s), even(sh * s))
 }
@@ -344,12 +351,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_source_is_captured_at_its_own_shape_covering_the_canvas() {
-        // 16:10 covers 16:9 by its width, and fills it by cropping.
-        assert_eq!(size(1512.0, 945.0, 1920, 1080), (1920, 1200));
-        assert_eq!(size(1920.0, 1080.0, 1920, 1080), (1920, 1080));
-        // A tall window covers it by its height.
-        assert_eq!(size(800.0, 1000.0, 1920, 1080), (1920, 2400));
-        assert_eq!(size(3000.0, 1000.0, 1920, 1080), (3240, 1080));
+    fn a_source_is_captured_at_its_own_shape() {
+        // A 16:10 display covers 16:9 by its width, and fills it by cropping.
+        assert_eq!(size(1512.0, 945.0, 1920, 1080, true), (1920, 1200));
+        assert_eq!(size(1920.0, 1080.0, 1920, 1080, true), (1920, 1080));
+        // A portrait window fits inside it, whole.
+        assert_eq!(size(800.0, 1000.0, 1920, 1080, false), (864, 1080));
+        // A very narrow one too, and a wide one by its width.
+        assert_eq!(size(100.0, 1000.0, 1920, 1080, false), (108, 1080));
+        assert_eq!(size(3000.0, 1000.0, 1920, 1080, false), (1920, 640));
+        // Covering never asks for more than twice the canvas on a side.
+        assert_eq!(size(100.0, 1000.0, 1920, 1080, true), (216, 2160));
     }
 }

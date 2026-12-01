@@ -87,7 +87,8 @@ pub(crate) fn studio_app(args: &[&str], out: &Path, err: &Path) -> Result<Comman
         "Studio has to run from its app to capture: run scripts/bundle.sh, then start Studio from the app it makes",
     )?;
     let mut cmd = Command::new("/usr/bin/open");
-    cmd.args(["-n", "-W", "--stdout"])
+    // -g: in the background, so it never takes focus from the window.
+    cmd.args(["-n", "-g", "-W", "--stdout"])
         .arg(out)
         .arg("--stderr")
         .arg(err);
@@ -316,6 +317,8 @@ pub(crate) fn start() -> Result<Value> {
         // Old commands were meant for an encoder that has gone.
         let _ = fs::remove_dir_all(commands_dir());
         let log = dir().join("log.txt");
+        // A fresh log, so its last line is this encoder's.
+        let _ = fs::write(&log, "");
         // Through LaunchServices `open` waits while the encoder runs, so
         // its pid stands for the encoder's until the lock has it.
         let pid = match capture() {

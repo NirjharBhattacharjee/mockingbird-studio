@@ -313,7 +313,7 @@ fn mean_difference(a: &Still, b: &Still, inside: impl Fn(usize, usize) -> bool) 
 /// it); never asks for it.
 #[test]
 #[ignore]
-fn a_display_and_a_window_cover_the_canvas_at_their_own_shape() {
+fn a_display_covers_the_canvas_and_a_window_fits_inside_it() {
     // Covering 1920×1080: one side meets it, the other reaches past it.
     let covers = |w: usize, h: usize| w >= 1920 && h >= 1080 && (w == 1920 || h == 1080);
     let d = studio_encoder::still("display:1", false).unwrap();
@@ -328,7 +328,9 @@ fn a_display_and_a_window_cover_the_canvas_at_their_own_shape() {
         .clone();
     let app = apps[0].as_str().expect("an app with a window on screen");
     let w = studio_encoder::still(&format!("window:{app}"), false).unwrap();
-    assert!(covers(w.0, w.1), "{app}'s window at {}×{}", w.0, w.1);
+    // Fitted inside 1920×1080: one side meets it, the other stays within.
+    let fits = |w: usize, h: usize| w <= 1920 && h <= 1080 && (w == 1920 || h == 1080);
+    assert!(fits(w.0, w.1), "{app}'s window at {}×{}", w.0, w.1);
     println!(
         "display:1 at {}×{}, window:{app} at {}×{}",
         d.0, d.1, w.0, w.1

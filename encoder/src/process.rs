@@ -187,7 +187,8 @@ fn serve() -> Result<(), String> {
                 system["on"] = json!(false);
                 system["error"] = json!(e);
             }
-            let pipeline = Pipeline::new()?;
+            let window = m == "display" && chose.screen.starts_with("window:");
+            let pipeline = Pipeline::new(window)?;
             // With a camera chosen, its kernels too, from the screen's frame.
             let with_camera = m == "display" && chose.camera.is_some();
             autoreleasepool(|_| {
@@ -428,6 +429,9 @@ fn serve() -> Result<(), String> {
         if now >= next_status && !stop {
             next_status = (next_status + STATUS_EVERY).max(now);
             // A Studio window opened since, such as the card, stays out.
+            // Polled once a second, without waiting: macOS offers no
+            // notification for a window appearing, and a launch
+            // notification wouldn't catch the window that opens later.
             if let Some((source, _)) = &feed {
                 source.refresh();
             }
