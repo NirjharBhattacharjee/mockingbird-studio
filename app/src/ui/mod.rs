@@ -354,13 +354,21 @@ impl eframe::App for App {
     }
 }
 
-/// Opens `path` with the app macOS picks for it. A path, never an address.
+/// Opens `path` with the app macOS picks for it: a file, or one of
+/// Welcome's fixed System Settings panes (`x-apple.systempreferences:…`).
+/// Never a web address.
 fn open_file(path: &Path) -> Result<(), String> {
-    std::process::Command::new("/usr/bin/open")
-        .arg(path)
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("can't open {}: {e}", path.display()))
+    open(&[path.as_os_str()]).map_err(|e| format!("can't open {}: {e}", path.display()))
+}
+
+/// Runs `/usr/bin/open` with `args`. A thread waits on it, so no click
+/// leaves a zombie behind.
+fn open(args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("/usr/bin/open")
+        .args(args)
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Opens the window and returns when it's closed.

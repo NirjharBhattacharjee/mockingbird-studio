@@ -1,14 +1,16 @@
-//! Settings: stream, OBS, YouTube, ideas and the setup checklist. Every
+//! Settings: stream, encoder, OBS, YouTube, ideas and the setup checklist. Every
 //! change is one operation; the page then shows what core read back.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Color32, ComboBox, Context, Frame, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{
+    Color32, ComboBox, Context, Frame, Label, RadioButton, RichText, ScrollArea, TextEdit, Ui,
+};
 use serde_json::{Map, Value, json};
 
 use super::backend::{self, Backend, page};
-use super::{Page, theme};
+use super::{Page, platforms, theme};
 
 /// How often the footer asks OBS what it's doing.
 const OBS_EVERY: Duration = Duration::from_secs(10);
@@ -26,6 +28,8 @@ pub struct State {
     pub niches: Vec<Value>,
     /// The scan time as set, from `scan_time`.
     pub scan: Value,
+    /// The last `go_live_check` reply, for Welcome's permission rows.
+    pub check: Value,
     /// Welcome reopened from Settings, shown even once setup is done.
     pub welcome: bool,
     /// Setup has been done once, so OBS going away later (mid-stream, say)
@@ -34,6 +38,9 @@ pub struct State {
     /// Why the last change to the Stream group was refused.
     pub error: Option<String>,
     form: Form,
+    /// The line's upload speed as typed, and why it was refused.
+    line: String,
+    line_error: Option<String>,
     scan_time: String,
     new_niche: String,
     new_feed: HashMap<String, String>,
@@ -96,6 +103,11 @@ impl State {
         self.live["folder"].is_string()
     }
 
+    /// Whether Studio, not OBS, is the encoder.
+    pub fn studio(&self) -> bool {
+        self.live["encoder"] == "studio"
+    }
+
     pub fn obs_up(&self) -> bool {
         self.obs["reachable"] == true
     }
@@ -122,16 +134,26 @@ impl State {
     fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
         let v = match (to, result) {
             ("live", Err(e)) => return self.error = Some(e),
+            ("line", Err(e)) => return self.line_error = Some(e),
             (_, Err(_)) => return,
             (_, Ok(v)) => v,
         };
+        // Each save resets only its own fields, so an unsaved edit in the
+        // other one stays. The load on opening resets both.
+        if matches!(to, "live_settings" | "line") {
+            self.line_error = None;
+            self.line = v["upload_mbps"]
+                .as_f64()
+                .map_or(String::new(), |u| u.to_string());
+        }
+        if matches!(to, "live_settings" | "live") {
+            self.error = None;
+            self.form = Form::from(&v);
+        }
         match to {
-            "live_settings" | "live" => {
-                self.error = None;
-                self.form = Form::from(&v);
-                self.live = v;
-            }
+            "live_settings" | "live" | "line" => self.live = v,
             "obs" => self.obs = v,
+            "check" => self.check = v,
             "youtube_status" => {
                 self.channels = v["channels"].as_array().cloned().unwrap_or_default()
             }
@@ -173,6 +195,7 @@ impl State {
                 b.load(op, json!({}), op, counted);
             }
             b.load("obs_check", json!({}), "obs", counted);
+            b.load("go_live_check", json!({}), "check", counted);
             self.last_obs = Some(Instant::now());
         }
     }
@@ -299,7 +322,10 @@ pub fn show(ui: &mut Ui) -> Option<Page> {
         let mut go = None;
         ScrollArea::vertical().show(ui, |ui| {
             stream(s, b, ui);
-            obs(s, b, ui);
+            encoder(s, b, ui);
+            if !s.studio() {
+                obs(s, b, ui);
+            }
             youtube(s, b, ui);
             ideas(s, b, ui);
             group(ui, "Setup checklist", |ui| {
@@ -397,6 +423,55 @@ fn changes(f: &Form, live: &Value) -> Result<Value, String> {
         args.insert("keys".into(), Value::Object(keys).to_string().into());
     }
     Ok(Value::Object(args))
+}
+
+/// An upload speed as typed, if it's a speed: a number over zero.
+pub fn mbps(typed: &str) -> Option<f64> {
+    typed
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|m| m.is_finite() && *m > 0.0)
+}
+
+fn encoder(s: &mut State, b: &Backend, ui: &mut Ui) {
+    group(ui, "Encoder", |ui| {
+        let studio = s.studio();
+        ui.horizontal(|ui| {
+            if ui.radio(!studio, "OBS").clicked() && studio {
+                b.send("live_settings", json!({"encoder": "obs"}), "live");
+            }
+            // ponytail: off until M9-7, when core takes `studio`.
+            ui.add_enabled(false, RadioButton::new(studio, "Studio"));
+        });
+        if !studio {
+            let why = "Studio can't be chosen yet: its own encoder isn't in this build. Until then OBS sends the stream.";
+            ui.add(Label::new(RichText::new(why).color(theme::DIM)).wrap());
+        }
+        ui.add_space(8.0);
+        ui.label("Platforms");
+        platforms::show(ui);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            field(ui, "Upload speed (Mbps)", &mut s.line, 80.0);
+            if ui.button("Save speed").clicked() {
+                match mbps(&s.line) {
+                    Some(mbps) => b.send("live_settings", json!({"upload_mbps": mbps}), "line"),
+                    None => {
+                        s.line_error =
+                            Some("The upload speed is a number of Mbps, such as 20".into())
+                    }
+                }
+            }
+        });
+        ui.label(
+            RichText::new("From your own speed test. Set up warns when the stream needs over three quarters of it.")
+                .color(theme::DIM),
+        );
+        if let Some(e) = &s.line_error {
+            ui.label(RichText::new(e).color(theme::WARN));
+        }
+    });
 }
 
 fn obs(s: &mut State, b: &Backend, ui: &mut Ui) {

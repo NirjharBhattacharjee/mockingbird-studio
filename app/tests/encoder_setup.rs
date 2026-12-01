@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use mockingbird_studio::ui::{App, backend, settings};
+use mockingbird_studio::ui::{App, PAGES, backend, settings};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
 
@@ -189,6 +189,62 @@ fn a_problem_disables_both_buttons_until_the_key_is_pasted() {
     assert_eq!(typed.value().unwrap_or_default(), "");
     assert!(enabled(&h, "● Go live on 2 platforms"));
     assert!(!shows(&h, "ig-pasted"));
+}
+
+#[test]
+fn a_saved_key_cant_be_undone_back_and_an_unsaved_one_is_dropped() {
+    let _one = setup(TWO);
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the rows", |h| {
+        h.query_by_role_and_label(Role::PasswordInput, "instagram")
+            .is_some()
+    });
+    let field = Role::PasswordInput;
+    let paste = |h: &mut Harness<App>, text: &str| {
+        h.get_by_role_and_label(field, "instagram").focus();
+        h.run_steps(1);
+        h.get_by_role_and_label(field, "instagram").type_text(text);
+        h.run_steps(1);
+    };
+    paste(&mut h, "ig-pasted");
+    // Two seconds still, so the field's undo keeps the key.
+    h.run_steps(8);
+    h.query_all_by_label("Save key")
+        .find(|n| !n.accesskit_node().is_disabled())
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.get_by_role_and_label(field, "instagram").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    h.run_steps(2);
+    let typed = h.get_by_role_and_label(field, "instagram").value();
+    assert_eq!(typed.unwrap_or_default(), "");
+    // Typed, not saved, and the page left: the field is empty on return.
+    paste(&mut h, "half");
+    assert_ne!(
+        h.get_by_role_and_label(field, "instagram")
+            .value()
+            .unwrap_or_default(),
+        ""
+    );
+    for name in ["Videos", "Stream"] {
+        let (_, icon, _) = PAGES.iter().find(|p| p.2 == name).unwrap();
+        h.get_by_label(&format!("{icon}  {name}")).click();
+        h.run_steps(2);
+    }
+    until(&mut h, "the rows again", |h| {
+        h.query_by_role_and_label(field, "instagram").is_some()
+    });
+    let typed = h.get_by_role_and_label(field, "instagram").value();
+    assert_eq!(typed.unwrap_or_default(), "");
+    // Nor does undo bring the last visit's key back.
+    h.get_by_role_and_label(field, "instagram").focus();
+    h.run_steps(1);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    h.run_steps(2);
+    let typed = h.get_by_role_and_label(field, "instagram").value();
+    assert_eq!(typed.unwrap_or_default(), "");
 }
 
 #[test]

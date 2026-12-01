@@ -922,6 +922,30 @@ fn after_the_stream_rows_follow_the_jobs_and_steps() {
     h.get_by_label("← Clips");
 }
 
+/// [`after`], with ENCODER.md's sample recording in `stream_status`.
+fn recorded(name: &str, args: &Value) -> Result<Value, String> {
+    let mut v = after(name, args)?;
+    if name == "stream_status" {
+        v["encoder"] = json!({"state": "stopped", "recording":
+            {"path": "/streams/Q&A/recording.mov", "seconds": 5025.2, "bytes": 3812000000u64}});
+    }
+    Ok(v)
+}
+
+#[test]
+fn after_the_stream_says_the_recording_is_saved() {
+    let _one = setup();
+    ended_stream();
+    scene(json!({}), json!([]));
+    let mut h = open(recorded);
+    until(&mut h, "the recording row", |h| {
+        h.query_by_label("Recording saved · 1:23:45 · 3.8 GB")
+            .is_some()
+    });
+    h.get_by_label("Show in Finder");
+    snap(&mut h, "stream-after-recording");
+}
+
 /// Takes the clips folder out of the config, so setup isn't done.
 fn no_folder() {
     let file = home().join("config.toml");

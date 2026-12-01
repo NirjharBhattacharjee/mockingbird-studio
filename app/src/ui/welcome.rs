@@ -24,6 +24,39 @@ pub fn agent_command() -> String {
     format!("claude mcp add mockingbird-studio -- {} mcp", exe.display())
 }
 
+/// The start of a System Settings privacy pane's address.
+const PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_";
+
+/// Studio's required rows: the permission as `go_live_check` names it,
+/// the row's name, and the pane of System Settings that changes it.
+const PERMISSIONS: [(&str, &str, &str); 3] = [
+    (
+        "screen",
+        "Screen Recording",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    ),
+    (
+        "camera",
+        "Camera",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+    ),
+    (
+        "mic",
+        "Microphone",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    ),
+];
+
+/// A permission's state in words: `allowed`, `not_asked` or `refused`.
+fn permission(state: Option<&str>) -> &'static str {
+    match state {
+        Some("allowed") => "Allowed",
+        Some("refused") => "Refused. Turn it on in System Settings, then reopen the app.",
+        Some("not_asked") => "Not asked yet. macOS asks when Studio's encoder first starts.",
+        _ => "Not checked: Studio's encoder isn't in this build yet.",
+    }
+}
+
 /// `✓` done, `●` required and not done, `○` optional and not done.
 fn mark(ui: &mut Ui, done: bool, required: bool) {
     let (m, c) = match (done, required) {
@@ -69,7 +102,9 @@ fn checklist(
             .color(theme::DIM),
     );
     ui.add_space(24.0);
-    if s.live.is_null() || s.obs.is_null() {
+    let studio = s.studio();
+    let waiting = if studio { &s.check } else { &s.obs };
+    if s.live.is_null() || waiting.is_null() {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new("Checking your setup…").color(theme::DIM));
@@ -94,18 +129,31 @@ fn checklist(
             }
             ui.end_row();
 
-            mark(ui, obs, true);
-            ui.label("OBS");
-            info(ui, settings::obs_line(&s.obs));
-            ui.horizontal(|ui| {
-                if ui.button("Test again").clicked() {
-                    go = Some("obs");
+            if studio {
+                for (k, word, pane) in PERMISSIONS {
+                    let state = s.check["permissions"][k].as_str();
+                    mark(ui, state == Some("allowed"), true);
+                    ui.label(word);
+                    info(ui, permission(state));
+                    if ui.button(format!("Open {word} settings")).clicked() {
+                        go = Some(pane);
+                    }
+                    ui.end_row();
                 }
-                if ui.link("How?").clicked() {
-                    go = Some("how");
-                }
-            });
-            ui.end_row();
+            } else {
+                mark(ui, obs, true);
+                ui.label("OBS");
+                info(ui, settings::obs_line(&s.obs));
+                ui.horizontal(|ui| {
+                    if ui.button("Test again").clicked() {
+                        go = Some("obs");
+                    }
+                    if ui.link("How?").clicked() {
+                        go = Some("how");
+                    }
+                });
+                ui.end_row();
+            }
 
             mark(ui, keys, true);
             ui.label("Clip keys");
@@ -194,6 +242,7 @@ fn checklist(
         Some("how") => obs_doc()
             .ok_or("can't find docs/OBS.md in the app or the checkout".to_string())
             .and_then(|p| open_file(&p)),
+        Some(pane) if pane.starts_with(PANE) => open_file(Path::new(pane)),
         Some("copy") => {
             ui.ctx().copy_text(agent_command());
             Ok(())
