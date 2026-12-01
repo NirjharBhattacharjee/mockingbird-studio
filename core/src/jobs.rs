@@ -452,6 +452,7 @@ fn ensure_runner() -> Result<()> {
 /// exits after 30 idle seconds. If a job was queued as it let go of the
 /// lock, it takes the lock back.
 pub fn run_runner() -> ExitCode {
+    close_inherited();
     loop {
         let lock = match open_lock() {
             Ok(f) => f,
@@ -475,6 +476,29 @@ pub fn run_runner() -> ExitCode {
         if !list(None).iter().any(|j| j.state == JobState::Queued) {
             return ExitCode::SUCCESS;
         }
+    }
+}
+
+/// Closes every descriptor above stderr the runner was started with. On
+/// macOS a pipe is made close-on-exec only after it's created, so a caller
+/// forking on another thread can pass it down to us; held for the runner's
+/// life, it keeps that caller's reader waiting for EOF (issue #121).
+fn close_inherited() {
+    let dir = match fs::read_dir("/dev/fd") {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("runner: can't list /dev/fd, inherited descriptors stay open: {e}");
+            return;
+        }
+    };
+    let fds: Vec<libc::c_int> = dir
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    // The directory's own descriptor is listed too; it's closed already.
+    for fd in fds {
+        // SAFETY: nothing in this process has opened a file yet.
+        unsafe { libc::close(fd) };
     }
 }
 

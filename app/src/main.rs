@@ -5,6 +5,7 @@ fn main() -> ExitCode {
     // Only no arguments opens the window, so the others show no dock icon.
     match args.first().map(String::as_str) {
         Some("mcp") => studio_core::mcp::run(),
+        // Keep this before anything opens a file: close_inherited relies on it.
         Some("runner") => studio_core::jobs::run_runner(),
         Some("setup") => studio_core::setup::run(&args[1..]),
         Some("mockingbird-call") => studio_core::mockingbird::run_call(&args[1..]),
