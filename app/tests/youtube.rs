@@ -408,3 +408,36 @@ fn an_old_sign_in_reads_as_upload_only() {
     assert_eq!(r["channels"][0]["chat"], false);
     assert!(!String::from_utf8_lossy(&out.stdout).contains(REFRESH));
 }
+
+/// Signing in again keeps the earlier sign-in when config.toml can't be
+/// written, and doesn't revoke: that would end the earlier grant too.
+#[test]
+fn a_failed_sign_in_again_keeps_the_earlier_one() {
+    let home = tempfile::tempdir().unwrap();
+    let keychain = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "projects = []\n\n[[channel]]\nlabel = \"main\"\n",
+    )
+    .unwrap();
+    // A folder where the new config.toml would be written first.
+    std::fs::create_dir(home.path().join("config.toml.tmp")).unwrap();
+    let old = json!({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+        "refresh_token": "1//the-earlier-token"});
+    std::fs::write(keychain.path().join("main"), old.to_string()).unwrap();
+    let (base, google) = fake_google();
+    let out = Command::new(BIN)
+        .args(["youtube-connect", "--label", "main", "--chat"])
+        .env("MOCKINGBIRD_STUDIO_HOME", home.path())
+        .env("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.path())
+        .env("MOCKINGBIRD_STUDIO_GOOGLE", &base)
+        .env("MOCKINGBIRD_STUDIO_BROWSER", "/usr/bin/curl")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(google.lock().unwrap().exchanged);
+    assert!(google.lock().unwrap().revoked.is_empty());
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(keychain.path().join("main")).unwrap()).unwrap();
+    assert_eq!(kept, old);
+}

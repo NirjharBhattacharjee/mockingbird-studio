@@ -25,6 +25,9 @@ pub struct State {
     /// The last `obs_check` reply; `Null` until it comes.
     pub obs: Value,
     pub channels: Vec<Value>,
+    /// The channel and the `note` of its last sign-in, when Google granted
+    /// less than was asked.
+    channel_note: Option<(String, String)>,
     pub niches: Vec<Value>,
     /// The scan time as set, from `scan_time`.
     pub scan: Value,
@@ -178,7 +181,10 @@ impl State {
                 }
                 b.send("niches", json!({}), "niches");
             }
-            "youtube" => b.send("youtube_status", json!({}), "youtube_status"),
+            "youtube" => {
+                self.channel_note = v["note"].as_str().map(|n| (text(&v["label"]), n.into()));
+                b.send("youtube_status", json!({}), "youtube_status");
+            }
             _ => {}
         }
     }
@@ -560,6 +566,9 @@ fn youtube(s: &mut State, b: &Backend, ui: &mut Ui) {
                     s.confirm = Some(key);
                 }
             });
+            if let Some((_, note)) = s.channel_note.as_ref().filter(|(l, _)| *l == label) {
+                ui.label(RichText::new(note).color(theme::WARN));
+            }
         }
         ui.horizontal(|ui| {
             field(ui, "Channel name", &mut s.label, 120.0);

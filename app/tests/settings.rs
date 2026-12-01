@@ -453,3 +453,27 @@ fn the_card_is_off_with_obs_and_warns_before_it_turns_on() {
             .is_none()
     );
 }
+
+/// A signed-in channel without chat, and a sign-in Google granted only
+/// uploads for.
+fn upload_only(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "youtube_status" => Ok(json!({"channels": [
+            {"label": "main", "signed_in": true, "chat": false}]})),
+        "youtube_connect" => Ok(json!({"label": args["label"], "signed_in": true,
+            "chat": false, "note": "Google didn't grant reading the channel, so chat stays off"})),
+        _ => obs_up(name, args),
+    }
+}
+
+#[test]
+fn a_partial_grant_shows_its_note_by_the_channel() {
+    let _one = setup();
+    let mut h = open(upload_only);
+    go(&mut h, "Settings");
+    until(&mut h, "the channel", |h| st(h, |s| !s.channels.is_empty()));
+    press(&mut h, "Let Studio read this channel's chat");
+    until(&mut h, "the note", |h| {
+        h.query_by_label_contains("chat stays off").is_some()
+    });
+}

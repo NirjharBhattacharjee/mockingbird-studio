@@ -1,7 +1,8 @@
 //! Signing in to the owner's own YouTube channel: the browser, PKCE, a
 //! loopback redirect on 127.0.0.1, the `youtube.upload` scope (and
-//! `youtube.readonly` only when the user turns chat on), and the refresh token in the macOS Keychain. No function here returns a token,
-//! prints one or writes one to a file.
+//! `youtube.readonly` only when the user turns chat on), and the refresh
+//! token in the macOS Keychain. No function here returns a token, prints one
+//! or writes one to a file.
 //!
 //! Three variables exist for the tests, which touch neither Google nor the
 //! Keychain. Only debug builds read them; a release build always uses
@@ -368,9 +369,24 @@ pub fn connect(label: &str, client_file: Option<&str>, chat: bool) -> Result<Val
         client_secret,
         refresh_token,
     };
+    // A label signing in again keeps its earlier sign-in if this one fails.
+    // Its new token isn't revoked then: revoking ends the app's whole grant
+    // on that account, the earlier token with it.
+    let earlier = load(label).ok().flatten();
+    let undo = |e: String| {
+        match &earlier {
+            Some(old) => {
+                let _ = save(label, old);
+            }
+            None => {
+                let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
+                let _ = delete(label);
+            }
+        }
+        Err(e)
+    };
     if let Err(e) = save(label, &secret) {
-        let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
-        return Err(e);
+        return undo(e);
     }
     let listed = store::update_config(|c| {
         match c.channel.iter_mut().find(|ch| ch.label == label) {
@@ -386,9 +402,7 @@ pub fn connect(label: &str, client_file: Option<&str>, chat: bool) -> Result<Val
     // A token with no [[channel]] would be signed in but never listed, so
     // it doesn't stay.
     if let Err(e) = listed {
-        let _ = post(REVOKE, &[("token", &secret.refresh_token)]);
-        let _ = delete(label);
-        return Err(e);
+        return undo(e);
     }
     let can_chat = granted.iter().any(|s| s == CHAT_SCOPE);
     let mut out = json!({"label": label, "signed_in": true, "scopes": granted, "chat": can_chat});
