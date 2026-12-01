@@ -133,16 +133,29 @@ fn planned(items: Value) -> PathBuf {
     dir
 }
 
+/// Plan, Set up, Go live and Live, with OBS as the encoder.
 #[test]
-fn plan_go_live_and_clip_three_minutes() {
+fn plan_set_up_go_live_and_clip_three_minutes() {
     let _one = setup();
     let mut h = open(obs_check_up);
     h.get_by_label("No stream planned yet");
     type_in(&mut h, "Title", "Building live");
     press(&mut h, "+ Add an item");
     type_in(&mut h, "1", "Show the new build");
+    press(&mut h, "Set up the stream →");
+    // Set up shows OBS, the clips folder and the keys.
+    h.get_by_label("Set up");
+    h.get_by_label_contains("Goes in ");
+    h.get_by_label("While live: ⌃⌥1 ⌃⌥3 ⌃⌥5 mark the last 1, 3 or 5 minutes.");
+    // Back to Plan from the steps line, and the plan typed is still there.
+    press(&mut h, "① Plan");
+    h.get_by_label("No stream planned yet");
+    press(&mut h, "② Set up");
     press(&mut h, "● Go live");
     until(&mut h, "the stream live", live);
+    // Live now: the steps can't go back.
+    h.get_by_label("① Plan");
+    assert!(h.query_by_role_and_label(Role::Button, "① Plan").is_none());
     assert!(project().ends_with(format!(
         "{} Building live",
         jiff::tz::TimeZone::system()
@@ -179,6 +192,7 @@ fn go_live_refused_beside_a_live_stream_is_said_by_the_button() {
     until(&mut h, "the planned stream", |h| {
         h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
     });
+    press(&mut h, "Set up the stream →");
     press(&mut h, "● Go live");
     until(&mut h, "the refusal", |h| {
         h.query_by_label_contains("Can't go live: the stream in /Users/me/other is live")
@@ -257,6 +271,7 @@ fn a_second_stream_with_the_same_title_that_day_goes_live() {
     let mut h = open(obs_check_up);
     h.get_by_label("No stream planned yet");
     type_in(&mut h, "Title", "Building live");
+    press(&mut h, "Set up the stream →");
     press(&mut h, "● Go live");
     until(&mut h, "the stream live", live);
     let second = streams().join(format!("{date} Building live 2"));
@@ -327,6 +342,7 @@ fn go_live_beside_an_upload_says_so_in_plain_words() {
     until(&mut h, "the planned stream", |h| {
         stream::with(&h.ctx, |s, _| s.view.is_object())
     });
+    press(&mut h, "Set up the stream →");
     press(&mut h, "● Go live");
     until(&mut h, "the refusal", |h| {
         h.query_by_label(
@@ -358,6 +374,7 @@ fn a_stale_live_file_registers_no_keys() {
         "{off}"
     );
     assert!(off.ends_with("/live."), "{off}");
+    press(&mut h, "Set up the stream →");
     h.get_by_label_contains("Clip keys off:");
     fs::remove_file(home().join("live")).unwrap();
     // A live stream's keys, then its folder gone.
@@ -466,9 +483,18 @@ fn snapshots_stream() {
     };
     let project = planned(json!([
         {"title": "Show the new build", "minutes": 15},
-        {"title": "Q&A", "minutes": 20},
+        // A line of Bangla, to see whether its conjuncts join (E-S9).
+        {"title": "দর্শকদের প্রশ্ন: স্ক্রিপ্ট আর ক্ষমতা", "minutes": 20},
         {"title": "Tease next week", "minutes": 5},
     ]));
+    // Clicks are off at 2x, so Set up is reached at 1x.
+    let mut h = open(obs_live);
+    until(&mut h, "the plan", |h| {
+        h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    press(&mut h, "Set up the stream →");
+    snap(&mut h, "stream-setup");
+    drop(h);
     let mut h = open_at(obs_live, 2.0);
     until(&mut h, "the plan", |h| {
         h.query_by_label("Plan").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())

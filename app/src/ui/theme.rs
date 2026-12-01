@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
-    TextStyle, Theme, Ui, Visuals, vec2,
+    TextStyle, Theme, Ui, Vec2, Visuals, vec2,
 };
 
 pub const APP: Color32 = Color32::from_rgb(0x0F, 0x10, 0x12);
@@ -17,6 +17,13 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x7C, 0xFF);
 pub const LIVE: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x4F);
 pub const READY: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
 pub const WARN: Color32 = Color32::from_rgb(0xF5, 0xA5, 0x24);
+/// Steps not reached yet, and the lines between steps.
+pub const FAINT: Color32 = Color32::from_rgb(0x5A, 0x5B, 0x61);
+
+/// The button that moves the stream on: Set up the stream, Go live.
+pub const GO: Vec2 = vec2(120.0, 36.0);
+/// The clip buttons' height while live.
+pub const CLIP_HEIGHT: f32 = 72.0;
 
 /// A 15 pt heading inside a page.
 pub fn section() -> TextStyle {
@@ -53,11 +60,15 @@ pub fn apply(ctx: &Context) -> bool {
 }
 
 /// SF Pro and SF Mono from the system, in front of egui's own fonts, which
-/// stay as the fallback (and for the icons). Never bundled: Apple's licence.
+/// stay as the fallback (and for the icons). After SF Pro, which has no
+/// Bangla letters, comes Kohinoor Bangla for chat and plan lines in Bangla.
+/// Never bundled: Apple's licence.
 fn fonts(ctx: &Context) -> bool {
     let mut defs = FontDefinitions::default();
     let mut loaded = true;
+    // Inserted at the front in turn, so the last one here comes first.
     for (name, file, family) in [
+        ("bangla", "KohinoorBangla.ttc", FontFamily::Proportional),
         ("sf-pro", "SFNS.ttf", FontFamily::Proportional),
         ("sf-mono", "SFNSMono.ttf", FontFamily::Monospace),
     ] {
@@ -70,7 +81,8 @@ fn fonts(ctx: &Context) -> bool {
                     .or_default()
                     .insert(0, name.into());
             }
-            Err(_) => loaded = false,
+            // A Mac without the Bangla font still has SF Pro.
+            Err(_) => loaded &= name == "bangla",
         }
     }
     ctx.set_fonts(defs);
