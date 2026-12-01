@@ -16,6 +16,7 @@ pub mod platform;
 pub mod prep;
 pub mod project;
 pub mod proxy;
+pub mod recordings;
 pub mod render;
 pub mod rounds;
 pub mod rtmp;

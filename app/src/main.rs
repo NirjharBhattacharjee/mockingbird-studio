@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         // whoever started it (through LaunchServices, the `open` waiting on
         // it), so only the live file and a running encoder hold it back.
         Some("encoder") if args.len() == 1 => {
-            let why = studio_core::live::stream_held().or_else(|| {
+            let why = studio_core::live::encoder_held().or_else(|| {
                 studio_core::encoder::running()
                     .map(|pid| format!("another encoder is running (pid {pid})"))
             });

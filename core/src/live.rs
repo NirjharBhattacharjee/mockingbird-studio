@@ -33,7 +33,9 @@ const ENDED: &str = "this stream has ended; markers are made while it's live";
 /// `[live] encoder` for Studio's own encoder.
 const STUDIO: &str = "studio";
 
-fn opt_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Timestamp>, D::Error> {
+pub(crate) fn opt_time<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Timestamp>, D::Error> {
     time(d).map(Some)
 }
 
@@ -140,7 +142,7 @@ fn get<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Option<T>> {
         .transpose()
 }
 
-fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>> {
+pub(crate) fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>> {
     Ok(get(p, key)?.unwrap_or_default())
 }
 
@@ -150,7 +152,7 @@ fn put<T: Serialize>(p: &mut Project, key: &str, v: &T) -> Result<()> {
     Ok(())
 }
 
-fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
+pub(crate) fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
     if v.is_empty() {
         p.rest.remove(key);
         return Ok(());
@@ -159,7 +161,7 @@ fn put_list<T: Serialize>(p: &mut Project, key: &str, v: &[T]) -> Result<()> {
 }
 
 /// The stream's `[live]`, refused if it hasn't started.
-fn started(p: &Project) -> Result<Live> {
+pub(crate) fn started(p: &Project) -> Result<Live> {
     get(p, "live")?.ok_or_else(|| "this stream hasn't started: stream_start first".into())
 }
 
@@ -210,6 +212,17 @@ pub fn stream_held() -> Option<String> {
             live_file().display()
         ),
     })
+}
+
+/// For the encoder process: why the live file keeps it from starting. The
+/// live stream's own encoder may, started again mid-stream (M9-8).
+pub fn encoder_held() -> Option<String> {
+    let own = live_path()
+        .filter(|d| !missing(d))
+        .and_then(|d| read(&d).ok())
+        .and_then(|p| get::<Live>(&p, "live").ok().flatten())
+        .is_some_and(|l| l.state == LiveState::Live && on_studio(&l));
+    if own { None } else { stream_held() }
 }
 
 /// The `project` argument, else the live stream.
@@ -270,6 +283,8 @@ pub fn view(p: &Project) -> Result<Value> {
         "plan": plan_v,
         "section": section,
         "markers": markers,
+        // Each file, once the encoder was started again mid-stream.
+        "recordings": crate::recordings::files(p)?,
         "suggestions": shown,
         "instructions": instructions,
     }))
@@ -337,7 +352,7 @@ fn section(plan: &[PlanItem], live: &Live, now: Timestamp) -> Value {
     })
 }
 
-fn view_of(dir: &Path) -> Result<Value> {
+pub(crate) fn view_of(dir: &Path) -> Result<Value> {
     let mut v = view(&read(dir)?)?;
     v["project"] = json!(dir);
     Ok(v)
@@ -530,20 +545,36 @@ fn check_go_live(dir: &Path, via: Via) -> Result<()> {
 pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
     let file = live_file();
+    // Live on Studio's encoder already: its encoder is started again if it
+    // has stopped (ENCODER.md, Record).
+    if live_path().is_some_and(|d| d == dir)
+        && get::<Live>(&read(&dir)?, "live")?
+            .is_some_and(|l| l.state == LiveState::Live && on_studio(&l))
+    {
+        return crate::recordings::restart(&dir, via);
+    }
     fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
     let studio = studio_chosen()?;
     // Started here, so stopped here if the start is refused.
     let mut ours = false;
     if studio {
-        if let Some(other) = live_path() {
-            return Err(format!(
-                "the stream in {} is live; stream_end it first",
-                other.display()
-            ));
+        match live_path() {
+            Some(other) if missing(&other) => return Err(stale_why(&other)),
+            Some(other) => {
+                return Err(format!(
+                    "the stream in {} is live; stream_end it first",
+                    other.display()
+                ));
+            }
+            None => {}
         }
         check_go_live(&dir, via)?;
         ours = crate::encoder::busy().is_none();
-        crate::encoder::start()?;
+        // A refused preview, said as a refused start.
+        crate::encoder::start(false).map_err(|e| {
+            e.strip_prefix("no preview now: ")
+                .map_or(e.clone(), str::to_string)
+        })?;
     }
     let running = store::locked(&file, || {
         match live_path() {
@@ -940,7 +971,9 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
                 a_file(r)?;
             }
             // Stopped, or dead: its file as it stands either way.
-            encoder = Some(crate::encoder::end());
+            let last = crate::encoder::end();
+            crate::recordings::ended(&dir, &last)?;
+            encoder = Some(last);
             if live.record_zero.is_none()
                 && let Some(zero) = crate::encoder::record_zero(&dir)
             {
