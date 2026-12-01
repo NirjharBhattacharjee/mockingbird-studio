@@ -203,7 +203,9 @@ fn the_runner_keeps_no_descriptor_it_was_started_with() {
     // still making is when a caller forks: the runner mustn't hold it open.
     let home = home("fds");
     let began = Instant::now();
-    let sh = format!("'{BIN}' job-start --kind tool --tool nap --values secs=1 --json 9>&1 | cat");
+    let sh = format!(
+        "set -o pipefail; '{BIN}' job-start --kind tool --tool nap --values secs=1 --json 9>&1 | cat"
+    );
     let out = Command::new("/bin/sh")
         .args(["-c", &sh])
         .env("MOCKINGBIRD_STUDIO_HOME", &home)

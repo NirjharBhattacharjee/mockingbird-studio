@@ -484,9 +484,14 @@ pub fn run_runner() -> ExitCode {
 /// forking on another thread can pass it down to us; held for the runner's
 /// life, it keeps that caller's reader waiting for EOF (issue #121).
 fn close_inherited() {
-    let fds: Vec<libc::c_int> = fs::read_dir("/dev/fd")
-        .into_iter()
-        .flatten()
+    let dir = match fs::read_dir("/dev/fd") {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("runner: can't list /dev/fd, inherited descriptors stay open: {e}");
+            return;
+        }
+    };
+    let fds: Vec<libc::c_int> = dir
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
         .filter(|fd| *fd > 2)
         .collect();
