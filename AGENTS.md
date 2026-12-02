@@ -8,8 +8,9 @@ first: it says what the app is and why it exists.
 Studio is the harness and the cloud layer for mockingbird. mockingbird
 edits. Studio takes a recording and one line, then plans a video, makes it,
 checks it and fixes it. A video can be any length and layout, chosen by the
-person making it. Heavy work may run in the cloud. Capture and broadcast
-stay on the device. Studio is AGPL-3.0. mockingbird stays MIT.
+person making it. Heavy work may run in the cloud, within the invariants
+below. Capture and broadcast stay on the device. Studio is AGPL-3.0.
+mockingbird stays MIT.
 
 The app is a Rust app: an MCP server, a job runner and one window. The
 window is Rust in `app/src/ui/`, built with egui (eframe).
@@ -49,8 +50,8 @@ and say so. Don't implement it quietly.
   cancelled, and gets only that video's folder and mockingbird's tools.
   Suggestions during a stream are written by the user's agent through an MCP
   tool. The app stores and shows them.
-- No licence key and no telemetry. Everything that runs on the user's own
-  machine is free, with no paywall or usage cap, and works without an
+- No licence key and no telemetry. Everything the app does on the user's
+  own machine is free, with no paywall or usage cap, and works without an
   account of the app's own. An optional hosted service, off until the user
   turns it on, may need an account, limits or payment. Apart from that
   service, the one sign-in is to the user's own Google account. It's used to
@@ -58,8 +59,9 @@ and say so. Don't implement it quietly.
   their own live chat (the `youtube.readonly` scope). Everything else on
   their machine works without it. A cloud render backend runs under the
   user's own cloud account, set up outside the app. The app keeps any cloud
-  credential only in the macOS Keychain or the platform's secret store. It
-  never goes into a project folder, a config file, a log or a tool's reply.
+  credential, the hosted service's sign-in included, only in the macOS
+  Keychain or the platform's secret store. A cloud credential never goes
+  into a project folder, a config file, a log or a tool's reply.
 - Network only for what the user asked for: the feeds they listed, downloads
   they approved, the YouTube upload they approved (Google's token
   and revoke addresses, `oauth2.googleapis.com/token` and
@@ -69,11 +71,15 @@ and say so. Don't implement it quietly.
   more: the broadcast itself, over RTMPS, to the ingest address of each
   platform they turned on, and the live chat of each of those platforms that
   has an API, read through that API. Nothing else. The agent CLI the user
-  configured, when the app starts it, may reach the model service it's set
-  up for. The app itself contacts no render machine, except that hosted
-  service, for jobs the user started. The render backend the user set in
-  `config.toml` may. Contacting the hosted service doesn't change what
-  mockingbird may be given or where it may run.
+  configured, when the app starts it for the morning scan or for a video the
+  user asked for, may reach only the model service it's set up for. The app
+  itself contacts no render machine, except that hosted service, for jobs
+  the user started. The render backend the user set in `config.toml` may.
+  The hosted service is sent only what that one job needs: not a token, not
+  a stream key, not another project. A job the user didn't start, such as a
+  scheduled one, isn't one of these jobs. A job an agent starts over MCP
+  counts only with the user's recorded approval. Contacting the hosted
+  service doesn't change what mockingbird may be given or where it may run.
 - mockingbird stays offline on this Mac. The one exception is the render
   backend the user chose, which may run mockingbird on a rented machine. It
   is given one render job's cuts and edit files and nothing else: not the

@@ -3,10 +3,10 @@
 Studio is the harness and the cloud layer for
 [mockingbird](https://github.com/NirjharBhattacharjee/mockingbird).
 mockingbird edits. Studio takes a recording and one line from you, then
-plans a video, makes it, checks it and fixes it. You can stream from it too.
-A video can be any length and layout, and you choose both. Heavy work may
-run in the cloud. Capture and broadcast stay on your device. The desktop app
-is Rust and egui, and there's no web app for the desktop.
+plans a video, makes it, checks it and fixes it. A video can be any length
+and layout, and you choose both. Heavy work may run in the cloud. Capture
+and broadcast stay on your device. The desktop app is Rust and egui, and
+there's no web app for the desktop.
 
 The harness and the cloud layer aren't built yet. What's here today is a
 local app that runs a video channel's pipeline, from a morning scan of the
@@ -32,8 +32,8 @@ is in [docs/LIVE.md](./docs/LIVE.md), and setting up OBS is in
 Being built: the app as the stream's encoder. It's to capture the screen,
 the camera and the sound, send the stream to several platforms at once with
 a layout for each, show your plan on a card your viewers can't see, and pop
-chat up on the stream. Not all of it works yet. The plan is in
-[docs/ENCODER.md](./docs/ENCODER.md), and OBS stays until it's done.
+chat up on the stream. Not all of it works yet, and OBS is the default until
+then. The plan is in [docs/ENCODER.md](./docs/ENCODER.md).
 
 The rest of this README is the first plan, written after doing the whole
 pipeline by hand once, on 24 November 2026.
@@ -208,18 +208,22 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
 - Go online except for what you asked for: the feeds you listed, assets you
   approved for download, and the upload to your own channel that you
   approved. Live streams add two: OBS on this Mac, and the render backend
-  you set, which is called only after a stream has ended. The encoder adds
-  two more, both only while you're live: the broadcast itself, sent over
-  RTMPS to the platforms you turned on, and reading your stream's chat. The
-  hosted service, if you turn it on, is contacted for the jobs you start. An
-  agent command you configured reaches its own model service.
-- Charge for, cap or ask an account for anything that runs on your machine.
+  you set, which is called only after a stream has ended. The encoder, as
+  it's built, adds two more, both only while you're live: the broadcast
+  itself, sent over RTMPS to the platforms you turned on, and reading your
+  stream's chat. The hosted service, if you turn it on, is contacted for the
+  jobs you start. An agent command you configured, when the app starts it for
+  the morning scan or for a video you asked for, may reach only the model
+  service it's set up for.
+- Charge for, cap or ask an account for anything the app does on your
+  machine.
   The only sign-in there is to your own Google account, for posting, and for
   reading your own live chat if you turn that on. Everything else works
   without it. An optional hosted service may need an account, have limits or
   cost money. It isn't built.
 - Ask for a licence key or send telemetry.
-- Keep a stream key anywhere but the Keychain.
+- Keep a stream key anywhere but the Keychain, or a cloud credential
+  anywhere but the Keychain or your system's secret store.
 
 ## License
 
