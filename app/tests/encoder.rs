@@ -468,6 +468,7 @@ fn record_makes_the_encoder_live_until_stopped() {
     let s = newer_status(&home);
     assert_eq!(s["state"], "live", "{s}");
     assert_eq!(s["until"], Value::Null, "{s}");
+    fs::write(home.join("live"), home.to_str().unwrap()).unwrap();
     let e = cli(&home, &["preview", "--on", "no"]).unwrap_err();
     assert!(e.contains("stream_end stops it"), "{e}");
     command(&home, "stop", json!({}));
@@ -1000,13 +1001,15 @@ fn a_stream_on_studios_encoder_starts_marks_and_ends() {
 /// starts; a refusal after the encoder started stops it again.
 #[test]
 fn a_start_with_a_problem_leaves_no_live_file() {
-    let platform = "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\n";
+    let platform = "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\nlayout = \"nope\"\n";
     let (home, d) = studio_stream("problem", platform);
     let _cleanup = Cleanup(home.clone());
     let keys = home.join("keys");
+    fs::create_dir_all(keys.join("mockingbird-studio-stream-key")).unwrap();
+    fs::write(keys.join("mockingbird-studio-stream-key/yt"), "key").unwrap();
     let env = [("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keys.to_str().unwrap())];
     let e = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap_err();
-    assert!(e.contains("yt has no stream key"), "{e}");
+    assert!(e.contains("yt uses no layout"), "{e}");
     assert!(!home.join("live").exists());
     assert!(lock_free(&home), "no encoder was started");
 

@@ -287,7 +287,7 @@ pub fn stream_key(name: &str) -> Result<Option<String>> {
     Ok(keychain::load(STREAM_KEYS, name)?.map(|k| String::from_utf8_lossy(&k).trim().to_string()))
 }
 
-fn has_key(name: &str) -> Result<bool> {
+pub(crate) fn has_key(name: &str) -> Result<bool> {
     Ok(keychain::load(STREAM_KEYS, name)?.is_some())
 }
 
@@ -449,6 +449,11 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 /// `go_live_check`: what Set up shows. `problems` stop a stream;
 /// `warnings` don't. With Studio's encoder, its permissions and sources too.
 pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
+    check(a.opt("project"), None)
+}
+
+/// `go_live_check` for the platforms that are on, or only those in `only`.
+pub(crate) fn check(project: Option<String>, only: Option<&[String]>) -> Result<Value> {
     let c = store::read_config()?;
     let layouts = layouts_of(&c)?;
     let mut problems = vec![];
@@ -456,10 +461,14 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
     let mut rows = vec![];
     let mut used: Vec<&str> = vec![];
     let mut kbps = 0.0;
-    for p in platforms_of(&c)?.iter().filter(|p| p.on) {
+    let picked = |p: &Platform| p.on && only.is_none_or(|o| o.contains(&p.name));
+    for p in platforms_of(&c)?.iter().filter(|p| picked(p)) {
         let key = has_key(&p.name)?;
         if !key {
-            problems.push(format!("{} has no stream key", p.name));
+            warnings.push(format!(
+                "{} has no stream key, so nothing would be sent to it",
+                p.name
+            ));
         }
         match layouts.iter().find(|l| l.name == p.layout) {
             Some(l) => {
@@ -472,7 +481,7 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
         }
         rows.push(json!({ "name": p.name, "layout": p.layout, "key": key }));
     }
-    if rows.is_empty() {
+    if rows.is_empty() && only.is_none() {
         warnings.push("no platform is on, so the stream would only record".to_string());
     }
     let live = c.rest.get("live");
@@ -498,7 +507,7 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
         }
         _ => {}
     }
-    let folder: Option<PathBuf> = match a.opt("project") {
+    let folder: Option<PathBuf> = match project {
         Some(p) => Some(crate::ops::project_dir(&p)?),
         None => live
             .and_then(|l| l.get("folder"))

@@ -125,7 +125,10 @@ fn noted(name: &str, args: &Value) -> Result<Value, String> {
             log(&format!("{on} answered"));
         }
         ("stream_start", _) => {
-            log("start");
+            log(match args["record_only"] == true {
+                true => "start record only",
+                false => "start",
+            });
             std::thread::sleep(Duration::from_millis(600));
             log("start refused");
             return Err("no room".into());
@@ -269,7 +272,7 @@ fn a_start_on_its_way_locks_the_sources_and_a_refused_one_stops_the_preview_left
     h.get_by_label("Record only").click();
     h.run_steps(2);
     until(&mut h, "the start", |_| {
-        logged().iter().any(|l| l == "start")
+        logged().iter().any(|l| l == "start record only")
     });
     assert!(!enabled(&h, "System sound"));
     let (_, icon, _) = PAGES.iter().find(|p| p.2 == "Videos").unwrap();
@@ -283,7 +286,7 @@ fn a_start_on_its_way_locks_the_sources_and_a_refused_one_stops_the_preview_left
         [
             "preview yes",
             "yes answered",
-            "start",
+            "start record only",
             "start refused",
             "preview no",
             "no answered"
@@ -375,16 +378,27 @@ fn a_chosen_source_that_isnt_there_says_so() {
 }
 
 #[test]
-fn a_problem_disables_both_buttons_until_the_key_is_pasted() {
-    let _one = setup(TWO);
-    key("youtube", "yt-secret-1");
+fn a_problem_disables_both_buttons() {
+    let _one = setup(&TWO.replace("vertical", "nope"));
     let mut h = open(sample, 1.0);
     until(&mut h, "the problem", |h| {
-        shows(h, "✕ instagram has no stream key")
+        shows(h, "✕ instagram uses no layout")
     });
     h.get_by_label("Fix what's marked ✕ above to go live.");
     assert!(!enabled(&h, "● Go live on 2 platforms"));
     assert!(!enabled(&h, "Record only"));
+}
+
+#[test]
+fn a_missing_key_is_warned_about_until_its_pasted() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the warning", |h| {
+        shows(h, "! instagram has no stream key")
+    });
+    assert!(enabled(&h, "● Go live on 2 platforms"));
+    assert!(enabled(&h, "Record only"));
     let field = Role::PasswordInput;
     h.get_by_role_and_label(field, "instagram").focus();
     h.run_steps(1);
@@ -398,8 +412,8 @@ fn a_problem_disables_both_buttons_until_the_key_is_pasted() {
         .click();
     h.run_steps(2);
     let stored = keychain().join("mockingbird-studio-stream-key/instagram");
-    until(&mut h, "the key stored and the problem gone", |h| {
-        stored.exists() && !shows(h, "✕ instagram")
+    until(&mut h, "the key stored and the warning gone", |h| {
+        stored.exists() && !shows(h, "! instagram")
     });
     assert_eq!(fs::read_to_string(&stored).unwrap(), "ig-pasted");
     let typed = h.get_by_role_and_label(field, "instagram");

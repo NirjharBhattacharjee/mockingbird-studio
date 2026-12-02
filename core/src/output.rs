@@ -4,14 +4,15 @@
 //! platform never holds up the encoder or another platform. A connection
 //! that drops is tried again after 1, 2, 4, 8, then every 15 seconds, and
 //! starts again at a keyframe it asks the encoder for. A stream key
-//! refused before it has ever connected is the end of that output.
+//! refused on the very first try is the end of that output.
 //!
 //! The key is in memory only. Errors come from `rtmp`, which names the
 //! platform and never the key or the address.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,8 @@ const BACKOFF: [u64; 5] = [1, 2, 4, 8, 15];
 const HELD: Duration = Duration::from_secs(30);
 /// How long closing goes on sending what's queued.
 const DRAIN: Duration = Duration::from_secs(1);
+/// How often a wait for the outputs to close reports.
+const CLOSING_TICK: Duration = Duration::from_secs(1);
 
 /// One FLV tag body for the connections, shared by every output it goes
 /// to. `time` is milliseconds since the stream went live.
@@ -63,19 +66,24 @@ pub struct Target {
     pub layout: String,
     /// Its chat is read while it's connected.
     pub chat: bool,
+    /// An encoder that died may have been sending here: its server can
+    /// still hold that session and refuse the key for a while.
+    pub restarted: bool,
 }
 
 /// Debug builds take `MOCKINGBIRD_STUDIO_INGEST`, an address on 127.0.0.1
 /// that every platform is sent to instead of its own, for tests.
 pub fn address(url: &str) -> String {
     crate::youtube::test_var("MOCKINGBIRD_STUDIO_INGEST")
-        .filter(|u| {
-            let rest = u
-                .strip_prefix("rtmp://127.0.0.1")
-                .or_else(|| u.strip_prefix("rtmps://127.0.0.1"));
-            rest.is_some_and(|r| r.starts_with(':') || r.starts_with('/'))
-        })
+        .filter(|u| on_this_mac(u))
         .unwrap_or_else(|| url.to_string())
+}
+
+fn on_this_mac(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("rtmp://127.0.0.1")
+        .or_else(|| url.strip_prefix("rtmps://127.0.0.1"));
+    rest.is_some_and(|r| r.starts_with(':') || r.starts_with('/'))
 }
 
 #[derive(Default)]
@@ -256,9 +264,12 @@ fn run(t: Target, s: Arc<Shared>) {
             None,
         );
         let error = match Publisher::connect(&t.platform, &t.url, &t.key) {
-            // Once it has connected the key is good: a refusal then is a
-            // server that still holds the connection that dropped.
-            Err(e) if !again && e.contains("refused the stream key") => {
+            // A refusal on the first try is a bad key. After that, or after
+            // an encoder that died, the server may still hold a session: a
+            // connection that dropped, or a try it took and we gave up on.
+            Err(e)
+                if tries == 0 && !again && !t.restarted && e.contains("refused the stream key") =>
+            {
                 eprintln!("encoder: {e}");
                 s.set("failed", Some(e));
                 lock(&s.queue).clear();
@@ -426,27 +437,54 @@ impl Output {
     }
 }
 
+/// Called with the outputs' views while they close.
+pub type Each<'a> = &'a mut dyn FnMut(&[Value]);
+
 /// Starts closing every output, all at once. The answer waits for their
 /// last views, until `within` from now: a connection that hangs on past
-/// that is left behind, for the process's end to drop.
-pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce() -> Vec<Value> {
+/// that is left behind, for the process's end to drop. While it waits it
+/// calls `each` with the views so far, about once a second.
+pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce(Each<'_>) -> Vec<Value> {
     let by = Instant::now() + within;
     let (done, closed) = mpsc::channel();
     let mut views = vec![];
+    let mut threads = vec![];
     for (i, o) in outputs.into_iter().enumerate() {
         let mut v = o.view();
         if v["state"] != "failed" {
             v["state"] = json!("stopped");
-            v["error"] = json!(format!("didn't close in {} seconds", within.as_secs()));
         }
         views.push(v);
         let done = done.clone();
-        std::thread::spawn(move || done.send((i, o.close())));
+        threads.push(Some(std::thread::spawn(move || {
+            let _ = done.send((i, o.close()));
+        })));
     }
-    move || {
+    move |each: Each<'_>| {
         drop(done);
-        while let Ok((i, v)) = closed.recv_timeout(by.saturating_duration_since(Instant::now())) {
-            views[i] = v;
+        let ended = loop {
+            let left = by.saturating_duration_since(Instant::now());
+            each(&views);
+            match closed.recv_timeout(left.min(CLOSING_TICK)) {
+                Ok((i, v)) => {
+                    views[i] = v;
+                    threads[i] = None;
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < by => {}
+                Err(e) => break e,
+            }
+        };
+        for (v, t) in views.iter_mut().zip(threads) {
+            if let Some(t) = t
+                && v["state"] != "failed"
+            {
+                // Gone without an answer: it panicked.
+                let gone = ended == RecvTimeoutError::Disconnected || t.is_finished();
+                v["error"] = json!(match gone {
+                    true => "closing it failed".to_string(),
+                    false => format!("didn't close in {} seconds", within.as_secs()),
+                });
+            }
         }
         views
     }
@@ -454,8 +492,9 @@ pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce() -> Vec
 
 /// The outputs for the platforms named, in that order. A platform that
 /// isn't in config.toml, is off, has no key or uses a layout not in
-/// `layouts` is a failed output that says why.
-pub fn open(names: &[String], layouts: &[&str]) -> Vec<Output> {
+/// `layouts` is a failed output that says why. `restarted`: this encoder
+/// takes over mid-stream from one that died.
+pub fn open(names: &[String], layouts: &[&str], restarted: bool) -> Vec<Output> {
     let list = store::read_config().and_then(|c| platform::platforms_of(&c));
     names
         .iter()
@@ -467,7 +506,7 @@ pub fn open(names: &[String], layouts: &[&str]) -> Vec<Output> {
             let Some(p) = p else {
                 return Output::failed(name, "", &format!("{name}: no such platform"));
             };
-            match target(p, layouts) {
+            match target(p, layouts, restarted) {
                 Ok(t) => Output::start(t),
                 Err(e) => Output::failed(name, &p.layout, &format!("{name}: {e}")),
             }
@@ -475,22 +514,28 @@ pub fn open(names: &[String], layouts: &[&str]) -> Vec<Output> {
         .collect()
 }
 
-fn target(p: &platform::Platform, layouts: &[&str]) -> Result<Target> {
+fn target(p: &platform::Platform, layouts: &[&str], restarted: bool) -> Result<Target> {
     if !p.on {
         return Err("it's turned off".into());
     }
     if !layouts.contains(&p.layout.as_str()) {
         return Err(format!("no layout {:?} is drawn", p.layout));
     }
+    let url = address(&p.url);
+    // A debug build's stand-in captures never leave this Mac.
+    if crate::encoder::capture() != "display" && !on_this_mac(&url) {
+        return Err("the test source is sent only to 127.0.0.1".into());
+    }
     let key = platform::stream_key(&p.name)?
         .filter(|k| !k.is_empty())
         .ok_or("it has no stream key")?;
     Ok(Target {
         platform: p.name.clone(),
-        url: address(&p.url),
+        url,
         key,
         layout: p.layout.clone(),
         chat: p.chat.as_deref() == Some("youtube"),
+        restarted,
     })
 }
 

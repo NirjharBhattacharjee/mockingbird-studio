@@ -62,6 +62,8 @@ pub struct State {
     flash: Option<(u64, Instant)>,
     /// Go live is waiting on `project_new` or `plan_set`.
     going_live: bool,
+    /// Record only was pressed, not Go live.
+    record_only: bool,
     polled: Option<Instant>,
     polling: bool,
     /// The newest stream not started yet has been looked for.
@@ -205,7 +207,7 @@ impl State {
             self.pictures.clear();
         } else {
             // A tick's or a mark's reply doesn't say OBS's or the encoder's
-            // state, and only the start says the stream records only.
+            // state, or that the stream records only.
             // `section` isn't carried: without it Now is worked out from the
             // plan the reply has, which is newer.
             for k in ["obs", "encoder", "record_only"] {
@@ -355,7 +357,7 @@ impl State {
                     self.save(b, if start { "plan_start" } else { "plan" });
                 } else if start {
                     self.start_after = false;
-                    b.send("stream_start", json!({"project": self.project()}), "start");
+                    b.send("stream_start", self.start_args(), "start");
                 }
             }
             "start" => {

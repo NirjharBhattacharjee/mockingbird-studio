@@ -300,7 +300,7 @@ fn the_upload_adds_up_per_platform_and_warns_over_75_percent() {
     assert!(warned(&c), "{c}");
     assert_eq!(c["problems"], json!([]));
 
-    // A platform switched off isn't counted; one with no key is a problem.
+    // A platform switched off isn't counted; one with no key is warned about.
     run("platform_set", json!({"name": "b", "on": "no"})).unwrap();
     run("platform_set", json!({"name": "c", "url": YT})).unwrap();
     let c = run("go_live_check", json!({})).unwrap();
@@ -308,7 +308,9 @@ fn the_upload_adds_up_per_platform_and_warns_over_75_percent() {
         (upload(&c) - 2.0 * 6128.0 * 1.05 / 1000.0).abs() < 1e-9,
         "{c}"
     );
-    assert_eq!(c["problems"], json!(["c has no stream key"]));
+    assert_eq!(c["problems"], json!([]));
+    let no_key = json!("c has no stream key, so nothing would be sent to it");
+    assert!(c["warnings"].as_array().unwrap().contains(&no_key), "{c}");
 }
 
 #[test]

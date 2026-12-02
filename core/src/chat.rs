@@ -32,28 +32,30 @@ const NO_BROADCAST: Duration = Duration::from_secs(30);
 /// After a refusal or a spent quota.
 const RETRY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(250);
+/// How long the end of a stream waits for a call to Google under way.
+const FINISH: Duration = Duration::from_secs(2);
 /// What `chat` returns at most.
 const RECENT: usize = 100;
 
-/// For `stream_start`: `{"label", "poll_seconds"}` when chat is read, else
-/// `{"off": why}`.
-pub(crate) fn plan(dir: &Path, via: Via) -> Value {
-    match reader_label(dir, via) {
+/// For `stream_start`, sending to the platforms `to`:
+/// `{"label", "poll_seconds"}` when chat is read, else `{"off": why}`.
+pub(crate) fn plan(dir: &Path, via: Via, to: &[String]) -> Value {
+    match reader_label(dir, via, to) {
         Ok(label) => json!({"label": label, "poll_seconds": poll_seconds()}),
         Err(why) => json!({ "off": why }),
     }
 }
 
-fn reader_label(dir: &Path, via: Via) -> Result<String> {
+fn reader_label(dir: &Path, via: Via, to: &[String]) -> Result<String> {
     if via == Via::Mcp {
         return Err("a stream started over MCP records only, so its chat isn't read".into());
     }
     let config = store::read_config()?;
     let reads = platform::platforms_of(&config)?
         .iter()
-        .any(|p| p.on && p.chat.as_deref() == Some("youtube"));
+        .any(|p| p.on && to.contains(&p.name) && p.chat.as_deref() == Some("youtube"));
     if !reads {
-        return Err("no platform that's on reads YouTube's chat".into());
+        return Err("no platform the stream is sent to reads YouTube's chat".into());
     }
     let p: Project = store::read(&dir.join(PROJECT_FILE))?;
     let label = upload::channel_of(&p, &config)?;
@@ -391,11 +393,17 @@ impl Chat {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Stops the reader and waits for its last call to Google to end.
-    pub fn finish(mut self) -> Value {
+    /// Stops the reader and waits up to `FINISH` for its last call to
+    /// Google to end. A call that takes longer is left for the process's
+    /// end to drop, and the view is the last it gave.
+    pub fn finish(self) -> Value {
         self.stop();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let by = Instant::now() + FINISH;
+        while let Some(t) = &self.thread
+            && !t.is_finished()
+            && Instant::now() < by
+        {
+            std::thread::sleep(Duration::from_millis(20));
         }
         let mut v = self.view();
         if v["state"] != "off" {
@@ -464,4 +472,30 @@ pub(crate) fn chat_show(a: &Args, _: Via) -> Result<Value> {
     }
     crate::encoder::command_with("chat_show", json!({ "id": id }))?;
     Ok(json!({ "shown": id }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call to Google that takes longer than the end of a stream waits
+    /// for doesn't hold it up.
+    #[test]
+    fn finishing_doesnt_wait_for_a_call_that_hangs() {
+        let c = Chat {
+            view: Arc::new(Mutex::new(
+                json!({"state": "reading", "count": 3, "error": null}),
+            )),
+            sending: Arc::default(),
+            stop: Arc::default(),
+            thread: Some(std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(60))
+            })),
+        };
+        let began = Instant::now();
+        let v = c.finish();
+        assert!(began.elapsed() < FINISH * 2, "{:?}", began.elapsed());
+        assert_eq!(v["state"], "stopped", "{v}");
+        assert_eq!(v["count"], 3, "{v}");
+    }
 }

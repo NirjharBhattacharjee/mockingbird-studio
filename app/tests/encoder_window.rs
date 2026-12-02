@@ -96,8 +96,10 @@ fn real(name: &str, args: &Value) -> Result<Value, String> {
     let mut cmd = Command::new(BIN);
     cmd.arg(name.replace('_', "-"));
     for (k, v) in args.as_object().into_iter().flatten() {
-        let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-        cmd.arg(format!("--{}", k.replace('_', "-"))).arg(v);
+        cmd.arg(format!("--{}", k.replace('_', "-")));
+        if v != true {
+            cmd.arg(v.as_str().map_or_else(|| v.to_string(), str::to_string));
+        }
     }
     let out = cmd.arg("--json").output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -324,7 +326,7 @@ fn record_only_goes_live_then_end_stream_shows_the_recording() {
     // Core's word on it stays past the next status poll.
     std::thread::sleep(Duration::from_millis(2500));
     h.run_steps(2);
-    h.get_by_label_contains("This stream records only: ");
+    h.get_by_label_contains("This stream records only, as asked");
     until(&mut h, "the timer running", 5, |h| shows(h, "0:00:0"));
     // Leaving Set up didn't stop the encoder it handed the stream.
     h.run_steps(5);

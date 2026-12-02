@@ -526,9 +526,10 @@ and video messages, and the acknowledgements a server expects.
   The encoder reads each one's URL and layout from `config.toml` and its
   key from the Keychain, and keeps the key in memory only. A platform that
   isn't there, is off, has no key or uses a layout that isn't drawn is a
-  `failed` output that says why. A key refused before the output has
-  connected is `failed` too, and isn't tried again. Once it has connected,
-  a refusal is a drop like any other. Each output's status line also has `dropped_frames`, and
+  `failed` output that says why. A key refused on the very first try is
+  `failed` too, and isn't tried again. After any other try, or in an
+  encoder started again mid-stream (`"restarted": true`), a refusal is a
+  drop like any other: the server may still hold the session before. Each output's status line also has `dropped_frames`, and
   `dropped` is their share of the video frames it was given. Frames before
   its first keyframe aren't counted.
 - A connection whose server stops sending, though it acknowledged before,
@@ -730,7 +731,7 @@ arguments can change in the task that builds each one.
 | `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. The CLI reads the key from stdin. |
 | `layouts` | | The built-in layouts and the ones in `config.toml`. |
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
-| `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. |
+| `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. A platform with no key is a warning: the others go live, and with no key for any of them `stream_start` is refused. |
 | `permission_ask` | what | Has macOS ask the user to let Studio use the camera or the microphone (`what` is `camera` or `mic`), through a new instance of Studio's bundle, and replies with the permissions. Welcome's and Set up's Ask buttons call it. Nothing else makes a prompt appear. |
 | `preview` | on | Starts or stops the encoder in its preview state. Refused while an upload or a render on the user's command is running. |
 | `chat` | project?, after? | Up to 100 recent messages from the stream's `chat.jsonl`, each with its line number, and `last`, the line to pass as `after` next time. |
@@ -746,7 +747,10 @@ Changed:
 - `stream_start`, with Studio as the encoder: makes the checks it makes
   today, then `go_live_check`. A problem refuses the start. It starts the
   encoder (or takes over the previewing one), begins the recording, and
-  connects the platforms that are on. `record_only` connects none.
+  connects the platforms that are on. `platforms` names fewer of them,
+  `record_only` connects none, and `[live]` keeps which. An encoder started
+  again mid-stream connects the same ones, unless it's told otherwise.
+  Starting, starting again and ending a stream happen one at a time.
 - `mark` works out the timecode from `record_zero` and asks OBS nothing.
 - `stream_status` adds the `encoder` block and the current section. It
   never asks OBS when Studio is the encoder.
@@ -760,7 +764,9 @@ of D3 (an approval through MCP posts private):
 
 - Over MCP, `stream_start` never goes on air. It starts a record-only
   stream and says so. Going live on a platform takes the window or the
-  CLI.
+  CLI. An encoder stopped mid-stream can be started again over MCP on a
+  record-only stream. On one that was on air it's refused, and the user
+  starts it again from the window or the CLI.
 - Over MCP, `platform_set`, `platform_remove` and `platform_key_set` are
   refused, so where the stream goes isn't changed through MCP and a key
   never passes through a chat.
@@ -851,7 +857,9 @@ there for every stream. `encoder` is there when Studio is the encoder.
 
 `state` is `preview`, `live`, `stopped` or `failed`. An output's `state`
 is `connecting`, `live`, `reconnecting` or `failed`, and `stopped` once
-the encoder has stopped. `chat.state` is
+the encoder has stopped, or has died. `closing` is true while a stopping
+encoder waits for its outputs to close. `stream_status` also has
+`record_only`: why the stream is sent nowhere, or null. `chat.state` is
 `reading`, `off` or `failed`.
 
 ## Security and privacy
