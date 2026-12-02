@@ -20,11 +20,14 @@ use objc2_av_foundation::{
     AVMediaTypeAudio, AVMediaTypeVideo,
 };
 use objc2_core_audio_types::AudioStreamPacketDescription;
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, kCFBooleanTrue};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, kCFBooleanTrue,
+};
 use objc2_core_media::{
     CMAudioFormatDescriptionCreate, CMAudioSampleBufferCreateReadyWithPacketDescriptions,
-    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime, kCMBlockBufferAssureMemoryNowFlag,
-    kCMSampleAttachmentKey_NotSync,
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSetAttachment, CMTime,
+    kCMAttachmentMode_ShouldPropagate, kCMBlockBufferAssureMemoryNowFlag,
+    kCMSampleAttachmentKey_NotSync, kCMSampleBufferAttachmentKey_GradualDecoderRefresh,
 };
 use objc2_foundation::{NSString, NSURL};
 use serde_json::{Value, json};
@@ -37,6 +40,8 @@ pub const FILE: &str = "recording.mov";
 pub const RESERVE: u64 = 256 << 20;
 /// AAC samples per packet.
 const PACKET: u64 = 1024;
+/// Samples the AAC encoder starts before the sound it was given.
+const PRIMING: i64 = 2112;
 /// Packets held while the first keyframe is awaited: about two seconds.
 const HELD: usize = 100;
 /// Frames held while the writer is busy: two seconds.
@@ -306,10 +311,32 @@ fn audio_sample(
             NonNull::from(&mut out),
         )
     };
-    NonNull::new(out)
+    let s = NonNull::new(out)
         .filter(|_| status == 0)
         .map(|s| unsafe { CFRetained::from_raw(s) })
-        .ok_or(format!("no sample for a sound packet ({status})"))
+        .ok_or(format!("no sample for a sound packet ({status})"))?;
+    // Each packet needs the one before it to decode. Told so, the writer
+    // states the priming in the file (`sgpd` and the edit list). Not told,
+    // it repeats the first packet three times and leaves 2112 samples of
+    // priming unsaid: AVFoundation knows to skip them, ffmpeg doesn't.
+    // The second key has no constant in the SDK: it's the one AVAssetReader
+    // puts on a file's own packets, and the writer ignores the first without
+    // it. If a macOS drops it, `the_file_states_the_sounds_priming` fails.
+    unsafe {
+        CMSetAttachment(
+            &s,
+            kCMSampleBufferAttachmentKey_GradualDecoderRefresh,
+            Some(CFNumber::new_i32(1).as_ref()),
+            kCMAttachmentMode_ShouldPropagate,
+        );
+        CMSetAttachment(
+            &s,
+            &CFString::from_static_str("IsGradualDecoderRefreshAuthoritative"),
+            Some(CFBoolean::new(true).as_ref()),
+            kCMAttachmentMode_ShouldPropagate,
+        );
+    }
+    Ok(s)
 }
 
 /// A recording being written. It starts at the first keyframe handed to
@@ -427,9 +454,10 @@ impl Recorder {
     }
 
     /// Writes AAC packet number `k` of the encoder's sound.
-    // ponytail: packet k is stamped k × 1024 samples, so the AAC encoder's
-    // priming (2112 samples, 44 ms) puts the sound that late against the
-    // picture. Stamp the priming as trimmed if anyone hears it.
+    // Decoded, packet k is the sound from sample k × 1024 − `PRIMING`, so
+    // that's its time. The file starts with the packet before the one that
+    // holds the first frame's time, to decode it; the writer's edit list
+    // hides what comes before the first frame.
     pub fn audio(&mut self, k: u64, packet: &[u8]) -> Result<(), String> {
         let Some(format) = &self.audio_format else {
             return Ok(());
@@ -441,11 +469,11 @@ impl Recorder {
             self.held.push((k, packet.to_vec()));
             return Ok(());
         };
-        let at = unsafe { CMTime::new((k * PACKET) as i64, RATE as i32) };
-        if seconds(at) < first {
+        let at = (k * PACKET) as i64 - PRIMING;
+        if (at + 2 * PACKET as i64) as f64 <= first * RATE as f64 {
             return Ok(());
         }
-        let s = audio_sample(packet, format, at)?;
+        let s = audio_sample(packet, format, unsafe { CMTime::new(at, RATE as i32) })?;
         let input = w.audio.as_ref().expect("a sound track with a format");
         self.dropped += w.append(input, &s)? as u64;
         Ok(())
@@ -629,7 +657,11 @@ impl Recording {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::encode::FPS;
+    use crate::sound::Sound;
 
     #[test]
     fn the_recording_stops_before_the_disk_is_full() {
@@ -680,6 +712,56 @@ mod tests {
         write(true, &mut q, &mut written);
         assert_eq!(written, [90, 91]);
         assert_eq!(q.dropped, QUEUED as u64 + 2);
+    }
+
+    /// Issue #198: the writer states the priming (`sgpd`) of packets from
+    /// `audio_sample`. It doesn't without both of the keys, and one of them
+    /// isn't in the SDK. Sound only, so no GPU.
+    #[test]
+    fn the_file_states_the_sounds_priming() {
+        let mut sound = Sound::test().unwrap();
+        let mut packets = sound.until(8 * FPS as u64).unwrap();
+        packets.extend(sound.finish().unwrap());
+        let format = audio_format(&sound.aac.cookie()).unwrap();
+        let dir = std::env::temp_dir().join(format!("record-priming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let kind = unsafe { AVFileTypeQuickTimeMovie }.unwrap();
+        let writer =
+            unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, kind) }.unwrap();
+        let audio = input(unsafe { AVMediaTypeAudio }, &format).unwrap();
+        unsafe {
+            writer.setMovieFragmentInterval(CMTime::new(2, 1));
+            writer.addInput(&audio);
+            assert!(writer.startWriting());
+            writer.startSessionAtSourceTime(CMTime::new(0, RATE as i32));
+        }
+        // The sound is the only track, so it takes the place of the video.
+        let w = Writer {
+            writer,
+            video: audio,
+            audio: None,
+        };
+        for (k, p) in packets.iter().enumerate().skip(1) {
+            let at = (k as u64 * PACKET) as i64 - PRIMING;
+            let s = audio_sample(p, &format, unsafe { CMTime::new(at, RATE as i32) }).unwrap();
+            let began = Instant::now();
+            while !unsafe { w.video.isReadyForMoreMediaData() } {
+                assert!(began.elapsed() < Duration::from_secs(10), "stuck at {k}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            w.put(&w.video, &s).unwrap();
+        }
+        w.finish().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(
+            file.windows(4).any(|b| b == b"sgpd"),
+            "the priming isn't in the file: ffmpeg plays the sound 44 ms late"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The gateway's review of #187: an encoder started again mid-stream
