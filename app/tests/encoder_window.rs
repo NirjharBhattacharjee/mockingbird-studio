@@ -167,6 +167,15 @@ fn shows(h: &Harness<App>, text: &str) -> bool {
     h.query_all_by_label_contains(text).next().is_some()
 }
 
+/// Waits until Set up has drawn its preview and `on=yes` has answered.
+/// The preview is drawn after the encoder's status file says it runs, and
+/// moves what's beside and below it: a click made before then misses.
+fn previewing(h: &mut Harness<App>) {
+    until(h, "the layout and on=yes answered", 10, |h| {
+        shows(h, "Horizontal 1920×1080") && STARTED.load(Ordering::SeqCst) == 1
+    });
+}
+
 /// The encoder's status, as its file says.
 fn encoder() -> Value {
     fs::read_to_string(home().join("encoder/status.json"))
@@ -220,17 +229,21 @@ fn closing_the_window_on_set_up_stops_the_encoder() {
 fn a_source_change_starts_the_preview_again() {
     let _one = setup();
     let mut h = open(real, 1.0);
-    until(&mut h, "the preview running", 10, |h| {
-        encoder()["state"] == "preview" && h.query_by_label("System sound").is_some()
+    previewing(&mut h);
+    until(&mut h, "the sources", 5, |h| {
+        h.query_by_label("System sound").is_some()
     });
     let first = encoder()["pid"].clone();
     h.get_by_label("System sound").click();
     h.run_steps(2);
+    // First, so a click that missed doesn't look like a restart that did.
+    until(&mut h, "the change saved", 5, |_| {
+        let config = fs::read_to_string(home().join("config.toml")).unwrap();
+        config.contains("system_sound = true")
+    });
     until(&mut h, "a new encoder", 15, |_| {
         encoder()["state"] == "preview" && encoder()["pid"] != first
     });
-    let config = fs::read_to_string(home().join("config.toml")).unwrap();
-    assert!(config.contains("system_sound = true"), "{config}");
     go(&mut h, "Videos");
     until(&mut h, "the preview stopped", 10, |_| lock_free());
 }
@@ -240,9 +253,7 @@ fn a_preview_that_dies_is_said_and_started_again() {
     let _one = setup();
     let mut h = open(real, 1.0);
     // Killed before on=yes answers, it would be a refused start.
-    until(&mut h, "the layout and on=yes answered", 10, |h| {
-        shows(h, "Horizontal 1920×1080") && STARTED.load(Ordering::SeqCst) == 1
-    });
+    previewing(&mut h);
     let first = encoder()["pid"].clone();
     let _ = Command::new("kill")
         .args(["-9", &first.to_string()])
@@ -304,9 +315,7 @@ fn a_refused_preview_says_which_job() {
 fn record_only_goes_live_then_end_stream_shows_the_recording() {
     let _one = setup();
     let mut h = open(filed, 1.0);
-    until(&mut h, "the preview running", 10, |_| {
-        encoder()["state"] == "preview"
-    });
+    previewing(&mut h);
     until(&mut h, "Record only on", 5, |h| {
         h.query_by_label("Record only")
             .is_some_and(|n| !n.accesskit_node().is_disabled())
