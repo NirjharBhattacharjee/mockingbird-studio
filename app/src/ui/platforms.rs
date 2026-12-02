@@ -77,6 +77,9 @@ pub struct State {
     layouts: Vec<Value>,
     /// Keys as pasted, by platform. Emptied as soon as they're sent.
     keys: HashMap<String, String>,
+    /// Why each list's last load failed.
+    platforms_error: Option<String>,
+    layouts_error: Option<String>,
     adding: Option<Adding>,
     /// The platform whose Remove waits for a second press.
     confirm: Option<String>,
@@ -97,13 +100,27 @@ impl State {
             self.pending -= 1;
         }
         // A refusal is already a toast; the next load shows what core has.
-        let Ok(v) = result else {
-            // Not after a load that failed, which would go on forever.
-            if !matches!(to, "platforms" | "layouts") {
-                b.quiet("platforms", json!({}), "platforms");
+        let v = match result {
+            Ok(v) => v,
+            // Not loaded again by itself, which would go on forever.
+            Err(e) if to == "platforms" => {
+                self.platforms_error = Some(e);
+                return;
             }
-            return;
+            Err(e) if to == "layouts" => {
+                self.layouts_error = Some(e);
+                return;
+            }
+            Err(_) => {
+                b.quiet("platforms", json!({}), "platforms");
+                return;
+            }
         };
+        match to {
+            "platforms" => self.platforms_error = None,
+            "layouts" => self.layouts_error = None,
+            _ => {}
+        }
         match to {
             "platforms" => self.platforms = v["platforms"].as_array().cloned().unwrap_or_default(),
             "layouts" => self.layouts = v["layouts"].as_array().cloned().unwrap_or_default(),
@@ -118,6 +135,18 @@ impl State {
     fn changed(&mut self, b: &Backend) {
         self.changes += 1;
         b.quiet("platforms", json!({}), "platforms");
+    }
+
+    /// Why a list failed to load, until one that works.
+    pub fn error(&self) -> Option<&str> {
+        let e = self.platforms_error.as_ref();
+        e.or(self.layouts_error.as_ref()).map(String::as_str)
+    }
+
+    /// Loads both lists.
+    pub fn load(&self, b: &Backend) {
+        b.quiet("platforms", json!({}), "platforms");
+        b.quiet("layouts", json!({}), "layouts");
     }
 
     /// A layout's `layouts` entry.
@@ -167,8 +196,7 @@ fn open(s: &mut State, b: &Backend, ctx: &Context) {
         // A key typed and left unsaved doesn't wait for the next visit.
         s.keys.clear();
         s.visit += 1;
-        b.quiet("platforms", json!({}), "platforms");
-        b.quiet("layouts", json!({}), "layouts");
+        s.load(b);
     }
 }
 
@@ -325,11 +353,12 @@ pub fn show(ui: &mut Ui) {
                 }
             });
         }
-        if s.adding.is_some() {
+        // Not without the list: a name that's taken would change that one.
+        if s.adding.is_some() && s.platforms_error.is_none() {
             if add(ui, s, b) {
                 s.adding = None;
             }
-        } else if ui.link("+ Add a platform").clicked() {
+        } else if s.platforms_error.is_none() && ui.link("+ Add a platform").clicked() {
             s.adding = Some(Adding::default());
         }
         if ui.link("How?").clicked()

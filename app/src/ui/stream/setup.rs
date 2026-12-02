@@ -817,13 +817,19 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             let why =
                 (problems && !check.is_null()).then_some("Fix what's marked ✕ above to go live.");
             let unchecked = st.check_error.as_ref().map(|e| format!("Can't check: {e}"));
-            if unchecked.is_some() && ui.button("Check again").clicked() {
+            let unlisted = platforms::with(ctx, |p, _| p.error().map(String::from))
+                .map(|e| format!("Can't list the platforms and layouts: {e}"));
+            if (unchecked.is_some() || unlisted.is_some()) && ui.button("Check again").clicked() {
                 st.asked = None;
+                platforms::with(ctx, |p, b| p.load(b));
             }
-            for line in [s.start_error.as_deref(), unchecked.as_deref(), why]
-                .into_iter()
-                .flatten()
-            {
+            let lines = [
+                s.start_error.as_deref(),
+                unchecked.as_deref(),
+                unlisted.as_deref(),
+                why,
+            ];
+            for line in lines.into_iter().flatten() {
                 ui.add(Label::new(line).wrap());
             }
         });

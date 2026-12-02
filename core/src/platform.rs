@@ -345,9 +345,7 @@ pub(crate) fn platform_set(a: &Args, via: Via) -> Result<Value> {
         let i = match list.iter().position(|p| p.name == name) {
             Some(i) => i,
             None => {
-                let url = a
-                    .opt("url")
-                    .ok_or(format!("{name} is new, so it needs url"))?;
+                let url = a.opt("url").ok_or("a new platform needs url")?;
                 list.push(Platform {
                     name: name.clone(),
                     url,

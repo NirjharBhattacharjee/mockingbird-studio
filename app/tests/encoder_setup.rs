@@ -597,6 +597,56 @@ fn checks_take_turns_and_one_that_errs_is_asked_again() {
     assert_eq!((most, n), (1, 3));
 }
 
+/// The operations that err the next time they're asked.
+static ERRS: Mutex<Vec<&str>> = Mutex::new(vec![]);
+
+/// [`sample`], with each of [`ERRS`] an error once.
+fn errs_once(name: &str, args: &Value) -> Result<Value, String> {
+    let mut errs = ERRS.lock().unwrap();
+    if let Some(i) = errs.iter().position(|e| *e == name) {
+        errs.remove(i);
+        return Err("the Keychain said no".into());
+    }
+    drop(errs);
+    sample(name, args)
+}
+
+#[test]
+fn check_again_brings_back_the_platforms_and_the_layouts() {
+    // Settings asks for the check once too.
+    for errs in [
+        vec!["platforms", "go_live_check", "go_live_check"],
+        vec!["platforms"],
+        vec!["layouts"],
+    ] {
+        let _one = setup(TWO);
+        key("youtube", "yt-secret-1");
+        *ERRS.lock().unwrap() = errs.clone();
+        let mut h = open(errs_once, 1.0);
+        let rows = |h: &Harness<App>| {
+            h.query_by_role_and_label(Role::CheckBox, "youtube")
+                .is_some()
+        };
+        let adds = |h: &Harness<App>| shows(h, "+ Add a platform");
+        until(&mut h, "Check again", |h| {
+            shows(h, "Check again") && ERRS.lock().unwrap().is_empty()
+        });
+        // Nothing comes back by itself.
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        let listed = !errs.contains(&"platforms");
+        assert_eq!((rows(&h), adds(&h)), (listed, listed), "{errs:?}");
+        assert!(!listed || !shows(&h, "System sound"), "{errs:?}");
+        h.get_by_label("Check again").click();
+        h.run_steps(2);
+        until(&mut h, "all of it back", |h| {
+            rows(h) && adds(h) && shows(h, "System sound") && !shows(h, "Check again")
+        });
+    }
+}
+
 /// How many times the platforms were listed.
 static LISTED: Mutex<usize> = Mutex::new(0);
 
