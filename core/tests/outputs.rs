@@ -5,6 +5,8 @@
 mod ingest;
 
 use std::fs;
+use std::io::Write;
+use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -182,6 +184,32 @@ fn a_server_that_accepts_then_drops_is_backed_off() {
     let n = of(&conns, A).len();
     assert!((2..=3).contains(&n), "{n} connections in 6 seconds");
     a.close();
+}
+
+/// A server that answers the handshake a byte at a time keeps a connect
+/// going: closing gives up on it, and the other output closes as it would.
+#[test]
+fn closing_isnt_held_up_by_a_connect_that_hangs() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = format!("rtmp://127.0.0.1:{}/live", l.local_addr().unwrap().port());
+    thread::spawn(move || {
+        let mut s = l.accept().unwrap().0;
+        for _ in 0..8 {
+            let _ = s.write_all(&[3]);
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let a = Output::start(target(&slow, "youtube", A));
+    let b = Output::start(target(&url, "instagram", B));
+    feed(&[&a, &b], 1.0, 2000);
+    let began = Instant::now();
+    let last = output::close_all(vec![a, b], Duration::from_secs(2))();
+    assert!(began.elapsed() < Duration::from_secs(4));
+    assert_eq!(last[0]["state"], "stopped", "{}", last[0]);
+    assert_eq!(last[0]["error"], "didn't close in 2 seconds");
+    assert_eq!(last[1]["state"], "stopped", "{}", last[1]);
+    assert!(last[1]["error"].is_null(), "{}", last[1]);
 }
 
 #[test]

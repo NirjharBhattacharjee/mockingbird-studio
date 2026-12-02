@@ -747,8 +747,8 @@ Changed:
 - `mark` works out the timecode from `record_zero` and asks OBS nothing.
 - `stream_status` adds the `encoder` block and the current section. It
   never asks OBS when Studio is the encoder.
-- `stream_end` closes the outputs, finishes the recording, and queues
-  `prep` with that file.
+- `stream_end` closes the outputs (10 seconds at most) while it finishes
+  the recording, and queues `prep` with that file.
 - `youtube_connect` takes `chat`, and `youtube_status` says whether a
   channel may read chat.
 

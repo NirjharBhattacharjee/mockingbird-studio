@@ -41,6 +41,9 @@ use crate::sound::{self, Mic, Sound};
 const PICTURE_EVERY: u64 = FPS as u64 / 5;
 const COMMANDS_EVERY: Duration = Duration::from_millis(250);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// How long the outputs are given to close. `stream_end` kills the encoder
+/// after 30 seconds.
+const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 pub fn run() -> ExitCode {
     studio_core::jobs::close_inherited();
@@ -562,16 +565,9 @@ fn serve() -> Result<(), String> {
         None => {}
     }
     drop(heard);
-    // Each output sends those last frames, unpublishes and closes, all at
-    // once, before the recording is finished.
-    let sent: Vec<Value> = std::thread::scope(|t| {
-        let closing: Vec<_> = outputs
-            .drain(..)
-            .map(|o| t.spawn(move || o.close()))
-            .collect();
-        closing.into_iter().filter_map(|c| c.join().ok()).collect()
-    });
-    flushed?;
+    // Each output sends those last frames, unpublishes and closes. The
+    // recording is finished meanwhile, so no connection holds it up.
+    let closed = output::close_all(outputs, CLOSE_WITHIN);
     if let Some(Err(e)) = recording.as_mut().map(Recording::finish) {
         eprintln!("encoder: {e}");
         record_error = Some(e);
@@ -579,7 +575,7 @@ fn serve() -> Result<(), String> {
     drop(pictures);
     let _ = writer.join();
     let mut s = status(
-        "stopped",
+        if flushed.is_ok() { "stopped" } else { "failed" },
         None,
         0.0,
         late as f64 / n.max(1) as f64,
@@ -589,7 +585,11 @@ fn serve() -> Result<(), String> {
         recording_view(&recording, &record_error, &into),
     );
     s["chat"] = chat.map_or(Value::Null, Chat::finish);
-    s["outputs"] = sent.into();
+    s["outputs"] = closed().into();
+    if let Err(e) = flushed {
+        eprintln!("encoder: {e}");
+        s["error"] = json!(e);
+    }
     encoder::write_status(s)
 }
 

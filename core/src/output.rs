@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -423,6 +423,32 @@ impl Output {
             self.shared.set("stopped", None);
         }
         self.view()
+    }
+}
+
+/// Starts closing every output, all at once. The answer waits for their
+/// last views, until `within` from now: a connection that hangs on past
+/// that is left behind, for the process's end to drop.
+pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce() -> Vec<Value> {
+    let by = Instant::now() + within;
+    let (done, closed) = mpsc::channel();
+    let mut views = vec![];
+    for (i, o) in outputs.into_iter().enumerate() {
+        let mut v = o.view();
+        if v["state"] != "failed" {
+            v["state"] = json!("stopped");
+            v["error"] = json!(format!("didn't close in {} seconds", within.as_secs()));
+        }
+        views.push(v);
+        let done = done.clone();
+        std::thread::spawn(move || done.send((i, o.close())));
+    }
+    move || {
+        drop(done);
+        while let Ok((i, v)) = closed.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            views[i] = v;
+        }
+        views
     }
 }
 

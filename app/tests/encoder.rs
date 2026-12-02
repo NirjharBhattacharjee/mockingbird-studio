@@ -659,10 +659,35 @@ fn a_full_disk_stops_the_recording_and_the_encoder_carries_on() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// Killed and reaped however the test ends.
+struct Kill(std::process::Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Turns on the platforms, as (name, URL, key), and answers the Keychain's
+/// stand-in that holds their keys.
+fn platforms(home: &Path, list: &[(&str, &str, &str)]) -> String {
+    let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
+    let keychain = home.join("keychain");
+    let keys = keychain.join("mockingbird-studio-stream-key");
+    fs::create_dir_all(&keys).unwrap();
+    for (name, url, key) in list {
+        config += &format!("\n[[platform]]\nname = \"{name}\"\nurl = \"{url}\"\n");
+        fs::write(keys.join(name), key).unwrap();
+    }
+    fs::write(home.join("config.toml"), config).unwrap();
+    keychain.to_str().unwrap().into()
+}
+
 /// `ffmpeg -listen 1` on a free port of 127.0.0.1, copying what it's sent
 /// under `key` into `out`. Answers the platform's URL and the process,
 /// once it's listening; a port taken meanwhile is tried again on another.
-fn ffmpeg_ingest(key: &str, out: &Path) -> (String, std::process::Child) {
+fn ffmpeg_ingest(key: &str, out: &Path) -> (String, Kill) {
     for _ in 0..5 {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -670,14 +695,16 @@ fn ffmpeg_ingest(key: &str, out: &Path) -> (String, std::process::Child) {
             .unwrap()
             .port();
         let url = format!("rtmp://127.0.0.1:{port}/live");
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-listen", "1", "-i"])
-            .arg(format!("{url}/{key}"))
-            .args(["-c", "copy", "-f", "flv"])
-            .arg(out)
-            .spawn()
-            .unwrap();
-        let (pid, at) = (child.id().to_string(), format!("-iTCP:{port}"));
+        let mut child = Kill(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-listen", "1", "-i"])
+                .arg(format!("{url}/{key}"))
+                .args(["-c", "copy", "-f", "flv"])
+                .arg(out)
+                .spawn()
+                .unwrap(),
+        );
+        let (pid, at) = (child.0.id().to_string(), format!("-iTCP:{port}"));
         let mut listening = false;
         // Asked of lsof: connecting would use up the one connection it takes.
         wait_for("ffmpeg to listen or end", 10, || {
@@ -686,7 +713,7 @@ fn ffmpeg_ingest(key: &str, out: &Path) -> (String, std::process::Child) {
                 .output()
                 .unwrap();
             listening = lsof.status.success();
-            listening || child.try_wait().unwrap().is_some()
+            listening || child.0.try_wait().unwrap().is_some()
         });
         if listening {
             return (url, child);
@@ -707,31 +734,11 @@ fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
     let _cleanup = Cleanup(home.clone());
     let (ka, kb) = ("key-one-SECRET", "key-two-SECRET");
     let (fa, fb) = (home.join("a.flv"), home.join("b.flv"));
-    let ((ua, mut a), (ub, mut b)) = (ffmpeg_ingest(ka, &fa), ffmpeg_ingest(kb, &fb));
-    // Both go however the test ends.
-    struct Kill(Vec<u32>);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            self.0.iter().for_each(|p| signal("-KILL", (*p).into()));
-        }
-    }
-    let _kill = Kill(vec![a.id(), b.id()]);
-    let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
-    config += &format!(
-        "\n[[platform]]\nname = \"youtube\"\nurl = \"{ua}\"\n\n[[platform]]\nname = \"x\"\nurl = \"{ub}\"\n"
-    );
-    fs::write(home.join("config.toml"), config).unwrap();
-    let keys = home.join("keychain/mockingbird-studio-stream-key");
-    fs::create_dir_all(&keys).unwrap();
-    fs::write(keys.join("youtube"), ka).unwrap();
-    fs::write(keys.join("x"), kb).unwrap();
-    let keychain = home.join("keychain");
+    let ((ua, mut a), (ub, b)) = (ffmpeg_ingest(ka, &fa), ffmpeg_ingest(kb, &fb));
+    let keychain = platforms(&home, &[("youtube", &ua, ka), ("x", &ub, kb)]);
     let env = [
         ("MOCKINGBIRD_STUDIO_CAPTURE", "test"),
-        (
-            "MOCKINGBIRD_STUDIO_KEYCHAIN_DIR",
-            keychain.to_str().unwrap(),
-        ),
+        ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.as_str()),
     ];
     let folder = home.join("s");
     fs::create_dir_all(&folder).unwrap();
@@ -748,7 +755,7 @@ fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
         live(&s, 0) && live(&s, 1)
     });
     std::thread::sleep(Duration::from_secs(20));
-    signal("-STOP", b.id().into());
+    signal("-STOP", b.0.id().into());
     wait_for("60 seconds recorded", 60, || {
         status(&home)["recording"]["seconds"]
             .as_f64()
@@ -768,11 +775,8 @@ fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
 
     command(&home, "stop", json!({}));
     wait_for("the encoder to stop", 30, || lock_free(&home));
-    assert!(a.wait().unwrap().success(), "ffmpeg ended badly");
-    signal("-KILL", b.id().into());
-    let _ = b.wait();
-    // Both reaped: their pids may be reused now.
-    std::mem::forget(_kill);
+    assert!(a.0.wait().unwrap().success(), "ffmpeg ended badly");
+    drop(b);
     for f in ["encoder/status.json", "encoder/log.txt"] {
         let text = fs::read_to_string(home.join(f)).unwrap();
         assert!(!text.contains("SECRET"), "a key in {f}");
@@ -788,6 +792,78 @@ fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
         .unwrap();
     let said = status(&home)["recording"]["seconds"].as_f64().unwrap();
     assert!((length - said).abs() < 2.0, "{length} against {said}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #154: the stream ends while one ingest has stopped reading and
+/// another answers the handshake a byte a second, which no timeout of the
+/// connection ends. The recording is finished without waiting for them,
+/// and the last status is written well inside `stream_end`'s 30 seconds.
+/// Needs the GPU, VideoToolbox and ffmpeg.
+#[test]
+#[ignore]
+fn a_stuck_output_doesnt_hold_up_the_recordings_end() {
+    let home = home("stuck");
+    let _cleanup = Cleanup(home.clone());
+    let (url, ffmpeg) = ffmpeg_ingest("key-one", &home.join("a.flv"));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = format!("rtmp://127.0.0.1:{}/live", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut s = l.accept().unwrap().0;
+        while s.write_all(&[3]).is_ok() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let keychain = platforms(
+        &home,
+        &[("youtube", &url, "key-one"), ("x", &slow, "key-two")],
+    );
+    let env = [
+        ("MOCKINGBIRD_STUDIO_CAPTURE", "test"),
+        ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.as_str()),
+    ];
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let out = run(&home, &["preview", "--on", "yes", "--json"], &env);
+    assert!(out.status.success(), "{out:?}");
+    command(
+        &home,
+        "record",
+        json!({"folder": folder, "platforms": ["youtube", "x"]}),
+    );
+    wait_for("the first output live", 15, || {
+        status(&home)["outputs"][0]["state"] == "live"
+    });
+    signal("-STOP", ffmpeg.0.id().into());
+    wait_for("15 seconds recorded", 30, || {
+        status(&home)["recording"]["seconds"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 15.0
+    });
+    let stopped = std::time::SystemTime::now();
+    command(&home, "stop", json!({}));
+    let took = wait_for("the encoder to stop", 20, || lock_free(&home));
+    let s = status(&home);
+    eprintln!("stopped in {took:?}: {}", s["outputs"]);
+    assert_eq!(s["state"], "stopped", "{s}");
+    for o in s["outputs"].as_array().unwrap() {
+        assert_eq!(o["state"], "stopped", "{o}");
+    }
+    let (r, file) = (&s["recording"], folder.join("recording.mov"));
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(r["writing"], false, "{r}");
+    assert_eq!(r["bytes"], meta.len(), "{r}");
+    // Before the outputs are given up on, not after.
+    let after = meta.modified().unwrap().duration_since(stopped).unwrap();
+    assert!(after < Duration::from_secs(5), "finished after {after:?}");
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+        .trim()
+        .parse()
+        .unwrap();
+    let said = r["seconds"].as_f64().unwrap();
+    assert!((length - said).abs() < 0.5, "{length} against {said}");
     fs::remove_dir_all(&home).unwrap();
 }
 
