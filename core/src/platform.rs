@@ -271,6 +271,12 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
+/// The platform's stream key, for the encoder's output only: never into
+/// a reply, a file or a log.
+pub fn stream_key(name: &str) -> Result<Option<String>> {
+    Ok(keychain::load(STREAM_KEYS, name)?.map(|k| String::from_utf8_lossy(&k).trim().to_string()))
+}
+
 fn has_key(name: &str) -> Result<bool> {
     Ok(keychain::load(STREAM_KEYS, name)?.is_some())
 }

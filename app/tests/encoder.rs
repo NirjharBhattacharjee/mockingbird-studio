@@ -659,6 +659,214 @@ fn a_full_disk_stops_the_recording_and_the_encoder_carries_on() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// Killed and reaped however the test ends.
+struct Kill(std::process::Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Turns on the platforms, as (name, URL, key), and answers the Keychain's
+/// stand-in that holds their keys.
+fn platforms(home: &Path, list: &[(&str, &str, &str)]) -> String {
+    let mut config = fs::read_to_string(home.join("config.toml")).unwrap();
+    let keychain = home.join("keychain");
+    let keys = keychain.join("mockingbird-studio-stream-key");
+    fs::create_dir_all(&keys).unwrap();
+    for (name, url, key) in list {
+        config += &format!("\n[[platform]]\nname = \"{name}\"\nurl = \"{url}\"\n");
+        fs::write(keys.join(name), key).unwrap();
+    }
+    fs::write(home.join("config.toml"), config).unwrap();
+    keychain.to_str().unwrap().into()
+}
+
+/// `ffmpeg -listen 1` on a free port of 127.0.0.1, copying what it's sent
+/// under `key` into `out`. Answers the platform's URL and the process,
+/// once it's listening; a port taken meanwhile is tried again on another.
+fn ffmpeg_ingest(key: &str, out: &Path) -> (String, Kill) {
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("rtmp://127.0.0.1:{port}/live");
+        let mut child = Kill(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-listen", "1", "-i"])
+                .arg(format!("{url}/{key}"))
+                .args(["-c", "copy", "-f", "flv"])
+                .arg(out)
+                .spawn()
+                .unwrap(),
+        );
+        let (pid, at) = (child.0.id().to_string(), format!("-iTCP:{port}"));
+        let mut listening = false;
+        // Asked of lsof: connecting would use up the one connection it takes.
+        wait_for("ffmpeg to listen or end", 10, || {
+            let lsof = Command::new("lsof")
+                .args(["-a", "-nP", "-p", &pid, &at, "-sTCP:LISTEN"])
+                .output()
+                .unwrap();
+            listening = lsof.status.success();
+            listening || child.0.try_wait().unwrap().is_some()
+        });
+        if listening {
+            return (url, child);
+        }
+    }
+    panic!("ffmpeg found no port to listen on");
+}
+
+/// Issue #154: the test source sent to two `ffmpeg -listen 1` ingests for
+/// 60 seconds. The second is stopped (SIGSTOP) a third of the way in: its
+/// output drops frames, while the first and the recording carry on. The
+/// first's file has both tracks and the length. No key is in the status
+/// or the log. Needs the GPU, VideoToolbox and ffmpeg.
+#[test]
+#[ignore]
+fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
+    let home = home("send");
+    let _cleanup = Cleanup(home.clone());
+    let (ka, kb) = ("key-one-SECRET", "key-two-SECRET");
+    let (fa, fb) = (home.join("a.flv"), home.join("b.flv"));
+    let ((ua, mut a), (ub, b)) = (ffmpeg_ingest(ka, &fa), ffmpeg_ingest(kb, &fb));
+    let keychain = platforms(&home, &[("youtube", &ua, ka), ("x", &ub, kb)]);
+    let env = [
+        ("MOCKINGBIRD_STUDIO_CAPTURE", "test"),
+        ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.as_str()),
+    ];
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let out = run(&home, &["preview", "--on", "yes", "--json"], &env);
+    assert!(out.status.success(), "{out:?}");
+    command(
+        &home,
+        "record",
+        json!({"folder": folder, "platforms": ["youtube", "x"]}),
+    );
+    let live = |s: &Value, i: usize| s["outputs"][i]["state"] == "live";
+    wait_for("both outputs live", 15, || {
+        let s = status(&home);
+        live(&s, 0) && live(&s, 1)
+    });
+    std::thread::sleep(Duration::from_secs(20));
+    signal("-STOP", b.0.id().into());
+    wait_for("60 seconds recorded", 60, || {
+        status(&home)["recording"]["seconds"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 60.0
+    });
+    let s = status(&home);
+    eprintln!("{}", s["outputs"]);
+    let (oa, ob) = (&s["outputs"][0], &s["outputs"][1]);
+    assert_eq!(oa["state"], "live", "{oa}");
+    assert_eq!(oa["dropped_frames"], 0, "{oa}");
+    // The test source compresses well below the layout's bitrate.
+    assert!(oa["kbps"].as_f64().unwrap() > 100.0, "{oa}");
+    assert!(ob["dropped_frames"].as_u64().unwrap() > 0, "{ob}");
+    assert!(s["recording"]["writing"] == true, "{s}");
+    assert_eq!(s["recording"]["dropped"], 0, "{s}");
+
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 30, || lock_free(&home));
+    assert!(a.0.wait().unwrap().success(), "ffmpeg ended badly");
+    drop(b);
+    for f in ["encoder/status.json", "encoder/log.txt"] {
+        let text = fs::read_to_string(home.join(f)).unwrap();
+        assert!(!text.contains("SECRET"), "a key in {f}");
+    }
+    let codecs = ffprobe(&["-show_entries", "stream=codec_name"], &fa);
+    assert!(
+        codecs.contains("h264") && codecs.contains("aac"),
+        "{codecs}"
+    );
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &fa)
+        .trim()
+        .parse()
+        .unwrap();
+    let said = status(&home)["recording"]["seconds"].as_f64().unwrap();
+    assert!((length - said).abs() < 2.0, "{length} against {said}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #154: the stream ends while one ingest has stopped reading and
+/// another answers the handshake a byte a second, which no timeout of the
+/// connection ends. The recording is finished without waiting for them,
+/// and the last status is written well inside `stream_end`'s 30 seconds.
+/// Needs the GPU, VideoToolbox and ffmpeg.
+#[test]
+#[ignore]
+fn a_stuck_output_doesnt_hold_up_the_recordings_end() {
+    let home = home("stuck");
+    let _cleanup = Cleanup(home.clone());
+    let (url, ffmpeg) = ffmpeg_ingest("key-one", &home.join("a.flv"));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = format!("rtmp://127.0.0.1:{}/live", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut s = l.accept().unwrap().0;
+        while s.write_all(&[3]).is_ok() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let keychain = platforms(
+        &home,
+        &[("youtube", &url, "key-one"), ("x", &slow, "key-two")],
+    );
+    let env = [
+        ("MOCKINGBIRD_STUDIO_CAPTURE", "test"),
+        ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.as_str()),
+    ];
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let out = run(&home, &["preview", "--on", "yes", "--json"], &env);
+    assert!(out.status.success(), "{out:?}");
+    command(
+        &home,
+        "record",
+        json!({"folder": folder, "platforms": ["youtube", "x"]}),
+    );
+    wait_for("the first output live", 15, || {
+        status(&home)["outputs"][0]["state"] == "live"
+    });
+    signal("-STOP", ffmpeg.0.id().into());
+    wait_for("15 seconds recorded", 30, || {
+        status(&home)["recording"]["seconds"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 15.0
+    });
+    let stopped = std::time::SystemTime::now();
+    command(&home, "stop", json!({}));
+    let took = wait_for("the encoder to stop", 20, || lock_free(&home));
+    let s = status(&home);
+    eprintln!("stopped in {took:?}: {}", s["outputs"]);
+    assert_eq!(s["state"], "stopped", "{s}");
+    for o in s["outputs"].as_array().unwrap() {
+        assert_eq!(o["state"], "stopped", "{o}");
+    }
+    let (r, file) = (&s["recording"], folder.join("recording.mov"));
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(r["writing"], false, "{r}");
+    assert_eq!(r["bytes"], meta.len(), "{r}");
+    // Before the outputs are given up on, not after.
+    let after = meta.modified().unwrap().duration_since(stopped).unwrap();
+    assert!(after < Duration::from_secs(5), "finished after {after:?}");
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+        .trim()
+        .parse()
+        .unwrap();
+    let said = r["seconds"].as_f64().unwrap();
+    assert!((length - said).abs() < 0.5, "{length} against {said}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 /// A stand-in OBS that only listens: a stream on Studio's encoder must
 /// never connect to it. Its settings file goes in `MOCKINGBIRD_STUDIO_OBS`.
 struct NoObs(std::net::TcpListener, PathBuf);

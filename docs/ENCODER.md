@@ -514,11 +514,27 @@ and video messages, and the acknowledgements a server expects.
   keyframe and counts what it dropped. A slow platform never holds up the
   encoder or another platform.
 - Each output reconnects on its own, waiting 1, 2, 4, 8, then 15 seconds
-  between tries, for as long as the stream is live.
+  between tries, for as long as the stream is live. A connection that
+  held for 30 seconds starts the waits over.
 - `rtmps://` only. Plain `rtmp://` would send the stream key unencrypted,
   so it's refused, except to `127.0.0.1` in a debug build for tests.
 - An output connects only to the URL of a platform that's on, and only
   between `stream_start` and `stream_end`.
+- The `record` command names them: `{"folder": …, "platforms": ["youtube"]}`.
+  The encoder reads each one's URL and layout from `config.toml` and its
+  key from the Keychain, and keeps the key in memory only. A platform that
+  isn't there, is off, has no key or uses a layout that isn't drawn is a
+  `failed` output that says why. A key refused before the output has
+  connected is `failed` too, and isn't tried again. Once it has connected,
+  a refusal is a drop like any other. Each output's status line also has `dropped_frames`, and
+  `dropped` is their share of the video frames it was given. Frames before
+  its first keyframe aren't counted.
+- A connection whose server stops sending, though it acknowledged before,
+  is dropped once it owes two acknowledgement windows and has said nothing
+  for 10 seconds. A server that never acknowledges is caught by the 5
+  second write timeout instead.
+- `MOCKINGBIRD_STUDIO_INGEST` (debug builds) sends every platform to an
+  address on `127.0.0.1` instead of its own.
 
 ### Platforms and keys
 
@@ -731,8 +747,8 @@ Changed:
 - `mark` works out the timecode from `record_zero` and asks OBS nothing.
 - `stream_status` adds the `encoder` block and the current section. It
   never asks OBS when Studio is the encoder.
-- `stream_end` closes the outputs, finishes the recording, and queues
-  `prep` with that file.
+- `stream_end` closes the outputs (10 seconds at most) while it finishes
+  the recording, and queues `prep` with that file.
 - `youtube_connect` takes `chat`, and `youtube_status` says whether a
   channel may read chat.
 
@@ -831,7 +847,8 @@ there for every stream. `encoder` is there when Studio is the encoder.
 ```
 
 `state` is `preview`, `live`, `stopped` or `failed`. An output's `state`
-is `connecting`, `live`, `reconnecting` or `failed`. `chat.state` is
+is `connecting`, `live`, `reconnecting` or `failed`, and `stopped` once
+the encoder has stopped. `chat.state` is
 `reading`, `off` or `failed`.
 
 ## Security and privacy

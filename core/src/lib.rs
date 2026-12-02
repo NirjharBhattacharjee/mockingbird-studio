@@ -12,6 +12,7 @@ pub mod mockingbird;
 pub mod niche;
 pub mod obs;
 pub mod ops;
+pub mod output;
 pub mod platform;
 pub mod poll;
 pub mod prep;

@@ -69,7 +69,7 @@ fn seconds(t: CMTime) -> f64 {
 }
 
 /// Whether an encoded frame can start a file: a keyframe.
-fn keyframe(s: &CMSampleBuffer) -> bool {
+pub(crate) fn keyframe(s: &CMSampleBuffer) -> bool {
     let Some(list) = (unsafe { s.sample_attachments_array(false) }) else {
         return true;
     };

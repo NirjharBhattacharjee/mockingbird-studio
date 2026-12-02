@@ -13,6 +13,7 @@ mod encode;
 mod pipeline;
 mod process;
 mod record;
+mod send;
 mod sound;
 mod test_source;
 

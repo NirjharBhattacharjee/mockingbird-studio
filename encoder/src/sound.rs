@@ -427,7 +427,8 @@ impl Aac {
         Ok(packets)
     }
 
-    /// The encoder's AudioSpecificConfig (its magic cookie), which the
+    /// The encoder's magic cookie, an MPEG-4 ES descriptor that holds its
+    /// AudioSpecificConfig (send.rs takes it out), which the
     /// recording (M9-3) and FLV's sequence header (M10) carry.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn cookie(&self) -> Vec<u8> {

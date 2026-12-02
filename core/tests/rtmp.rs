@@ -2,192 +2,19 @@
 //! the handshake and the commands and keeps the tags it's sent. One
 //! ignored test publishes to `ffmpeg -listen 1` instead.
 
+mod ingest;
+
 use std::fs;
-use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use studio_core::flv::{self, Amf, Metadata, encode_all};
-use studio_core::rtmp::{self, ChunkReader, Publisher, chunk_message};
+use ingest::{Rules, server, tls_server};
+use studio_core::flv::{self, Amf, Metadata};
+use studio_core::rtmp::{Publisher, SILENT};
 
 const KEY: &str = "abcd-SECRET-key-1234";
-
-#[derive(Default, Clone, Copy)]
-struct Rules {
-    refuse: bool,
-    /// Drop the connection after this many audio, video or data messages.
-    cut_after: Option<usize>,
-    /// After deleteStream, send pings until the client goes, never closing.
-    ping_forever: bool,
-}
-
-#[derive(Default)]
-struct Got {
-    commands: Vec<Vec<Amf>>,
-    tags: Vec<(u8, u32, Vec<u8>)>,
-    off_stream: usize,
-    acks: usize,
-    pongs: usize,
-    cut_at: Option<Instant>,
-}
-
-fn reply<S: Write>(s: &mut S, kind: u8, payload: &[u8]) {
-    let mut out = Vec::new();
-    chunk_message(
-        &mut out,
-        if kind == rtmp::COMMAND { 3 } else { 2 },
-        kind,
-        0,
-        0,
-        payload,
-        128,
-    );
-    s.write_all(&out).unwrap();
-    s.flush().unwrap();
-}
-
-fn info(level: &str, code: &str, description: &str) -> Amf {
-    Amf::Object(vec![
-        ("level".into(), Amf::str(level)),
-        ("code".into(), Amf::str(code)),
-        ("description".into(), Amf::str(description)),
-    ])
-}
-
-fn serve<S: Read + Write>(mut s: S, rules: Rules) -> Got {
-    let mut c = vec![0u8; 1537];
-    s.read_exact(&mut c).unwrap();
-    assert_eq!(c[0], 3);
-    let s1: Vec<u8> = (0..1536u32).map(|i| (i * 7) as u8).collect();
-    let mut out = vec![3];
-    out.extend_from_slice(&s1);
-    out.extend_from_slice(&c[1..]);
-    s.write_all(&out).unwrap();
-    s.flush().unwrap();
-    let mut c2 = vec![0u8; 1536];
-    s.read_exact(&mut c2).unwrap();
-    assert_eq!(c2, s1, "C2 echoes S1");
-
-    let mut got = Got::default();
-    let mut r = ChunkReader::default();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match s.read(&mut buf) {
-            Ok(0) | Err(_) => return got,
-            Ok(n) => n,
-        };
-        r.push(&buf[..n]);
-        while let Some(m) = r.message().unwrap() {
-            let p = &m.payload;
-            match m.kind {
-                rtmp::SET_CHUNK_SIZE => {
-                    r.chunk = u32::from_be_bytes(p[..4].try_into().unwrap()) as usize
-                }
-                rtmp::ACK => got.acks += 1,
-                rtmp::USER_CONTROL if p[..2] == [0, 7] => got.pongs += 1,
-                rtmp::COMMAND => {
-                    let cmd = Amf::decode_all(p).unwrap();
-                    let txn = cmd[1].clone();
-                    let result = |v: Vec<Amf>| {
-                        let mut all = vec![Amf::str("_result"), txn.clone()];
-                        all.extend(v);
-                        encode_all(&all)
-                    };
-                    match cmd[0].as_str().unwrap() {
-                        "connect" => {
-                            // A small window, so the client has to acknowledge.
-                            reply(&mut s, rtmp::WINDOW, &64u32.to_be_bytes());
-                            reply(&mut s, rtmp::PEER_BANDWIDTH, &[0, 0x26, 0x25, 0xA0, 2]);
-                            reply(&mut s, rtmp::USER_CONTROL, &[0, 6, 0, 0, 1, 2]);
-                            let ok = info("status", "NetConnection.Connect.Success", "ok");
-                            reply(&mut s, rtmp::COMMAND, &result(vec![Amf::Null, ok]));
-                        }
-                        "FCPublish" => {
-                            let v = [Amf::str("onFCPublish"), Amf::Number(0.0), Amf::Null];
-                            reply(&mut s, rtmp::COMMAND, &encode_all(&v));
-                        }
-                        "createStream" => {
-                            let r = result(vec![Amf::Null, Amf::Number(1.0)]);
-                            reply(&mut s, rtmp::COMMAND, &r);
-                        }
-                        "publish" => {
-                            let i = if rules.refuse {
-                                let d = format!("Stream key {KEY} is not valid");
-                                info("error", "NetStream.Publish.BadName", &d)
-                            } else {
-                                info("status", "NetStream.Publish.Start", "publishing")
-                            };
-                            let v = [Amf::str("onStatus"), Amf::Number(0.0), Amf::Null, i];
-                            reply(&mut s, rtmp::COMMAND, &encode_all(&v));
-                        }
-                        "deleteStream" if rules.ping_forever => {
-                            got.commands.push(cmd);
-                            let mut out = Vec::new();
-                            let ping = [0, 6, 0, 0, 0, 1];
-                            chunk_message(&mut out, 2, rtmp::USER_CONTROL, 0, 0, &ping, 128);
-                            while s.write_all(&out).and_then(|_| s.flush()).is_ok() {
-                                thread::sleep(Duration::from_millis(20));
-                            }
-                            return got;
-                        }
-                        _ => {}
-                    }
-                    got.commands.push(cmd);
-                }
-                flv::AUDIO | flv::VIDEO | flv::SCRIPT => {
-                    got.off_stream += (m.stream != 1) as usize;
-                    got.tags.push((m.kind, m.time, m.payload));
-                    if Some(got.tags.len()) == rules.cut_after {
-                        got.cut_at = Some(Instant::now());
-                        return got;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn server(rules: Rules) -> (String, JoinHandle<Got>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("rtmp://127.0.0.1:{}/live", l.local_addr().unwrap().port());
-    let h = thread::spawn(move || {
-        let (s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        serve(s, rules)
-    });
-    (url, h)
-}
-
-fn tls_server() -> (String, RootCertStore, JoinHandle<Got>) {
-    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let cert = CertificateDer::from(made.cert.der().to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key)
-    .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert).unwrap();
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("rtmps://127.0.0.1:{}/live", l.local_addr().unwrap().port());
-    let h = thread::spawn(move || {
-        let (s, _) = l.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-        serve(rustls::StreamOwned::new(conn, s), Rules::default())
-    });
-    (url, roots, h)
-}
 
 fn meta() -> Metadata {
     Metadata {
@@ -336,6 +163,36 @@ fn a_cut_connection_errors_within_5_seconds() {
         cut.elapsed()
     );
     assert!(e.starts_with("YouTube: "), "{e}");
+}
+
+/// Issue #154: a server that acknowledged once, then owes two windows
+/// and has said nothing for 10 seconds, has gone without saying so.
+#[test]
+fn a_server_gone_quiet_is_dropped_after_10_seconds() {
+    let (url, srv) = server(Rules {
+        ack_once: true,
+        ..Rules::default()
+    });
+    let mut p = Publisher::connect("YouTube", &url, KEY).unwrap();
+    let frame = flv::avc_frame(false, 0, &[7; 100_000]);
+    let start = Instant::now();
+    let mut time = 0;
+    let e = loop {
+        if let Err(e) = p.send(flv::VIDEO, time, &frame) {
+            break e;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no error");
+        time += 33;
+        thread::sleep(Duration::from_millis(5));
+    };
+    let took = start.elapsed();
+    assert!(
+        took >= SILENT && took < SILENT + Duration::from_secs(3),
+        "{took:?}"
+    );
+    assert_eq!(e, "YouTube: the server has sent nothing for 10 seconds");
+    drop(p);
+    srv.join().unwrap();
 }
 
 /// Rebuilds a tag ffmpeg wrote with `flv`'s functions.
