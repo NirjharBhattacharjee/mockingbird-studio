@@ -208,4 +208,13 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
 
 ## License
 
-MIT
+Studio is licensed under the GNU Affero General Public License, version 3
+([LICENSE](./LICENSE), `AGPL-3.0-only`). Contributions are signed off under
+the DCO. There's no CLA.
+
+It used to be MIT. Everything published before the commit that added
+[LICENSE-MIT](./LICENSE-MIT) was released under the MIT licence and stays
+MIT. That file keeps the licence text and copyright notice for that code.
+
+[mockingbird](https://github.com/NirjharBhattacharjee/mockingbird) is a
+separate project and stays MIT.
