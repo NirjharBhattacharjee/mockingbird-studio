@@ -321,7 +321,7 @@ fn audio_sample(
     // priming unsaid: AVFoundation knows to skip them, ffmpeg doesn't.
     // The second key has no constant in the SDK: it's the one AVAssetReader
     // puts on a file's own packets, and the writer ignores the first without
-    // it. If a macOS drops it, the drift test in app/tests/encoder.rs fails.
+    // it. If a macOS drops it, `the_file_states_the_sounds_priming` fails.
     unsafe {
         CMSetAttachment(
             &s,
@@ -657,7 +657,11 @@ impl Recording {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::encode::FPS;
+    use crate::sound::Sound;
 
     #[test]
     fn the_recording_stops_before_the_disk_is_full() {
@@ -708,6 +712,56 @@ mod tests {
         write(true, &mut q, &mut written);
         assert_eq!(written, [90, 91]);
         assert_eq!(q.dropped, QUEUED as u64 + 2);
+    }
+
+    /// Issue #198: the writer states the priming (`sgpd`) of packets from
+    /// `audio_sample`. It doesn't without both of the keys, and one of them
+    /// isn't in the SDK. Sound only, so no GPU.
+    #[test]
+    fn the_file_states_the_sounds_priming() {
+        let mut sound = Sound::test().unwrap();
+        let mut packets = sound.until(8 * FPS as u64).unwrap();
+        packets.extend(sound.finish().unwrap());
+        let format = audio_format(&sound.aac.cookie()).unwrap();
+        let dir = std::env::temp_dir().join(format!("record-priming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let kind = unsafe { AVFileTypeQuickTimeMovie }.unwrap();
+        let writer =
+            unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, kind) }.unwrap();
+        let audio = input(unsafe { AVMediaTypeAudio }, &format).unwrap();
+        unsafe {
+            writer.setMovieFragmentInterval(CMTime::new(2, 1));
+            writer.addInput(&audio);
+            assert!(writer.startWriting());
+            writer.startSessionAtSourceTime(CMTime::new(0, RATE as i32));
+        }
+        // The sound is the only track, so it takes the place of the video.
+        let w = Writer {
+            writer,
+            video: audio,
+            audio: None,
+        };
+        for (k, p) in packets.iter().enumerate().skip(1) {
+            let at = (k as u64 * PACKET) as i64 - PRIMING;
+            let s = audio_sample(p, &format, unsafe { CMTime::new(at, RATE as i32) }).unwrap();
+            let began = Instant::now();
+            while !unsafe { w.video.isReadyForMoreMediaData() } {
+                assert!(began.elapsed() < Duration::from_secs(10), "stuck at {k}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            w.put(&w.video, &s).unwrap();
+        }
+        w.finish().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(
+            file.windows(4).any(|b| b == b"sgpd"),
+            "the priming isn't in the file: ffmpeg plays the sound 44 ms late"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The gateway's review of #187: an encoder started again mid-stream

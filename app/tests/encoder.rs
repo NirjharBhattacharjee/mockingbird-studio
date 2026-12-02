@@ -30,6 +30,14 @@ impl Drop for Cleanup {
                 .args(["-9", pid.trim()])
                 .stderr(Stdio::null())
                 .status();
+            // Not `wait_for`: a panic in here would abort the other tests.
+            let began = Instant::now();
+            while !lock_free(&self.0) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !lock_free(&self.0) {
+                eprintln!("the encoder (pid {}) outlived kill -9", pid.trim());
+            }
         }
     }
 }
@@ -1359,29 +1367,19 @@ fn tick_offsets(file: &Path, from: f64, secs: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Removes a folder when dropped, so a failed assert leaves no recording.
-struct Remove(PathBuf);
-
-impl Drop for Remove {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Issues #149 (E-S6) and #198: the test source recorded for two hours
 /// (`MOCKINGBIRD_STUDIO_DRIFT_SECONDS` shortens it; at least 70 s), then how
 /// late the tick sounds against where it shows, over the minute after the
 /// first two seconds and the minute before the last two. Sound and picture
 /// must line up within 10 ms at both ends, so the AAC priming has to be
-/// trimmed from the file's times. Both ends are printed either way.
+/// trimmed from the file's times. Both ends are printed before anything is
+/// asserted of them, and a run that fails keeps its recording.
 #[test]
 #[ignore]
 fn sound_and_picture_stay_together_over_two_hours() {
     let secs: f64 =
         std::env::var("MOCKINGBIRD_STUDIO_DRIFT_SECONDS").map_or(7200.0, |s| s.parse().unwrap());
     let home = home("drift");
-    // Dropped in reverse: the encoder is killed, then the folder goes.
-    let _remove = Remove(home.clone());
     let _cleanup = Cleanup(home.clone());
     let folder = record_test_source(&home, secs, &[]);
     command(&home, "stop", json!({}));
@@ -1391,21 +1389,19 @@ fn sound_and_picture_stay_together_over_two_hours() {
         .trim()
         .parse()
         .unwrap();
-    eprintln!("recorded {length:.3} s of {secs}");
-    assert!(length >= secs - 1.0, "only {length:.3} s of {secs}");
+    eprintln!("recorded {length:.3} s of {secs} in {}", file.display());
     // The median, so one tick the filter caught early doesn't move it.
     let median = |v: &[f64]| {
         let mut v = v.to_vec();
         v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
     };
     let mut at = vec![];
-    for (name, from) in [("start", 2.0), ("end", length - 62.0)] {
+    for (name, from) in [("start", 2.0), ("end", (length - 62.0).max(0.0))] {
         let v = tick_offsets(&file, from, 60.0);
-        assert!(v.len() >= 50, "{name}: only {} ticks matched", v.len());
         let (lo, hi) = v
             .iter()
-            .fold((f64::MAX, f64::MIN), |(l, h), &d| (l.min(d), h.max(d)));
+            .fold((f64::NAN, f64::NAN), |(l, h), &d| (l.min(d), h.max(d)));
         eprintln!(
             "{name}: {} ticks from {from:.0} s, sound is a median {:.1} ms behind (min {:.1}, max {:.1})",
             v.len(),
@@ -1413,10 +1409,16 @@ fn sound_and_picture_stay_together_over_two_hours() {
             lo * 1e3,
             hi * 1e3,
         );
-        at.push(median(&v));
+        at.push((name, v.len(), median(&v)));
     }
-    eprintln!("drift over {length:.0} s: {:.1} ms", (at[1] - at[0]) * 1e3);
-    for (name, a) in ["start", "end"].iter().zip(&at) {
+    eprintln!(
+        "drift over {length:.0} s: {:.1} ms",
+        (at[1].2 - at[0].2) * 1e3
+    );
+    assert!(length >= secs - 1.0, "only {length:.3} s of {secs}");
+    for (name, ticks, a) in at {
+        assert!(ticks >= 50, "{name}: only {ticks} ticks matched");
         assert!(a.abs() < 0.010, "{name}: sound is {:.1} ms behind", a * 1e3);
     }
+    fs::remove_dir_all(&home).unwrap();
 }
