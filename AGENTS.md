@@ -80,8 +80,8 @@ and say so. Don't implement it quietly.
   everything the window does, so every step can be tested headless.
 - A render or long job never depends on the chat that started it.
 - Every approval is written to the project's `project.toml` with the time.
-- MIT, DCO sign-off, no CLA. Don't copy code under a licence that isn't
-  MIT-compatible. OBS is GPL, so none of it is ported.
+- AGPL-3.0, DCO sign-off, no CLA. Don't copy code under a licence that
+  isn't MIT-compatible. OBS is GPL, so none of it is ported.
 
 ## Workflow
 
