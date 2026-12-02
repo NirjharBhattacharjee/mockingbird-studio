@@ -628,3 +628,57 @@ fn a_key_set_puts_nothing_new_on_air() {
     assert!(of(&conns, A).is_empty());
     assert_eq!(count(&conns), 1);
 }
+
+/// Started again with no key for any platform, a stream says it records
+/// only, until a key puts it on air.
+#[test]
+fn a_key_that_puts_a_stream_on_air_ends_record_only() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("keyless-again", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    fs::remove_file(h.root.join("keychain/mockingbird-studio-stream-key/a")).unwrap();
+    let v = h.start(&[]).unwrap();
+    assert!(
+        v["record_only"]
+            .as_str()
+            .unwrap()
+            .contains("has a stream key"),
+        "{v}"
+    );
+    h.key("a", "key-A2-SECRET");
+    h.live(&["a"]);
+    wait_for("record_only gone", || h.status()["record_only"].is_null());
+    h.end();
+}
+
+/// A key set while the one before is being tried is tried next, once that
+/// one is refused.
+#[test]
+fn a_second_key_set_during_a_try_isnt_lost() {
+    let (url, conns) = ingest(|key, _| {
+        if key == "key-A2-SECRET" {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Rules {
+            refuse: key == A || key == "key-A2-SECRET",
+            ..Rules::default()
+        }
+    });
+    let h = Home::new("second", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    wait_for("the refusal", || {
+        output(&h.encoder(), "a")["state"] == "failed"
+    });
+    h.key("a", "key-A2-SECRET");
+    wait_for("the try", || {
+        output(&h.encoder(), "a")["state"] == "connecting"
+    });
+    h.key("a", "key-A3-SECRET");
+    h.live(&["a"]);
+    assert_eq!(of(&conns, "key-A2-SECRET").len(), 1);
+    assert_eq!(of(&conns, "key-A3-SECRET").len(), 1);
+    h.end();
+}

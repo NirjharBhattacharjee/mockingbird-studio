@@ -1,7 +1,7 @@
 # Streaming with Studio
 
 How to go live from Studio itself, without OBS. To stream with OBS, read
-[OBS.md](./OBS.md). How the encoder works is in [ENCODER.md](./ENCODER.md).
+[OBS.md](./OBS.md). How the encoder works is in [ENCODER.md](https://github.com/NirjharBhattacharjee/mockingbird-studio/blob/main/docs/ENCODER.md).
 
 Studio streams on macOS only. OBS stays the encoder until you change it.
 
@@ -101,7 +101,9 @@ mockingbird-studio go-live-check
 **Record only** sends nothing. Use it to rehearse.
 
 **Go live on 2 platforms** sends to the platforms that are on and have a
-key. The button counts those. The rest are warned about and skipped. Or:
+key. The button counts those. One with no key is warned about first and shows
+as failed while live. It goes on air if you paste its key then. Turn it off
+to leave it out. Or:
 
 ```sh
 mockingbird-studio project-new --dir "$HOME/Movies/VOD/2026-12-05" --title "5 December" --workflow live

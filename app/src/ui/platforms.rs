@@ -98,7 +98,10 @@ impl State {
         }
         // A refusal is already a toast; the next load shows what core has.
         let Ok(v) = result else {
-            b.quiet("platforms", json!({}), "platforms");
+            // Not after a load that failed, which would go on forever.
+            if !matches!(to, "platforms" | "layouts") {
+                b.quiet("platforms", json!({}), "platforms");
+            }
             return;
         };
         match to {
@@ -213,7 +216,8 @@ fn add(ui: &mut Ui, s: &mut State, b: &Backend) -> bool {
     let Some(a) = &mut s.adding else { return false };
     ui.horizontal(|ui| {
         for (i, p) in PRESETS.iter().enumerate() {
-            if ui.selectable_label(a.preset == Some(i), p.word).clicked() {
+            let picked = a.preset == Some(i);
+            if ui.selectable_label(picked, p.word).clicked() && !picked {
                 // Another platform's address isn't this one's.
                 if a.preset.replace(i).is_some() {
                     a.url.clear();

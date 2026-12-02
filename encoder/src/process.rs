@@ -288,6 +288,9 @@ fn serve() -> Result<bool, String> {
     // A failed output's target, read again off the frame thread: the
     // Keychain can keep its caller waiting.
     let (retry, retried) = mpsc::channel::<(String, Result<Target, String>)>();
+    // Platforms whose key was set and is still to be read, and those whose
+    // target is being read.
+    let (mut rekeyed, mut reading): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -485,14 +488,8 @@ fn serve() -> Result<bool, String> {
                     }
                     "key" => {
                         let name = body["platform"].as_str().unwrap_or_default().to_string();
-                        if outputs.iter().any(|o| o.platform == name && o.ended()) {
-                            let drawn: Vec<String> =
-                                layouts.iter().map(|l| l.name.clone()).collect();
-                            let retry = retry.clone();
-                            std::thread::spawn(move || {
-                                let t = output::again(&name, &drawn);
-                                let _ = retry.send((name, t));
-                            });
+                        if !rekeyed.contains(&name) {
+                            rekeyed.push(name);
                         }
                     }
                     "stop" => stop = true,
@@ -500,12 +497,16 @@ fn serve() -> Result<bool, String> {
                 }
             }
             for (name, t) in retried.try_iter().filter(|_| !stop) {
-                // Still failed: a second key pasted meanwhile starts one.
+                reading.retain(|r| *r != name);
                 let Some(o) = outputs.iter_mut().find(|o| o.platform == name && o.ended()) else {
                     continue;
                 };
                 *o = match t {
-                    Ok(t) => Output::start(t),
+                    Ok(t) => {
+                        // It's sent somewhere now.
+                        record_only = Value::Null;
+                        Output::start(t)
+                    }
                     Err(e) => Output::failed(&name, &o.layout, &e),
                 };
                 let i = layouts.iter().position(|l| l.name == o.layout);
@@ -513,6 +514,27 @@ fn serve() -> Result<bool, String> {
                     o.set_head(head.clone());
                 }
             }
+            // A failed output's is read now. One set during a read or a try
+            // waits for it: that one may have had the key before.
+            rekeyed.retain(|name| {
+                let Some(o) = outputs.iter().find(|o| o.platform == *name) else {
+                    return false;
+                };
+                if o.live() {
+                    return false;
+                }
+                if !o.ended() || reading.contains(name) {
+                    return true;
+                }
+                reading.push(name.clone());
+                let drawn: Vec<String> = layouts.iter().map(|l| l.name.clone()).collect();
+                let (name, retry) = (name.clone(), retry.clone());
+                std::thread::spawn(move || {
+                    let t = output::again(&name, &drawn);
+                    let _ = retry.send((name, t));
+                });
+                false
+            });
             if state == "preview" && now >= until {
                 eprintln!(
                     "encoder: no preview call for {} s, so the preview stops",
