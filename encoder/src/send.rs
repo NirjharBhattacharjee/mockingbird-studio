@@ -15,10 +15,8 @@ use studio_core::platform::Layout;
 use crate::encode::FPS;
 
 use crate::record::keyframe;
-use crate::sound::RATE;
+use crate::sound::{RATE, packet_start};
 
-/// AAC samples per packet.
-const PACKET: u64 = 1024;
 const SOUND_KBPS: u32 = 128;
 
 /// Milliseconds from `base` to `at`, both in seconds on the encoder's
@@ -142,9 +140,13 @@ pub fn video(s: &CMSampleBuffer, base: f64) -> Option<Packet> {
     ))
 }
 
-/// AAC packet `k` of the sound as an audio packet, or None before `base`.
+/// AAC packet `k` of the sound as an audio packet, or None if it starts
+/// before `base`: an RTMP timestamp can't be negative.
+// FLV: a tag's timestamp is when its data applies, so a packet's is when its
+// decoded sound starts, the encoder's priming left out. Up to 21 ms of sound
+// is lost at `base`.
 pub fn audio(k: u64, raw: &[u8], base: f64) -> Option<Packet> {
-    let time = ms((k * PACKET) as f64 / RATE as f64, base)?;
+    let time = ms(packet_start(k) as f64 / RATE as f64, base)?;
     Some(Packet::new(flv::AUDIO, time, flv::aac_frame(raw), false))
 }
 
@@ -204,10 +206,13 @@ mod tests {
     fn times_count_from_going_live() {
         assert_eq!(ms(10.5, 10.0), Some(500));
         assert_eq!(ms(9.99, 10.0), None);
-        // Packet 47 of the sound is 47 × 1024 / 48000 s in.
-        let p = audio(47, &[1], 1.0).unwrap();
-        assert_eq!(p.time, 3);
+        // Packet 49's sound starts (49 × 1024 − 2112) / 48000 s in.
+        let p = audio(49, &[1], 1.0).unwrap();
+        assert_eq!(p.time, 1);
         assert_eq!(*p.body, [0xAF, 1, 1]);
-        assert!(audio(46, &[1], 1.0).is_none());
+        assert!(audio(48, &[1], 1.0).is_none());
+        // Live from the first frame: the priming has no time to go at.
+        assert!((0..3).all(|k| audio(k, &[1], 0.0).is_none()));
+        assert_eq!(audio(3, &[1], 0.0).unwrap().time, 20);
     }
 }

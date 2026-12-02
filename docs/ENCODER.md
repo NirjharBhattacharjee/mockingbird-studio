@@ -438,7 +438,9 @@ There's no layout editor in the window. A layout is changed in
   reconnects.
 - **Sound**: the microphone and the system sound mixed to one stereo
   track at 48 kHz, encoded to AAC at 128 kbps constant bitrate once, and
-  shared by the recording and every output. The frame clock drives it:
+  shared by the recording and every output. Each packet is stamped with
+  the time its decoded sound starts, so the encoder's 2112 samples (44 ms)
+  of priming are left out in both. The frame clock drives it:
   by frame n, n × 1600 samples are mixed, so sound and picture keep one
   clock. Each capture waits in a queue of 50 to 100 ms. Until M9-5's
   `sources`, `[sources]` in `config.toml` chooses them by hand: no `mic`

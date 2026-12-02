@@ -37,6 +37,10 @@ use crate::encode::FPS;
 pub const RATE: usize = 48_000;
 /// Samples (per channel) in one frame of the clock.
 pub const PER_FRAME: usize = RATE / FPS as usize;
+/// AAC samples per packet.
+pub const PACKET: u64 = 1024;
+/// Samples the AAC encoder starts before the sound it was given.
+const PRIMING: i64 = 2112;
 const KBPS: u32 = 128;
 /// A capture is mixed once this much has queued, and after a gap.
 const PREBUF: usize = RATE / 20;
@@ -266,6 +270,12 @@ impl Sound {
     pub fn mic_quiet(&self) -> bool {
         matches!(self.inputs[0], Input::Capture { quiet, .. } if quiet >= QUIET_SECONDS * RATE)
     }
+}
+
+/// The sample of the clock that AAC packet `k`'s decoded sound starts at.
+/// The first packets' is before 0: they hold the priming.
+pub fn packet_start(k: u64) -> i64 {
+    (k * PACKET) as i64 - PRIMING
 }
 
 /// An `OSStatus` of our own: the input proc has nothing more for now.
@@ -695,8 +705,12 @@ mod tests {
         }
         packets.extend(sound.finish().unwrap());
         let pcm = decode(&packets, &sound.aac.cookie());
-        // The encoder's priming: Apple's AAC encoder starts 2112 samples early.
-        let left: Vec<f32> = pcm.iter().step_by(2).skip(2112).copied().collect();
+        let left: Vec<f32> = pcm
+            .iter()
+            .step_by(2)
+            .skip(PRIMING as usize)
+            .copied()
+            .collect();
         let length = left.len() as f64 / RATE as f64;
         assert!(
             (length - 60.0).abs() <= 0.050,

@@ -32,16 +32,12 @@ use objc2_core_media::{
 use objc2_foundation::{NSString, NSURL};
 use serde_json::{Value, json};
 
-use crate::sound::{Aac, RATE, aac_format};
+use crate::sound::{Aac, PACKET, RATE, aac_format, packet_start};
 
 pub const FILE: &str = "recording.mov";
 /// The recording stops cleanly when less than this is free on its disk:
 /// about five minutes of a stream at the default bitrate.
 pub const RESERVE: u64 = 256 << 20;
-/// AAC samples per packet.
-const PACKET: u64 = 1024;
-/// Samples the AAC encoder starts before the sound it was given.
-const PRIMING: i64 = 2112;
 /// Packets held while the first keyframe is awaited: about two seconds.
 const HELD: usize = 100;
 /// Frames held while the writer is busy: two seconds.
@@ -485,10 +481,9 @@ impl Recorder {
 
     /// Writes AAC packet number `k` of the encoder's sound, or leaves it out
     /// if the writer is busy; the next one written fills the gap.
-    // Decoded, packet k is the sound from sample k × 1024 − `PRIMING`, so
-    // that's its time. The file starts with the packet before the one that
-    // holds the first frame's time, to decode it; the writer's edit list
-    // hides what comes before the first frame.
+    // Its time is its `packet_start`. The file starts with the packet before
+    // the one that holds the first frame's time, to decode it; the writer's
+    // edit list hides what comes before the first frame.
     pub fn audio(&mut self, k: u64, packet: &[u8]) -> Result<(), String> {
         let Some(format) = &self.audio_format else {
             return Ok(());
@@ -500,7 +495,7 @@ impl Recorder {
             self.held.push((k, packet.to_vec()));
             return Ok(());
         };
-        let at = (k * PACKET) as i64 - PRIMING;
+        let at = packet_start(k);
         if (at + 2 * PACKET as i64) as f64 <= first * RATE as f64 {
             return Ok(());
         }
@@ -511,8 +506,8 @@ impl Recorder {
             || unsafe { input.isReadyForMoreMediaData() },
             |n, lost| {
                 let p = if lost { &self.silence[..] } else { packet };
-                let at = (n * PACKET) as i64 - PRIMING;
-                let s = audio_sample(p, format, unsafe { CMTime::new(at, RATE as i32) })?;
+                let at = unsafe { CMTime::new(packet_start(n), RATE as i32) };
+                let s = audio_sample(p, format, at)?;
                 w.put(input, &s)
             },
         )?;
