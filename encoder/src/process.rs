@@ -89,14 +89,20 @@ fn chosen() -> (sources::Chosen, String) {
 
 /// The layouts to encode, the recorded one first. Without a readable
 /// config.toml, or with a `[[layout]]` that isn't valid, only the built-in
-/// recorded layout, and the log says why.
-fn layouts() -> Vec<Layout> {
-    studio_core::store::read_config()
-        .and_then(|c| platform::in_use(&c))
-        .unwrap_or_else(|e| {
-            eprintln!("encoder: only the {} layout: {e}", platform::RECORDED);
-            platform::in_use(&Default::default()).expect("the built-in layouts")
-        })
+/// recorded layout, and why: for the log and the status's `warning`.
+fn layouts() -> (Vec<Layout>, Option<String>) {
+    match studio_core::store::read_config().and_then(|c| platform::in_use(&c)) {
+        Ok(l) => (l, None),
+        Err(e) => {
+            let why = format!(
+                "Only the built-in {} layout is drawn: {e}",
+                platform::RECORDED
+            );
+            eprintln!("encoder: {why}");
+            let l = platform::in_use(&Default::default()).expect("the built-in layouts");
+            (l, Some(why))
+        }
+    }
 }
 
 /// The sound failed mid-way: it's dropped, said in the status, and the
@@ -197,7 +203,7 @@ fn serve() -> Result<(), String> {
         }
     };
 
-    let layouts = layouts();
+    let (layouts, layout_warning) = layouts();
     let mut feed = match mode {
         "none" => None,
         m => {
@@ -304,6 +310,7 @@ fn serve() -> Result<(), String> {
             "since": since,
             "until": until_at,
             "error": null,
+            "warning": layout_warning,
             "sources": {
                 "screen": {"name": source_name, "ok": true},
                 "camera": camera_view,

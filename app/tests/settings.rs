@@ -313,13 +313,35 @@ fn the_upload_speed_is_written_to_config_toml_and_read_back() {
         .get_by_role_and_label(Role::TextInput, "Upload speed (Mbps)")
         .value();
     assert_eq!(typed.as_deref(), Some("35.5"));
-    // Studio can't be chosen yet, and OBS's group shows.
-    assert!(
-        h.get_by_role_and_label(Role::RadioButton, "Studio")
-            .accesskit_node()
-            .is_disabled()
-    );
+    // OBS's group shows while OBS is the encoder.
     h.get_by_label("Test connection");
+}
+
+#[test]
+fn studio_is_chosen_in_settings_and_read_back() {
+    let _one = setup();
+    let mut h = open(backend::window);
+    until(&mut h, "the settings", |h| st(h, |s| s.live.is_object()));
+    go(&mut h, "Settings");
+    h.get_by_role_and_label(Role::RadioButton, "Studio").click();
+    h.run_steps(2);
+    until(&mut h, "Studio read back", |h| {
+        st(h, |s| s.live["encoder"] == "studio")
+    });
+    let text = fs::read_to_string(config()).unwrap();
+    assert!(text.contains("encoder = \"studio\""), "{text}");
+    // OBS's group goes with OBS; read again on opening, Studio stays.
+    assert!(h.query_by_label("Test connection").is_none());
+    go(&mut h, "Videos");
+    go(&mut h, "Settings");
+    until(&mut h, "Studio again", |h| {
+        st(h, |s| s.live["encoder"] == "studio")
+    });
+    let studio = h.get_by_role_and_label(Role::RadioButton, "Studio");
+    assert_eq!(
+        studio.accesskit_node().toggled(),
+        Some(eframe::egui::accesskit::Toggled::True)
+    );
 }
 
 #[test]

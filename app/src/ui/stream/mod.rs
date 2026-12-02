@@ -9,10 +9,11 @@ mod plan;
 mod setup;
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    Button, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TopBottomPanel, Ui, vec2,
+    Button, ColorImage, Context, Frame, Label, RichText, ScrollArea, Sense, Stroke, TextureHandle,
+    TextureOptions, TopBottomPanel, Ui, vec2,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -24,6 +25,10 @@ use super::theme;
 pub use after::SENTENCE;
 
 const POLL: Duration = Duration::from_secs(2);
+
+/// How long closing the window waits, at most: starting the encoder takes
+/// up to 10 seconds, and stopping it up to 5.
+const QUIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct State {
@@ -102,6 +107,35 @@ pub struct State {
     /// Rows Core Text drew, by message id: the width and colour drawn at
     /// and the picture (none when it couldn't draw).
     pictures: HashMap<String, live::Picture>,
+    /// The encoder's preview pictures by path, with when each was written.
+    frames: Frames,
+}
+
+/// The encoder's preview pictures by path, with when each was written.
+type Frames = HashMap<String, (SystemTime, TextureHandle)>;
+
+/// The encoder's picture at `path`, read again each time the file changes.
+/// The encoder writes it whole, by rename, so a read never sees half.
+fn picture(ctx: &Context, frames: &mut Frames, path: &str) -> Option<TextureHandle> {
+    let at = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    if frames.get(path).is_none_or(|(t, _)| *t != at)
+        && let Ok(img) = image::open(path)
+    {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        match frames.get_mut(path) {
+            Some((t, tex)) => {
+                *t = at;
+                tex.set(img, TextureOptions::LINEAR);
+            }
+            None => {
+                let tex = ctx.load_texture(path, img, TextureOptions::LINEAR);
+                frames.insert(path.to_string(), (at, tex));
+            }
+        }
+    }
+    frames.get(path).map(|(_, t)| t.clone())
 }
 
 /// Core's refusal to go live while an upload or a render runs, in plain
@@ -171,9 +205,10 @@ impl State {
             self.pictures.clear();
         } else {
             // A tick's or a mark's reply doesn't say OBS's or the encoder's
-            // state. `section` isn't carried: without it Now is worked out
-            // from the plan the reply has, which is newer.
-            for k in ["obs", "encoder"] {
+            // state, and only the start says the stream records only.
+            // `section` isn't carried: without it Now is worked out from the
+            // plan the reply has, which is newer.
+            for k in ["obs", "encoder", "record_only"] {
                 if v.get(k).is_none()
                     && let Some(x) = self.view.get(k)
                 {
@@ -432,7 +467,24 @@ pub fn with<R>(ctx: &Context, f: impl FnOnce(&mut State, &Backend) -> R) -> R {
         state.take(r.to, r.result, backend);
     }
     state.poll(ctx, backend);
+    setup::left(state, ctx);
     f(state, backend)
+}
+
+/// The window closes: lets a start in flight settle, then stops Set up's
+/// preview unless the stream is live.
+pub fn quit(ctx: &Context) {
+    let held = page::<State>(ctx);
+    let mut held = held.lock().unwrap();
+    let backend::Page { backend, state } = &mut *held;
+    let end = Instant::now() + QUIT;
+    while state.going_live {
+        match backend.wait(end) {
+            Some(r) => state.take(r.to, r.result, backend),
+            None => return,
+        }
+    }
+    setup::quit(state, ctx, end);
 }
 
 /// How long the live stream has run, for the LIVE pill; None when no

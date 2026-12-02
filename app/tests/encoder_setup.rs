@@ -1,7 +1,8 @@
 //! The Stream page's Set up step with Studio as the encoder, on a home of
 //! its own. Platforms, layouts, keys and the go-live check are the real
-//! operations, keys in the Keychain's test folder. The encoder isn't in
-//! this build, so `stream_status` gets ENCODER.md's sample `encoder` block.
+//! operations, keys in the Keychain's test folder. No encoder runs here:
+//! `preview` answers ENCODER.md's sample `encoder` block (encoder_window.rs
+//! runs the real one, with no capture).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,7 @@ fn setup(config: &str) -> MutexGuard<'static, ()> {
     });
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::remove_dir_all(keychain());
+    LOG.lock().unwrap().clear();
     let streams = root().join("streams");
     fs::create_dir_all(&streams).unwrap();
     let config = format!("projects = []\n[live]\nfolder = {streams:?}\n{config}");
@@ -81,28 +83,78 @@ fn key(name: &str, key: &str) {
 }
 
 /// The real operations, OBS there, and ENCODER.md's sample `encoder`
-/// block in `stream_status`.
+/// block from `preview`.
 fn sample(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "obs_check" => Ok(json!({"reachable": true, "port": 4455, "version": "31.0.0",
             "recording": false, "streaming": false})),
-        "stream_status" => {
-            let mut v = backend::window(name, args)?;
-            v["encoder"] = json!({
-                "state": "preview", "since": null, "error": null, "recording": null,
-                "sources": {
-                    "screen": {"name": "Display 1", "ok": true},
-                    "camera": {"name": "FaceTime HD Camera", "ok": true},
-                    "mic": {"name": "MacBook Pro Microphone", "ok": true, "level": 0.42},
-                    "system_sound": {"on": true, "level": 0.10}
-                },
-                "layouts": [], "outputs": [], "chat": null, "poll": null
-            });
-            Ok(v)
-        }
+        "preview" => Ok(json!({
+            "state": "preview", "since": null, "error": null, "recording": null,
+            "sources": {
+                "screen": {"name": "Display 1", "ok": true},
+                "camera": {"name": "FaceTime HD Camera", "ok": true},
+                "mic": {"name": "MacBook Pro Microphone", "ok": true, "level": 0.42},
+                "system_sound": {"on": true, "level": 0.10}
+            },
+            "layouts": [], "outputs": [], "chat": null, "poll": null
+        })),
         _ => backend::window(name, args),
     }
 }
+
+/// The `preview` starts and stops, and the other calls a test names, as
+/// they were made and as they answered.
+static LOG: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn log(line: &str) {
+    LOG.lock().unwrap().push(line.into());
+}
+
+fn logged() -> Vec<String> {
+    LOG.lock().unwrap().clone()
+}
+
+/// [`sample`], logging; a start that takes a moment and is refused; and a
+/// camera macOS hasn't been asked about until `permission_ask`.
+fn noted(name: &str, args: &Value) -> Result<Value, String> {
+    match (name, args["on"].as_str()) {
+        ("preview", Some(on)) => {
+            log(&format!("preview {on}"));
+            // Slow, so leaving or a change comes while it's on its way.
+            std::thread::sleep(Duration::from_millis(300));
+            log(&format!("{on} answered"));
+        }
+        ("stream_start", _) => {
+            log("start");
+            std::thread::sleep(Duration::from_millis(600));
+            log("start refused");
+            return Err("no room".into());
+        }
+        ("permission_ask", _) => {
+            log(&format!("ask {}", args["what"].as_str().unwrap()));
+            return Ok(json!({"screen": "allowed", "camera": "allowed", "mic": "allowed"}));
+        }
+        ("go_live_check", _) => {
+            let mut v = sample(name, args)?;
+            if !logged().iter().any(|l| l == "ask camera") {
+                v["permissions"]["camera"] = json!("not_asked");
+            }
+            return Ok(v);
+        }
+        _ => {}
+    }
+    sample(name, args)
+}
+
+/// A preview started, stopped and started again, one call at a time.
+const AGAIN: [&str; 6] = [
+    "preview yes",
+    "yes answered",
+    "preview no",
+    "no answered",
+    "preview yes",
+    "yes answered",
+];
 
 fn open(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
     let mut h = Harness::builder()
@@ -153,7 +205,7 @@ fn two_layouts_each_with_its_platforms_and_one_switched_off() {
     });
     h.get_by_label("→ youtube");
     h.get_by_label("→ instagram");
-    h.get_by_label("Display 1");
+    h.get_by_label("Mic: MacBook Pro Microphone");
     h.get_by_label_contains("about 11.3 Mbps for 2 platforms");
     assert!(enabled(&h, "● Go live on 2 platforms"));
     assert!(enabled(&h, "Record only"));
@@ -165,6 +217,161 @@ fn two_layouts_each_with_its_platforms_and_one_switched_off() {
     h.get_by_label("● Go live on 1 platform");
     let config = fs::read_to_string(home().join("config.toml")).unwrap();
     assert!(config.contains("on = false"), "{config}");
+}
+
+#[test]
+fn changing_the_layouts_in_use_starts_the_preview_again() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "both previews", |h| shows(h, "Vertical 1080×1920"));
+    h.get_by_role_and_label(Role::CheckBox, "instagram").click();
+    h.run_steps(2);
+    until(&mut h, "the preview again", |_| logged() == AGAIN);
+    // The horizontal layout is recorded anyway: nothing to start again for.
+    h.get_by_role_and_label(Role::CheckBox, "youtube").click();
+    h.run_steps(2);
+    until(&mut h, "no platform on", |h| {
+        shows(h, "0.0 Mbps for 0 platforms")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    h.run_steps(5);
+    assert_eq!(logged(), AGAIN);
+}
+
+#[test]
+fn asking_for_the_camera_starts_the_preview_again_once_its_allowed() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "the Ask button", |h| {
+        shows(h, "Ask for the camera") && logged().len() == 2
+    });
+    h.get_by_label("Ask for the camera").click();
+    h.run_steps(2);
+    until(&mut h, "the preview again", |_| {
+        let l = logged();
+        l.iter().any(|x| x == "ask camera")
+            && l.iter().filter(|x| *x != "ask camera").eq(AGAIN.iter())
+    });
+    until(&mut h, "the button gone", |h| {
+        !shows(h, "Ask for the camera")
+    });
+}
+
+#[test]
+fn a_start_on_its_way_locks_the_sources_and_a_refused_one_stops_the_preview_left() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "Record only on", |h| {
+        logged().len() == 2 && enabled(h, "Record only") && shows(h, "System sound")
+    });
+    h.get_by_label("Record only").click();
+    h.run_steps(2);
+    until(&mut h, "the start", |_| {
+        logged().iter().any(|l| l == "start")
+    });
+    assert!(!enabled(&h, "System sound"));
+    let (_, icon, _) = PAGES.iter().find(|p| p.2 == "Videos").unwrap();
+    h.get_by_label(&format!("{icon}  Videos")).click();
+    h.run_steps(2);
+    until(&mut h, "the preview stopped", |_| {
+        logged().iter().any(|l| l == "no answered")
+    });
+    assert_eq!(
+        logged(),
+        [
+            "preview yes",
+            "yes answered",
+            "start",
+            "start refused",
+            "preview no",
+            "no answered"
+        ]
+    );
+}
+
+/// [`noted`], with a preview that can't start.
+fn refused(name: &str, args: &Value) -> Result<Value, String> {
+    let v = noted(name, args);
+    if name == "preview" && args["on"] == "yes" {
+        return Err("the encoder didn't start: it hangs".into());
+    }
+    v
+}
+
+#[test]
+fn a_preview_that_couldnt_start_is_stopped_by_try_again_and_by_leaving() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(refused, 1.0);
+    until(&mut h, "the refusal", |h| shows(h, "Try again"));
+    h.get_by_label("Try again").click();
+    h.run_steps(2);
+    until(&mut h, "stopped, then refused again", |h| {
+        logged() == AGAIN && shows(h, "Try again")
+    });
+    let (_, icon, _) = PAGES.iter().find(|p| p.2 == "Videos").unwrap();
+    h.get_by_label(&format!("{icon}  Videos")).click();
+    h.run_steps(2);
+    until(&mut h, "stopped on leaving", |_| {
+        logged().iter().filter(|l| *l == "no answered").count() == 2
+    });
+}
+
+/// [`sample`], logging, with the choices and the checks after them slow.
+fn slow(name: &str, args: &Value) -> Result<Value, String> {
+    let choice = match name {
+        "sources" => args["system_sound"].is_string(),
+        "platform_set" => true,
+        "go_live_check" => !logged().is_empty(),
+        _ => false,
+    };
+    if choice {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let v = sample(name, args);
+    if choice {
+        log(name);
+    }
+    v
+}
+
+#[test]
+fn nothing_goes_live_while_a_choice_is_on_its_way() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(slow, 1.0);
+    let ready = |h: &Harness<App>| enabled(h, "Record only") && enabled(h, "● Go live");
+    until(&mut h, "ready", |h| ready(h) && shows(h, "System sound"));
+    // Horizontal is recorded anyway, so no restart turns them off.
+    h.get_by_role_and_label(Role::CheckBox, "youtube").click();
+    h.run_steps(2);
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    until(&mut h, "ready again", ready);
+    assert_eq!(logged(), ["platform_set", "go_live_check"]);
+    h.get_by_label("System sound").click();
+    h.run_steps(2);
+    assert!(logged().len() == 2, "{:?}", logged());
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    until(&mut h, "ready after the source", ready);
+    assert_eq!(
+        logged()[2..],
+        ["sources", "go_live_check"],
+        "the choice, then its check"
+    );
+}
+
+#[test]
+fn a_chosen_source_that_isnt_there_says_so() {
+    let _one =
+        setup("encoder = \"studio\"\n[sources]\nscreen = \"display:2\"\nmic = \"USB Mic\"\n");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the menus", |h| {
+        h.query_by_value("Display 2 (not connected)").is_some()
+    });
+    h.get_by_value("USB Mic (not connected)");
+    h.get_by_value("None");
 }
 
 #[test]
@@ -268,17 +475,6 @@ fn the_upload_line_turns_amber_over_three_quarters() {
     });
     // A warning doesn't stop the stream.
     assert!(enabled(&h, "● Go live on 2 platforms"));
-}
-
-#[test]
-fn without_the_encoder_set_up_says_it_isnt_in_this_build() {
-    let _one = setup(TWO);
-    key("youtube", "yt-secret-1");
-    key("instagram", "ig-secret-1");
-    let mut h = open(backend::window, 1.0);
-    until(&mut h, "the check", |h| shows(h, "Horizontal 1920×1080"));
-    h.get_by_label("Studio's encoder isn't in this build yet.");
-    assert!(!enabled(&h, "● Go live on 2 platforms"));
 }
 
 #[test]

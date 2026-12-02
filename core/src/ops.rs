@@ -821,6 +821,12 @@ pub const OPS: &[Op] = &[
         run: sources::sources,
     },
     Op {
+        name: "permission_ask",
+        help: "Has macOS ask the user to let Studio use the camera or the microphone, waits for the answer, and replies with the permissions (screen, camera, mic: allowed, not_asked or refused). macOS asks only once; after that it's changed in System Settings, Privacy & Security.",
+        args: &[req("what", Text, "camera or mic.")],
+        run: sources::permission_ask,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job or a render job on the command backend is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1664,6 +1670,7 @@ mod tests {
                 "layouts",
                 "go_live_check",
                 "sources",
+                "permission_ask",
                 "preview",
             ]
         );

@@ -17,9 +17,10 @@ use super::super::Page;
 use super::super::backend::Backend;
 use super::super::card;
 use super::super::keys;
+use super::super::platforms;
 use super::super::settings;
 use super::super::theme;
-use super::{POLL, State, hms, now, secs};
+use super::{Frames, POLL, State, hms, now, secs};
 use crate::media::text;
 
 /// How long the agent can be quiet before the page asks about `/loop`.
@@ -100,6 +101,10 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     if let Some(w) = warning {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
+    if let Some(w) = s.view["record_only"].as_str() {
+        let w = format!("{}.", platforms::title(w));
+        ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
     // The encoder stopped (died, or a restart that failed left it
     // stopped): the stream stays live, and it can start again into a
     // second file. One restart at a time.
@@ -123,15 +128,12 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             }
         });
     }
+    if let Some(w) = enc["warning"].as_str() {
+        ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
     for o in enc["outputs"].as_array().into_iter().flatten() {
-        if let Some(e) = o["error"].as_str() {
-            let name = platform(o["platform"].as_str().unwrap_or_default());
-            let colour = if o["state"] == "failed" {
-                theme::LIVE
-            } else {
-                theme::WARN
-            };
-            ui.add(Label::new(RichText::new(format!("{name}: {e}")).color(colour)).wrap());
+        if let Some((text, colour)) = output_error(o) {
+            ui.add(Label::new(RichText::new(text).color(colour)).wrap());
         }
     }
     let (on, off, failed) = keys::with(ui.ctx(), |k| {
@@ -166,7 +168,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     }
     if studio {
         ui.columns(2, |c| {
-            previews(&enc, &mut c[0]);
+            previews(&enc, &mut s.frames, &mut c[0]);
             meters(&enc, &mut c[0]);
             poll(&enc, &mut c[0]);
             tabs(s, b, &enc, &mut c[1])
@@ -260,6 +262,19 @@ fn output(o: &Value, at: i64) -> (String, Color32) {
     }
 }
 
+/// An output's error, under the health line, in its colour. A stopped
+/// output keeps its last one, which is over, so it isn't shown.
+fn output_error(o: &Value) -> Option<(String, Color32)> {
+    let e = o["error"].as_str().filter(|_| o["state"] != "stopped")?;
+    let name = platform(o["platform"].as_str().unwrap_or_default());
+    let colour = if o["state"] == "failed" {
+        theme::LIVE
+    } else {
+        theme::WARN
+    };
+    Some((format!("{name}: {e}"), colour))
+}
+
 /// The rest of the health line with Studio's encoder: the recording, each
 /// output, and the late frames.
 fn health(enc: &Value, ui: &mut Ui) {
@@ -283,13 +298,12 @@ fn health(enc: &Value, ui: &mut Ui) {
     ui.label(RichText::new(format!("late {:.1}%", late * 100.0)).color(colour));
 }
 
-/// Each layout's frame, the first large and the rest small, saying which
+/// Each layout's picture, the first large and the rest small, saying which
 /// platforms get it.
-// ponytail: an empty frame for now; M9-7 draws the encoder's preview JPEG in it.
-fn previews(enc: &Value, ui: &mut Ui) {
+fn previews(enc: &Value, frames: &mut Frames, ui: &mut Ui) {
     let outputs = enc["outputs"].as_array().cloned().unwrap_or_default();
     let layouts = enc["layouts"].as_array().cloned().unwrap_or_default();
-    let frame = |l: &Value, ui: &mut Ui, main: bool| {
+    let mut frame = |l: &Value, ui: &mut Ui, main: bool| {
         let name = l["name"].as_str().unwrap_or_default();
         let short = match name {
             "horizontal" => "Horizontal".to_string(),
@@ -317,22 +331,33 @@ fn previews(enc: &Value, ui: &mut Ui) {
             vec2(120.0 / tall, 120.0)
         };
         let (r, hover) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().rect_filled(r, 8, theme::RAISED);
+        let shown = l["preview"]
+            .as_str()
+            .and_then(|p| super::picture(ui.ctx(), frames, p));
         // A small frame has room for the layout's name only.
-        let text = if main { title.clone() } else { short };
-        ui.put(
-            r.shrink(4.0),
-            Label::new(RichText::new(text).color(theme::DIM)),
-        );
+        let text = RichText::new(if main { title.clone() } else { short }).color(theme::DIM);
+        match shown {
+            // Under the picture, so it hides nothing.
+            Some(t) => {
+                Image::new(&t).corner_radius(8).paint_at(ui, r);
+                ui.label(text);
+            }
+            None => {
+                ui.painter().rect_filled(r, 8, theme::RAISED);
+                ui.put(r.shrink(4.0), Label::new(text));
+            }
+        }
         hover.on_hover_text(title);
     };
     let Some((first, rest)) = layouts.split_first() else {
         return;
     };
+    // The pictures change five times a second.
+    ui.ctx().request_repaint_after(Duration::from_millis(200));
     frame(first, ui, true);
     ui.horizontal(|ui| {
         for l in rest {
-            frame(l, ui, false);
+            ui.vertical(|ui| frame(l, ui, false));
         }
     });
 }
@@ -797,5 +822,25 @@ mod tests {
             output(&o("live"), 1_000_000),
             ("Instagram ● 6.0 Mbps".into(), theme::READY)
         );
+        for state in ["connecting", "stopped"] {
+            assert_eq!(
+                output(&o(state), 1_000_000),
+                (format!("Instagram ● {state}"), theme::DIM)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_outputs_old_error_isnt_shown() {
+        let o = |state: &str| json!({"platform": "x", "state": state, "error": "it dropped"});
+        assert_eq!(
+            output_error(&o("reconnecting")),
+            Some(("X: it dropped".into(), theme::WARN))
+        );
+        assert_eq!(
+            output_error(&o("failed")),
+            Some(("X: it dropped".into(), theme::LIVE))
+        );
+        assert_eq!(output_error(&o("stopped")), None);
     }
 }

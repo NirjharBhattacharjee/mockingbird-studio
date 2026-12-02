@@ -53,7 +53,7 @@ fn permission(state: Option<&str>) -> &'static str {
         Some("allowed") => "Allowed",
         Some("refused") => "Refused. Turn it on in System Settings, then reopen the app.",
         Some("not_asked") => "Not asked yet. Until it's allowed, the stream goes out without it.",
-        _ => "Not checked: Studio's encoder isn't in this build yet.",
+        _ => "Not checked yet.",
     }
 }
 
@@ -135,9 +135,20 @@ fn checklist(
                     mark(ui, state == Some("allowed"), true);
                     ui.label(word);
                     info(ui, permission(state));
-                    if ui.button(format!("Open {word} settings")).clicked() {
-                        go = Some(pane);
-                    }
+                    ui.horizontal(|ui| {
+                        // Nothing else has macOS ask: Studio asks only when told to.
+                        if k != "screen"
+                            && state == Some("not_asked")
+                            && ui
+                                .button(format!("Ask for {}", word.to_lowercase()))
+                                .clicked()
+                        {
+                            go = Some(k);
+                        }
+                        if ui.button(format!("Open {word} settings")).clicked() {
+                            go = Some(pane);
+                        }
+                    });
                     ui.end_row();
                 }
             } else {
@@ -242,6 +253,10 @@ fn checklist(
         Some("how") => obs_doc()
             .ok_or("can't find docs/OBS.md in the app or the checkout".to_string())
             .and_then(|p| open_file(&p)),
+        Some(what @ ("camera" | "mic")) => {
+            b.send("permission_ask", json!({"what": what}), "asked");
+            Ok(())
+        }
         Some(pane) if pane.starts_with(PANE) => open_file(Path::new(pane)),
         Some("copy") => {
             ui.ctx().copy_text(agent_command());

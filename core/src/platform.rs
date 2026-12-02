@@ -125,6 +125,9 @@ fn builtins() -> Vec<Layout> {
     ]
 }
 
+/// The longest side a layout may have.
+const MAX_SIDE: u64 = 4096;
+
 /// The built-in layouts, changed or added to by `[[layout]]`.
 pub fn layouts_of(c: &Config) -> Result<Vec<Layout>> {
     let mut all = builtins();
@@ -179,6 +182,13 @@ pub fn layouts_of(c: &Config) -> Result<Vec<Layout>> {
         if l.width == 0 || l.height == 0 || l.kbps == 0 || l.fps <= 0.0 {
             return Err(format!(
                 "[[layout]] {:?}: width, height, fps and kbps are more than 0",
+                l.name
+            ));
+        }
+        // The encoder takes even sizes only, and no more than it can encode.
+        if l.width % 2 != 0 || l.height % 2 != 0 || l.width > MAX_SIDE || l.height > MAX_SIDE {
+            return Err(format!(
+                "[[layout]] {:?}: width and height are even and at most {MAX_SIDE}",
                 l.name
             ));
         }
@@ -567,6 +577,15 @@ mod tests {
         assert!(layouts_of(&kind).unwrap_err().contains("no source kind"));
         let name = config("[[layout]]\nname = \"../x\"\nwidth = 1\nheight = 1\nkbps = 1\n");
         assert!(layouts_of(&name).unwrap_err().contains("a name is"));
+        for (w, h) in [(1921, 1080), (1920, 1081), (8192, 1080)] {
+            let odd = config(&format!(
+                "[[layout]]\nname = \"horizontal\"\nwidth = {w}\nheight = {h}\n"
+            ));
+            assert!(
+                layouts_of(&odd).unwrap_err().contains("are even"),
+                "{w}x{h}"
+            );
+        }
     }
 
     #[test]
