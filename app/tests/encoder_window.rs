@@ -7,6 +7,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ fn setup() -> (MutexGuard<'static, ()>, Cleanup) {
     let _ = fs::remove_dir_all(&streams);
     let _ = fs::remove_file(home().join("live"));
     let _ = fs::remove_file(home().join("encoder/status.json"));
+    STARTED.store(0, Ordering::SeqCst);
     fs::create_dir_all(&streams).unwrap();
     let config = format!(
         "projects = []\n[live]\nfolder = {streams:?}\nencoder = \"studio\"\nupload_mbps = 20\n"
@@ -81,6 +83,9 @@ fn setup() -> (MutexGuard<'static, ()>, Cleanup) {
     fs::write(home().join("config.toml"), config).unwrap();
     (one, Cleanup)
 }
+
+/// The `preview on=yes` calls that have answered with the encoder up.
+static STARTED: AtomicUsize = AtomicUsize::new(0);
 
 /// The window's operations, with those that start a process run by the
 /// built binary.
@@ -96,6 +101,9 @@ fn real(name: &str, args: &Value) -> Result<Value, String> {
     }
     let out = cmd.arg("--json").output().map_err(|e| e.to_string())?;
     if out.status.success() {
+        if name == "preview" && args["on"] == "yes" {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+        }
         serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
@@ -231,8 +239,9 @@ fn a_source_change_starts_the_preview_again() {
 fn a_preview_that_dies_is_said_and_started_again() {
     let _one = setup();
     let mut h = open(real, 1.0);
-    until(&mut h, "the layout", 10, |h| {
-        shows(h, "Horizontal 1920×1080") && encoder()["state"] == "preview"
+    // Killed before on=yes answers, it would be a refused start.
+    until(&mut h, "the layout and on=yes answered", 10, |h| {
+        shows(h, "Horizontal 1920×1080") && STARTED.load(Ordering::SeqCst) == 1
     });
     let first = encoder()["pid"].clone();
     let _ = Command::new("kill")
@@ -248,6 +257,29 @@ fn a_preview_that_dies_is_said_and_started_again() {
         encoder()["state"] == "preview"
             && encoder()["pid"] != first
             && shows(h, "Horizontal 1920×1080")
+    });
+    go(&mut h, "Videos");
+    until(&mut h, "the preview stopped", 10, |_| lock_free());
+}
+
+#[test]
+fn try_again_stops_an_encoder_that_hangs_and_starts_another() {
+    let _one = setup();
+    real("preview", &serde_json::json!({"on": "yes"})).unwrap();
+    let hung = encoder()["pid"].clone();
+    let _ = Command::new("kill")
+        .args(["-STOP", &hung.to_string()])
+        .status();
+    // Its status is stale after 5 seconds.
+    std::thread::sleep(Duration::from_millis(5500));
+    let mut h = open(real, 1.0);
+    until(&mut h, "the refusal", 10, |h| {
+        shows(h, "hasn't written its status") && h.query_by_label("Try again").is_some()
+    });
+    h.get_by_label("Try again").click();
+    h.run_steps(2);
+    until(&mut h, "a new encoder", 25, |_| {
+        encoder()["state"] == "preview" && encoder()["pid"] != hung
     });
     go(&mut h, "Videos");
     until(&mut h, "the preview stopped", 10, |_| lock_free());
@@ -282,12 +314,12 @@ fn record_only_goes_live_then_end_stream_shows_the_recording() {
     h.get_by_label("Record only").click();
     h.run_steps(2);
     until(&mut h, "Live", 15, |h| shows(h, "● LIVE"));
-    let view = stream::with(&h.ctx, |s, _| s.view.clone());
-    // With no capture there's no file, but the recording has its start.
-    assert!(
-        view["encoder"]["recording"]["record_zero"].is_string(),
-        "{view}"
-    );
+    // With no capture there's no file, but the recording has its start. A
+    // poll can show Live before the start has answered.
+    until(&mut h, "the recording's start", 10, |h| {
+        let view = stream::with(&h.ctx, |s, _| s.view.clone());
+        view["encoder"]["recording"]["record_zero"].is_string() && view["record_only"].is_string()
+    });
     h.get_by_label("REC");
     // Core's word on it stays past the next status poll.
     std::thread::sleep(Duration::from_millis(2500));

@@ -291,6 +291,77 @@ fn a_start_on_its_way_locks_the_sources_and_a_refused_one_stops_the_preview_left
     );
 }
 
+/// [`noted`], with a preview that can't start.
+fn refused(name: &str, args: &Value) -> Result<Value, String> {
+    let v = noted(name, args);
+    if name == "preview" && args["on"] == "yes" {
+        return Err("the encoder didn't start: it hangs".into());
+    }
+    v
+}
+
+#[test]
+fn a_preview_that_couldnt_start_is_stopped_by_try_again_and_by_leaving() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(refused, 1.0);
+    until(&mut h, "the refusal", |h| shows(h, "Try again"));
+    h.get_by_label("Try again").click();
+    h.run_steps(2);
+    until(&mut h, "stopped, then refused again", |h| {
+        logged() == AGAIN && shows(h, "Try again")
+    });
+    let (_, icon, _) = PAGES.iter().find(|p| p.2 == "Videos").unwrap();
+    h.get_by_label(&format!("{icon}  Videos")).click();
+    h.run_steps(2);
+    until(&mut h, "stopped on leaving", |_| {
+        logged().iter().filter(|l| *l == "no answered").count() == 2
+    });
+}
+
+/// [`sample`], logging, with the choices and the checks after them slow.
+fn slow(name: &str, args: &Value) -> Result<Value, String> {
+    let choice = match name {
+        "sources" => args["system_sound"].is_string(),
+        "platform_set" => true,
+        "go_live_check" => !logged().is_empty(),
+        _ => false,
+    };
+    if choice {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let v = sample(name, args);
+    if choice {
+        log(name);
+    }
+    v
+}
+
+#[test]
+fn nothing_goes_live_while_a_choice_is_on_its_way() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(slow, 1.0);
+    let ready = |h: &Harness<App>| enabled(h, "Record only") && enabled(h, "● Go live");
+    until(&mut h, "ready", |h| ready(h) && shows(h, "System sound"));
+    // Horizontal is recorded anyway, so no restart turns them off.
+    h.get_by_role_and_label(Role::CheckBox, "youtube").click();
+    h.run_steps(2);
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    until(&mut h, "ready again", ready);
+    assert_eq!(logged(), ["platform_set", "go_live_check"]);
+    h.get_by_label("System sound").click();
+    h.run_steps(2);
+    assert!(logged().len() == 2, "{:?}", logged());
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    until(&mut h, "ready after the source", ready);
+    assert_eq!(
+        logged()[2..],
+        ["sources", "go_live_check"],
+        "the choice, then its check"
+    );
+}
+
 #[test]
 fn a_chosen_source_that_isnt_there_says_so() {
     let _one =

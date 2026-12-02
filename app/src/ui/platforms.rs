@@ -32,6 +32,8 @@ pub struct State {
     /// Goes up with every change core took, so a screen that draws from
     /// the platforms (Set up's check) knows to ask again.
     pub changes: u64,
+    /// Changes on their way to core.
+    pub pending: usize,
     seen: Option<u64>,
     /// Goes up each time the rows open. The key fields' ids carry it, so a
     /// new visit's fields start with no undo history.
@@ -40,6 +42,9 @@ pub struct State {
 
 impl State {
     fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
+        if !matches!(to, "platforms" | "layouts") {
+            self.pending -= 1;
+        }
         // A refusal is already a toast; the next load shows what core has.
         let Ok(v) = result else {
             b.quiet("platforms", json!({}), "platforms");
@@ -135,6 +140,7 @@ pub fn show(ui: &mut Ui) {
                 if switch.changed() {
                     s.platforms[i]["on"] = on.into();
                     let on = if on { "yes" } else { "no" };
+                    s.pending += 1;
                     b.send("platform_set", json!({"name": name, "on": on}), "set");
                 }
                 ComboBox::from_id_salt(("layout", &name))
@@ -145,6 +151,7 @@ pub fn show(ui: &mut Ui) {
                             {
                                 s.platforms[i]["layout"] = l.as_str().into();
                                 let args = json!({"name": name, "layout": l});
+                                s.pending += 1;
                                 b.send("platform_set", args, "set");
                             }
                         }
@@ -174,6 +181,7 @@ pub fn show(ui: &mut Ui) {
                         t.clear_undoer();
                         t.store(ui.ctx(), field.id);
                     }
+                    s.pending += 1;
                     b.send("platform_key_set", json!({"name": name, "key": key}), "key");
                 }
                 let asking = s.confirm.as_deref() == Some(name.as_str());
@@ -185,6 +193,7 @@ pub fn show(ui: &mut Ui) {
                 if ui.button(remove).clicked() {
                     if asking {
                         s.confirm = None;
+                        s.pending += 1;
                         b.send("platform_remove", json!({"name": name}), "removed");
                     } else {
                         s.confirm = Some(name.clone());
@@ -212,6 +221,7 @@ pub fn show(ui: &mut Ui) {
                     .labelled_by(u.id);
                     if ui.button("Add").clicked() {
                         let args = json!({"name": name.trim(), "url": url.trim()});
+                        s.pending += 1;
                         b.send("platform_set", args, "added");
                     }
                     ui.button("Cancel").clicked()

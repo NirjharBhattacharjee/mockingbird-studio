@@ -161,7 +161,8 @@ struct Studio {
     encoder: Value,
     /// `sources`' last reply: what can be chosen, and what is.
     sources: Value,
-    /// This page started the preview, and hasn't stopped it.
+    /// This page asked for the preview, and hasn't stopped it. A start
+    /// that failed counts: its encoder may hang, or come up late.
     previewing: bool,
     /// The `preview` call in flight. One at a time: `on=no` before the
     /// encoder holds its lock does nothing, so it waits for `on=yes`.
@@ -178,6 +179,9 @@ struct Studio {
     /// The status on its way was asked with no `preview` call in flight
     /// since, so it's about the encoder this page has.
     settled: bool,
+    /// `go_live_check`s and source choices on their way.
+    checking: usize,
+    choosing: usize,
     /// The layouts in use when the check last said: besides the recorded
     /// one, which is always drawn.
     layouts: Option<Vec<String>>,
@@ -203,6 +207,8 @@ impl Studio {
         match to {
             "status" => self.polling = false,
             "preview" | "off" => self.calling = None,
+            "check" => self.checking -= 1,
+            "chose" => self.choosing -= 1,
             _ => {}
         }
         match (to, result) {
@@ -233,10 +239,7 @@ impl Studio {
                 self.lost = None;
                 self.encoder = v;
             }
-            ("preview", Err(e)) => {
-                self.previewing = false;
-                self.refused = Some(refused(&e));
-            }
+            ("preview", Err(e)) => self.refused = Some(refused(&e)),
             // Started again at once if the page still shows.
             ("off", _) => {
                 self.previewing = false;
@@ -270,12 +273,11 @@ impl Studio {
     /// second time within a minute only when told to.
     fn died(&mut self) {
         let state = &self.encoder["state"];
-        if state != "failed" && state != "stopped" {
+        if self.refused.is_some() || state != "failed" && state != "stopped" {
             return;
         }
         let why = self.encoder["error"].as_str().unwrap_or("it stopped");
         if self.revived.is_some_and(|t| t.elapsed() < RENEW) {
-            // Still this page's to stop on leaving, if it only hangs.
             self.refused = Some(format!("No preview: {why}"));
         } else {
             self.lost = Some(format!("The preview stopped: {why}. Starting it again."));
@@ -438,7 +440,7 @@ fn preview(
 }
 
 /// A menu of `choices` (value, words), calling `sources` with `key` set
-/// to the one picked.
+/// to the one picked. Answers whether one was.
 fn menu(
     ui: &mut Ui,
     sb: &Backend,
@@ -446,7 +448,8 @@ fn menu(
     key: &str,
     chosen: &str,
     choices: &[(String, String)],
-) {
+) -> bool {
+    let mut picked = false;
     let shown = match choices.iter().find(|(v, _)| v == chosen) {
         Some((_, w)) => w.clone(),
         None if chosen.is_empty() => "None".into(),
@@ -463,12 +466,14 @@ fn menu(
                         let mut args = json!({});
                         args[key] = json!(v);
                         sb.send("sources", args, "chose");
+                        picked = true;
                     }
                 }
             })
             .response
             .labelled_by(l.id);
     });
+    picked
 }
 
 fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) {
@@ -506,6 +511,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         if s.view["project"].is_string() {
             args["project"] = s.project();
         }
+        st.checking += 1;
         sb.quiet("go_live_check", args, "check");
     }
     let check = &st.check;
@@ -531,6 +537,8 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                     st.refused = None;
                     st.renewed = None;
                     st.revived = None;
+                    // Stopped first: what was refused may be one that hangs.
+                    st.restart = true;
                 }
             });
         } else if let Some(why) = &st.lost {
@@ -618,21 +626,20 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 if !st.sources.is_object() {
                     return;
                 }
-                menu(ui, sb, "Screen", "screen", &chosen("screen"), &screens);
-                menu(
-                    ui,
-                    sb,
-                    "Camera",
-                    "camera",
-                    &chosen("camera"),
-                    &named("cameras"),
-                );
-                menu(ui, sb, "Mic", "mic", &chosen("mic"), &named("mics"));
+                for (word, key, choices) in [
+                    ("Screen", "screen", &screens),
+                    ("Camera", "camera", &named("cameras")),
+                    ("Mic", "mic", &named("mics")),
+                ] {
+                    let picked = menu(ui, sb, word, key, &chosen(key), choices);
+                    st.choosing += usize::from(picked);
+                }
                 let mut on = st.sources["chosen"]["system_sound"] == true;
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut on, "System sound").changed() {
                         let yes = if on { "yes" } else { "no" };
                         sb.send("sources", json!({"system_sound": yes}), "chose");
+                        st.choosing += 1;
                     }
                     if let Some(l) = src["system_sound"]["level"].as_f64().filter(|_| on) {
                         meter(ui, l);
@@ -764,8 +771,13 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     let problems = check["problems"].as_array().is_none_or(|p| !p.is_empty());
     let new = s.view.is_null();
     // A stream started while the preview stops would lose its encoder, and
-    // one started before it stops would keep the old sources.
-    let settled = !st.restart && st.calling != Some(Call::Stop);
+    // one started before it stops would keep the old sources. So would one
+    // started before a choice or a change of layout is in and checked.
+    let settled = !st.restart
+        && st.calling != Some(Call::Stop)
+        && st.choosing == 0
+        && st.checking == 0
+        && platforms::with(ctx, |p, _| p.pending == 0 && st.asked == Some(p.changes));
     let ready = !s.going_live && settled && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
