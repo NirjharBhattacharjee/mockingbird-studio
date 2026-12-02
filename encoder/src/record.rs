@@ -32,7 +32,7 @@ use objc2_core_media::{
 use objc2_foundation::{NSString, NSURL};
 use serde_json::{Value, json};
 
-use crate::sound::{RATE, aac_format};
+use crate::sound::{Aac, RATE, aac_format};
 
 pub const FILE: &str = "recording.mov";
 /// The recording stops cleanly when less than this is free on its disk:
@@ -46,6 +46,9 @@ const PRIMING: i64 = 2112;
 const HELD: usize = 100;
 /// Frames held while the writer is busy: two seconds.
 const QUEUED: usize = 60;
+/// Sound packets written in one go after a gap, so catching up after a long
+/// one doesn't hold up the frame loop: about a second's.
+const CATCH_UP: usize = 50;
 
 /// Whether the recording must stop: under `RESERVE` free, or (debug builds,
 /// for tests) past a quota of bytes written.
@@ -155,16 +158,6 @@ impl Writer {
         })
     }
 
-    /// Appends a sample, or drops it if the writer can't take it now.
-    /// Answers whether it was dropped. Sound only: a dropped frame would
-    /// break the frames that follow it.
-    fn append(&self, input: &AVAssetWriterInput, s: &CMSampleBuffer) -> Result<bool, String> {
-        if !unsafe { input.isReadyForMoreMediaData() } {
-            return Ok(true);
-        }
-        self.put(input, s).map(|()| false)
-    }
-
     fn put(&self, input: &AVAssetWriterInput, s: &CMSampleBuffer) -> Result<(), String> {
         if unsafe { input.appendSampleBuffer(s) } {
             Ok(())
@@ -241,6 +234,35 @@ impl<T> Queue<T> {
         }
         Ok(())
     }
+}
+
+/// Writes sound packet `k`, and before it those the writer couldn't take.
+/// A packet left out moves all later sound earlier, so `write` is told to
+/// put silence in its place. `next` is the first packet not written yet.
+/// Answers whether `k` was written. Nothing waits for the writer.
+fn place(
+    next: &mut Option<u64>,
+    k: u64,
+    ready: impl Fn() -> bool,
+    mut write: impl FnMut(u64, bool) -> Result<(), String>,
+) -> Result<bool, String> {
+    let next = next.get_or_insert(k);
+    for _ in 0..CATCH_UP {
+        if *next > k || !ready() {
+            break;
+        }
+        write(*next, *next < k)?;
+        *next += 1;
+    }
+    Ok(*next > k)
+}
+
+/// A packet of silence, to stand in for one that was lost.
+fn silent_packet() -> Result<Vec<u8>, String> {
+    Aac::new()?
+        .encode(&[0.0; 8 * PACKET as usize], false)?
+        .pop()
+        .ok_or("the AAC encoder gave no silent packet".into())
 }
 
 /// The AAC encoder's format, with its magic cookie.
@@ -353,6 +375,9 @@ pub struct Recorder {
     held: Vec<(u64, Vec<u8>)>,
     /// Frames waiting for the writer.
     queue: Queue<CFRetained<CMSampleBuffer>>,
+    /// The first sound packet not written yet, once there's one to write.
+    next: Option<u64>,
+    silence: Vec<u8>,
     /// Sound packets the writer couldn't take in time.
     dropped: u64,
 }
@@ -390,6 +415,11 @@ impl Recorder {
             last: 0.0,
             held: vec![],
             queue: Queue::new(),
+            next: None,
+            silence: match cookie {
+                Some(_) => silent_packet()?,
+                None => vec![],
+            },
             dropped: 0,
         })
     }
@@ -453,7 +483,8 @@ impl Recorder {
         )
     }
 
-    /// Writes AAC packet number `k` of the encoder's sound.
+    /// Writes AAC packet number `k` of the encoder's sound, or leaves it out
+    /// if the writer is busy; the next one written fills the gap.
     // Decoded, packet k is the sound from sample k × 1024 − `PRIMING`, so
     // that's its time. The file starts with the packet before the one that
     // holds the first frame's time, to decode it; the writer's edit list
@@ -473,9 +504,19 @@ impl Recorder {
         if (at + 2 * PACKET as i64) as f64 <= first * RATE as f64 {
             return Ok(());
         }
-        let s = audio_sample(packet, format, unsafe { CMTime::new(at, RATE as i32) })?;
         let input = w.audio.as_ref().expect("a sound track with a format");
-        self.dropped += w.append(input, &s)? as u64;
+        let written = place(
+            &mut self.next,
+            k,
+            || unsafe { input.isReadyForMoreMediaData() },
+            |n, lost| {
+                let p = if lost { &self.silence[..] } else { packet };
+                let at = (n * PACKET) as i64 - PRIMING;
+                let s = audio_sample(p, format, unsafe { CMTime::new(at, RATE as i32) })?;
+                w.put(input, &s)
+            },
+        )?;
+        self.dropped += !written as u64;
         Ok(())
     }
 
@@ -659,9 +700,13 @@ impl Recording {
 mod tests {
     use std::time::Instant;
 
+    use objc2_av_foundation::{AVAsset, AVAssetReader, AVAssetReaderTrackOutput};
+    use objc2_core_audio_types::kAudioFormatLinearPCM;
+    use objc2_foundation::{NSDictionary, NSNumber};
+
     use super::*;
     use crate::encode::FPS;
-    use crate::sound::Sound;
+    use crate::sound::{Sound, pcm};
 
     #[test]
     fn the_recording_stops_before_the_disk_is_full() {
@@ -714,6 +759,140 @@ mod tests {
         assert_eq!(q.dropped, QUEUED as u64 + 2);
     }
 
+    /// The writer's busy for packets 2 to 4: they're silence, and 5 is in
+    /// its own place. A long gap is filled a little at a time.
+    #[test]
+    fn a_busy_writer_leaves_silence_where_sound_was() {
+        let mut next = None;
+        let mut written = vec![];
+        let mut give = |k: u64, ready: bool| {
+            let put = |n, lost| {
+                written.push((n, lost));
+                Ok(())
+            };
+            place(&mut next, k, || ready, put).unwrap()
+        };
+        for k in 1..=5 {
+            assert_eq!(give(k, !(2..=4).contains(&k)), !(2..=4).contains(&k));
+        }
+        let long = CATCH_UP as u64 + 10;
+        assert!(!give(long, true));
+        assert!(give(long + 1, true));
+        let lost = |n| n != 1 && n != 5 && n != long + 1;
+        assert_eq!(
+            written,
+            (1..=long + 1).map(|n| (n, lost(n))).collect::<Vec<_>>()
+        );
+
+        // Busy at the very first packet: that one is filled in too.
+        let mut next = None;
+        let put = |_, _| Ok(());
+        assert!(!place(&mut next, 7, || false, put).unwrap());
+        assert_eq!(next, Some(7));
+    }
+
+    /// A recording with sound and no picture, as if its first frame were at
+    /// 0, so a test needs no GPU.
+    fn sound_only(name: &str, cookie: &[u8]) -> (PathBuf, Recorder) {
+        let dir = std::env::temp_dir().join(format!("record-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rec = Recorder::new(&dir, Some(cookie)).unwrap();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&rec.path.to_string_lossy()));
+        let kind = unsafe { AVFileTypeQuickTimeMovie }.unwrap();
+        let writer =
+            unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, kind) }.unwrap();
+        let format = rec.audio_format.as_deref().unwrap();
+        let audio = input(unsafe { AVMediaTypeAudio }, format).unwrap();
+        unsafe {
+            writer.setMovieFragmentInterval(CMTime::new(2, 1));
+            writer.addInput(&audio);
+            assert!(writer.startWriting());
+            writer.startSessionAtSourceTime(CMTime::new(0, RATE as i32));
+        }
+        rec.writer = Some(Writer {
+            writer,
+            video: audio.clone(),
+            audio: Some(audio),
+        });
+        rec.first = Some(0.0);
+        (dir, rec)
+    }
+
+    /// Waits for the writer, then gives it packet `k`.
+    fn give(rec: &mut Recorder, k: usize, packet: &[u8]) {
+        let began = Instant::now();
+        while !unsafe { rec.writer.as_ref().unwrap().video.isReadyForMoreMediaData() } {
+            assert!(began.elapsed() < Duration::from_secs(10), "stuck at {k}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rec.audio(k as u64, packet).unwrap();
+    }
+
+    /// Where each tick starts in a file's sound, in seconds, as AVFoundation
+    /// plays it.
+    fn ticks(path: &Path) -> Vec<f64> {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let asset = unsafe { AVAsset::assetWithURL(&url) };
+        #[allow(deprecated)]
+        let tracks = unsafe { asset.tracksWithMediaType(AVMediaTypeAudio.unwrap()) };
+        let keys = [
+            "AVFormatIDKey",
+            "AVLinearPCMBitDepthKey",
+            "AVLinearPCMIsFloatKey",
+        ]
+        .map(NSString::from_str);
+        let values = [kAudioFormatLinearPCM, 32, 1].map(NSNumber::new_u32);
+        let settings = NSDictionary::from_retained_objects(
+            &keys.each_ref().map(|k| &**k),
+            &values.map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v)))),
+        );
+        let out = unsafe {
+            AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                &tracks.objectAtIndex(0),
+                Some(&settings),
+            )
+        };
+        let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(&asset) }.unwrap();
+        unsafe { reader.addOutput(&out) };
+        assert!(unsafe { reader.startReading() });
+        let mut found = vec![];
+        while let Some(s) = unsafe { out.copyNextSampleBuffer() } {
+            let at = seconds(unsafe { s.presentation_time_stamp() });
+            for (i, p) in pcm(&s).unwrap().chunks(2).enumerate() {
+                let t = at + i as f64 / RATE as f64;
+                if p[0].abs() > 0.1 && found.last().is_none_or(|f| t - f > 0.5) {
+                    found.push(t);
+                }
+            }
+        }
+        found
+    }
+
+    /// Issue #202: the writer takes none of packets 100 to 104 (106.7 ms,
+    /// 2.1 s in), and the ticks after them stay on the whole second.
+    #[test]
+    fn a_lost_packet_moves_no_later_sound() {
+        let mut sound = Sound::test().unwrap();
+        let mut packets = sound.until(8 * FPS as u64).unwrap();
+        packets.extend(sound.finish().unwrap());
+        let (dir, mut rec) = sound_only("gap", &sound.aac.cookie());
+        for (k, p) in packets.iter().enumerate() {
+            if !(100..105).contains(&k) {
+                give(&mut rec, k, p);
+            }
+        }
+        let path = rec.path.clone();
+        rec.finish().unwrap();
+        let at = ticks(&path);
+        eprintln!("ticks at {at:.4?}");
+        assert!(at.len() >= 7, "{at:?}");
+        for t in &at {
+            assert!((t - t.round()).abs() < 0.010, "a tick at {t:.4}: {at:.4?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Issue #198: the writer states the priming (`sgpd`) of packets from
     /// `audio_sample`. It doesn't without both of the keys, and one of them
     /// isn't in the SDK. Sound only, so no GPU.
@@ -722,40 +901,12 @@ mod tests {
         let mut sound = Sound::test().unwrap();
         let mut packets = sound.until(8 * FPS as u64).unwrap();
         packets.extend(sound.finish().unwrap());
-        let format = audio_format(&sound.aac.cookie()).unwrap();
-        let dir = std::env::temp_dir().join(format!("record-priming-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
-
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        let kind = unsafe { AVFileTypeQuickTimeMovie }.unwrap();
-        let writer =
-            unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, kind) }.unwrap();
-        let audio = input(unsafe { AVMediaTypeAudio }, &format).unwrap();
-        unsafe {
-            writer.setMovieFragmentInterval(CMTime::new(2, 1));
-            writer.addInput(&audio);
-            assert!(writer.startWriting());
-            writer.startSessionAtSourceTime(CMTime::new(0, RATE as i32));
+        let (dir, mut rec) = sound_only("priming", &sound.aac.cookie());
+        for (k, p) in packets.iter().enumerate() {
+            give(&mut rec, k, p);
         }
-        // The sound is the only track, so it takes the place of the video.
-        let w = Writer {
-            writer,
-            video: audio,
-            audio: None,
-        };
-        for (k, p) in packets.iter().enumerate().skip(1) {
-            let at = (k as u64 * PACKET) as i64 - PRIMING;
-            let s = audio_sample(p, &format, unsafe { CMTime::new(at, RATE as i32) }).unwrap();
-            let began = Instant::now();
-            while !unsafe { w.video.isReadyForMoreMediaData() } {
-                assert!(began.elapsed() < Duration::from_secs(10), "stuck at {k}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            w.put(&w.video, &s).unwrap();
-        }
-        w.finish().unwrap();
+        let path = rec.path.clone();
+        rec.finish().unwrap();
         let file = std::fs::read(&path).unwrap();
         assert!(
             file.windows(4).any(|b| b == b"sgpd"),
