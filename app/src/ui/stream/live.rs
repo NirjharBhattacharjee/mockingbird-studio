@@ -132,14 +132,8 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
     for o in enc["outputs"].as_array().into_iter().flatten() {
-        if let Some(e) = o["error"].as_str() {
-            let name = platform(o["platform"].as_str().unwrap_or_default());
-            let colour = if o["state"] == "failed" {
-                theme::LIVE
-            } else {
-                theme::WARN
-            };
-            ui.add(Label::new(RichText::new(format!("{name}: {e}")).color(colour)).wrap());
+        if let Some((text, colour)) = output_error(o) {
+            ui.add(Label::new(RichText::new(text).color(colour)).wrap());
         }
     }
     let (on, off, failed) = keys::with(ui.ctx(), |k| {
@@ -266,6 +260,19 @@ fn output(o: &Value, at: i64) -> (String, Color32) {
         "failed" => (format!("{name} ● failed{long}"), theme::LIVE),
         other => (format!("{name} ● {other}"), theme::DIM),
     }
+}
+
+/// An output's error, under the health line, in its colour. A stopped
+/// output keeps its last one, which is over, so it isn't shown.
+fn output_error(o: &Value) -> Option<(String, Color32)> {
+    let e = o["error"].as_str().filter(|_| o["state"] != "stopped")?;
+    let name = platform(o["platform"].as_str().unwrap_or_default());
+    let colour = if o["state"] == "failed" {
+        theme::LIVE
+    } else {
+        theme::WARN
+    };
+    Some((format!("{name}: {e}"), colour))
 }
 
 /// The rest of the health line with Studio's encoder: the recording, each
@@ -815,5 +822,25 @@ mod tests {
             output(&o("live"), 1_000_000),
             ("Instagram ● 6.0 Mbps".into(), theme::READY)
         );
+        for state in ["connecting", "stopped"] {
+            assert_eq!(
+                output(&o(state), 1_000_000),
+                (format!("Instagram ● {state}"), theme::DIM)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_outputs_old_error_isnt_shown() {
+        let o = |state: &str| json!({"platform": "x", "state": state, "error": "it dropped"});
+        assert_eq!(
+            output_error(&o("reconnecting")),
+            Some(("X: it dropped".into(), theme::WARN))
+        );
+        assert_eq!(
+            output_error(&o("failed")),
+            Some(("X: it dropped".into(), theme::LIVE))
+        );
+        assert_eq!(output_error(&o("stopped")), None);
     }
 }
