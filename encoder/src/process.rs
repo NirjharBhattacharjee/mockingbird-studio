@@ -22,6 +22,8 @@ use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
 use jiff::Timestamp;
 use objc2::rc::autoreleasepool;
+use objc2_core_foundation::CFRetained;
+use objc2_core_media::CMSampleBuffer;
 use serde_json::{Value, json};
 use studio_core::chat::Chat;
 use studio_core::output::{self, Output};
@@ -371,20 +373,8 @@ fn serve() -> Result<(), String> {
                             continue;
                         }
                         let frames = pipeline.encoders[i].take();
-                        let to: Vec<&Output> =
-                            outputs.iter().filter(|o| o.layout == l.name).collect();
-                        for f in frames.iter().filter(|_| !to.is_empty()) {
-                            let Some(p) = send::video(f, base) else {
-                                continue;
-                            };
-                            if !heads[i]
-                                && p.key
-                                && let Some(h) = send::head(l, f, aac.as_deref())
-                            {
-                                to.iter().for_each(|o| o.set_head(h.clone()));
-                                heads[i] = true;
-                            }
-                            to.iter().for_each(|o| o.push(p.clone()));
+                        if let Some(head) = heads.get_mut(i) {
+                            send_video(l, &frames, &outputs, head, aac.as_deref(), base);
                         }
                         if i == 0
                             && let Some(r) = &mut recording
@@ -411,7 +401,10 @@ fn serve() -> Result<(), String> {
         // outputs.
         match heard.as_mut().map(|(s, _)| s.until(n)) {
             Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
-            Some(Ok(out)) => record_sound(&mut recording, &mut packets, out, &outputs, base),
+            Some(Ok(out)) => {
+                let to: &[Output] = if aac.is_some() { &outputs } else { &[] };
+                record_sound(&mut recording, &mut packets, out, to, base)
+            }
             None => {}
         }
 
@@ -444,7 +437,10 @@ fn serve() -> Result<(), String> {
                             .filter_map(|v| v.as_str().map(String::from))
                             .collect();
                         base = n as f64 / FPS as f64;
-                        aac = cookie.clone();
+                        aac = cookie.as_deref().and_then(send::asc).map(<[u8]>::to_vec);
+                        if cookie.is_some() && aac.is_none() {
+                            eprintln!("encoder: no AAC configuration, so no sound is sent");
+                        }
                         outputs = match &feed {
                             Some((_, pipeline)) => {
                                 let names_drawn: Vec<&str> =
@@ -542,26 +538,40 @@ fn serve() -> Result<(), String> {
     if let Some(c) = &chat {
         c.stop();
     }
-    // Each output unpublishes and closes, all at once, before the
-    // recording is finished.
-    let sent: Vec<Value> = outputs.iter().map(Output::view).collect();
-    std::thread::scope(|t| {
-        for o in outputs.drain(..) {
-            t.spawn(move || o.close());
-        }
-    });
+    let mut flushed = Ok(());
     if let Some((_, pipeline)) = &mut feed {
-        autoreleasepool(|_| pipeline.finish())?;
-        if let Some(r) = &mut recording {
-            r.video(pipeline.encoders[0].take());
+        flushed = autoreleasepool(|_| pipeline.finish()).map(drop);
+        for (i, l) in pipeline.layouts.iter().enumerate() {
+            let frames = pipeline.encoders[i].take();
+            if let Some(head) = heads.get_mut(i) {
+                send_video(l, &frames, &outputs, head, aac.as_deref(), base);
+            }
+            if i == 0
+                && let Some(r) = &mut recording
+            {
+                r.video(frames);
+            }
         }
     }
     match heard.as_mut().map(|(s, _)| s.finish()) {
         Some(Err(e)) => lost_sound(&mut heard, [&mut mic, &mut system], e),
-        Some(Ok(out)) => record_sound(&mut recording, &mut packets, out, &[], base),
+        Some(Ok(out)) => {
+            let to: &[Output] = if aac.is_some() { &outputs } else { &[] };
+            record_sound(&mut recording, &mut packets, out, to, base)
+        }
         None => {}
     }
     drop(heard);
+    // Each output sends those last frames, unpublishes and closes, all at
+    // once, before the recording is finished.
+    let sent: Vec<Value> = std::thread::scope(|t| {
+        let closing: Vec<_> = outputs
+            .drain(..)
+            .map(|o| t.spawn(move || o.close()))
+            .collect();
+        closing.into_iter().filter_map(|c| c.join().ok()).collect()
+    });
+    flushed?;
     if let Some(Err(e)) = recording.as_mut().map(Recording::finish) {
         eprintln!("encoder: {e}");
         record_error = Some(e);
@@ -594,7 +604,7 @@ fn keep(pipeline: &Pipeline, outputs: &[Output], recording: &Option<Recording>) 
         .enumerate()
         .map(|(i, (l, e))| {
             let mut sending = false;
-            for o in outputs.iter().filter(|o| o.layout == l.name) {
+            for o in outputs.iter().filter(|o| o.layout == l.name && !o.ended()) {
                 sending = true;
                 if o.wants_key() {
                     e.key_next();
@@ -605,6 +615,43 @@ fn keep(pipeline: &Pipeline, outputs: &[Output], recording: &Option<Recording>) 
             on
         })
         .collect()
+}
+
+/// Hands a layout's frames to the outputs that send it. Nothing goes
+/// before `head`, which comes from its first keyframe: without it a
+/// platform can't decode them.
+fn send_video(
+    layout: &Layout,
+    frames: &[CFRetained<CMSampleBuffer>],
+    outputs: &[Output],
+    head: &mut bool,
+    asc: Option<&[u8]>,
+    base: f64,
+) {
+    let to: Vec<&Output> = outputs.iter().filter(|o| o.layout == layout.name).collect();
+    if to.is_empty() {
+        return;
+    }
+    for f in frames {
+        let Some(p) = send::video(f, base) else {
+            continue;
+        };
+        if !*head {
+            if !p.key {
+                continue;
+            }
+            let Some(h) = send::head(layout, f, asc) else {
+                eprintln!(
+                    "encoder: no H.264 configuration for {}, so none of it is sent yet",
+                    layout.name
+                );
+                continue;
+            };
+            to.iter().for_each(|o| o.set_head(h.clone()));
+            *head = true;
+        }
+        to.iter().for_each(|o| o.push(p.clone()));
+    }
 }
 
 /// Numbers the sound's packets and hands them to the recording and the

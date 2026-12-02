@@ -82,7 +82,7 @@ fn avcc(desc: &CMFormatDescription) -> Option<Vec<u8>> {
 /// is an MPEG-4 ES descriptor (ISO/IEC 14496-1): the config is the body of
 /// its DecoderSpecificInfo, tag 5, inside the DecoderConfigDescriptor, tag
 /// 4, inside the ES_Descriptor, tag 3.
-fn asc(cookie: &[u8]) -> Option<&[u8]> {
+pub fn asc(cookie: &[u8]) -> Option<&[u8]> {
     let mut i = 0;
     loop {
         let tag = *cookie.get(i)?;
@@ -149,8 +149,8 @@ pub fn audio(k: u64, raw: &[u8], base: f64) -> Option<Packet> {
 }
 
 /// What a connection is sent first for `layout`: the metadata, H.264's
-/// configuration from `frame`, and AAC's from `cookie` when there's sound.
-pub fn head(layout: &Layout, frame: &CMSampleBuffer, cookie: Option<&[u8]>) -> Option<Vec<Packet>> {
+/// configuration from `frame`, and AAC's, `asc`, when there's sound.
+pub fn head(layout: &Layout, frame: &CMSampleBuffer, asc: Option<&[u8]>) -> Option<Vec<Packet>> {
     let desc = unsafe { frame.format_description() }?;
     let meta = flv::metadata(&Metadata {
         width: layout.width as u32,
@@ -171,7 +171,7 @@ pub fn head(layout: &Layout, frame: &CMSampleBuffer, cookie: Option<&[u8]>) -> O
             false,
         ),
     ];
-    if let Some(asc) = cookie.and_then(asc) {
+    if let Some(asc) = asc {
         out.push(Packet::new(
             flv::AUDIO,
             0,

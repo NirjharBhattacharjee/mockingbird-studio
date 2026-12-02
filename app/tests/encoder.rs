@@ -660,22 +660,39 @@ fn a_full_disk_stops_the_recording_and_the_encoder_carries_on() {
 }
 
 /// `ffmpeg -listen 1` on a free port of 127.0.0.1, copying what it's sent
-/// under `key` into `out`. Answers the platform's URL and the process.
+/// under `key` into `out`. Answers the platform's URL and the process,
+/// once it's listening; a port taken meanwhile is tried again on another.
 fn ffmpeg_ingest(key: &str, out: &Path) -> (String, std::process::Child) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let url = format!("rtmp://127.0.0.1:{port}/live");
-    let child = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-listen", "1", "-i"])
-        .arg(format!("{url}/{key}"))
-        .args(["-c", "copy", "-f", "flv"])
-        .arg(out)
-        .spawn()
-        .unwrap();
-    (url, child)
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("rtmp://127.0.0.1:{port}/live");
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-listen", "1", "-i"])
+            .arg(format!("{url}/{key}"))
+            .args(["-c", "copy", "-f", "flv"])
+            .arg(out)
+            .spawn()
+            .unwrap();
+        let (pid, at) = (child.id().to_string(), format!("-iTCP:{port}"));
+        let mut listening = false;
+        // Asked of lsof: connecting would use up the one connection it takes.
+        wait_for("ffmpeg to listen or end", 10, || {
+            let lsof = Command::new("lsof")
+                .args(["-a", "-nP", "-p", &pid, &at, "-sTCP:LISTEN"])
+                .output()
+                .unwrap();
+            listening = lsof.status.success();
+            listening || child.try_wait().unwrap().is_some()
+        });
+        if listening {
+            return (url, child);
+        }
+    }
+    panic!("ffmpeg found no port to listen on");
 }
 
 /// Issue #154: the test source sent to two `ffmpeg -listen 1` ingests for
@@ -716,8 +733,6 @@ fn the_test_source_is_sent_to_ffmpeg_while_a_stalled_ingest_drops() {
             keychain.to_str().unwrap(),
         ),
     ];
-    // ffmpeg is listening once its port answers.
-    std::thread::sleep(Duration::from_secs(1));
     let folder = home.join("s");
     fs::create_dir_all(&folder).unwrap();
     let out = run(&home, &["preview", "--on", "yes", "--json"], &env);

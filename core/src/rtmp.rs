@@ -314,6 +314,13 @@ fn io_error(e: std::io::Error) -> String {
     }
 }
 
+/// How far the server's acknowledgement `ack` is behind the `sent` bytes.
+/// Its count wraps at 4 GB. It's below zero from a server that counts the
+/// handshake, which `sent` leaves out.
+fn owed(sent: u64, ack: u32) -> i64 {
+    (sent as u32).wrapping_sub(ack) as i32 as i64
+}
+
 /// The `code` of a command's info object. Never its `description`: a
 /// server may quote the key there, whole, cut short or URL-encoded.
 fn code(cmd: &[Amf]) -> &str {
@@ -637,9 +644,8 @@ impl Publisher {
             }
         }
         self.ack()?;
-        // Its count wraps at 4 GB, as this one does as a u32.
-        let owed = self.server_ack.map(|a| (self.sent as u32).wrapping_sub(a));
-        if owed.is_some_and(|o| self.asked > 0 && o > self.asked.saturating_mul(2))
+        let owed = self.server_ack.map(|a| owed(self.sent, a));
+        if owed.is_some_and(|o| self.asked > 0 && o > 2 * self.asked as i64)
             && self.heard.elapsed() > SILENT
         {
             return Err(format!(
@@ -685,6 +691,14 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_counts_the_handshake_is_owed_nothing() {
+        assert_eq!(owed(5000, 2000), 3000);
+        assert_eq!(owed(5000, 5000 + 3073), -3073);
+        // Its count has not wrapped yet; this one has.
+        assert_eq!(owed((1 << 32) + 100, u32::MAX - 99), 200);
+    }
 
     #[test]
     fn plain_rtmp_only_to_this_mac() {

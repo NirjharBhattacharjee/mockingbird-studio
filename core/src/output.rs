@@ -3,8 +3,8 @@
 //! queue drops to the next keyframe and counts what it dropped, so a slow
 //! platform never holds up the encoder or another platform. A connection
 //! that drops is tried again after 1, 2, 4, 8, then every 15 seconds, and
-//! starts again at a keyframe it asks the encoder for. A refused stream
-//! key is the end of that output.
+//! starts again at a keyframe it asks the encoder for. A stream key
+//! refused before it has ever connected is the end of that output.
 //!
 //! The key is in memory only. Errors come from `rtmp`, which names the
 //! platform and never the key or the address.
@@ -28,6 +28,10 @@ use crate::store;
 pub const QUEUE_MS: u32 = 3000;
 /// Seconds between tries: 1, 2, 4, 8, then 15 for as long as it's live.
 const BACKOFF: [u64; 5] = [1, 2, 4, 8, 15];
+/// A connection that held this long starts the waits over.
+const HELD: Duration = Duration::from_secs(30);
+/// How long closing goes on sending what's queued.
+const DRAIN: Duration = Duration::from_secs(1);
 
 /// One FLV tag body for the connections, shared by every output it goes
 /// to. `time` is milliseconds since the stream went live.
@@ -85,7 +89,8 @@ struct Queue {
     /// What a new connection is sent first: the metadata and the
     /// sequence headers.
     head: Vec<Packet>,
-    stop: bool,
+    /// Closing: what's queued is sent until then.
+    stop: Option<Instant>,
 }
 
 impl Queue {
@@ -162,7 +167,7 @@ impl Shared {
     fn sleep(&self, d: Duration) -> bool {
         let end = Instant::now() + d;
         let mut q = lock(&self.queue);
-        while !q.stop {
+        while q.stop.is_none() {
             let Some(left) = end.checked_duration_since(Instant::now()) else {
                 return false;
             };
@@ -176,13 +181,17 @@ impl Shared {
     }
 
     /// The next thing to send, the head first on a new connection, or
-    /// None once stopped.
+    /// None once stopped and what was queued is sent or out of time.
     fn next(&self, head_sent: &mut bool) -> Option<Vec<Packet>> {
         let mut q = lock(&self.queue);
         loop {
-            if q.stop {
+            if let Some(by) = q.stop
+                && (q.packets.is_empty() || Instant::now() >= by)
+            {
                 if let (Some(a), Some(b)) = (q.packets.front(), q.packets.back()) {
-                    eprintln!("encoder: closing with {} ms unsent", b.time - a.time);
+                    // Sound and picture interleave: the last can be earlier.
+                    let ms = b.time.abs_diff(a.time);
+                    eprintln!("encoder: closing with {ms} ms unsent");
                 }
                 return None;
             }
@@ -247,16 +256,22 @@ fn run(t: Target, s: Arc<Shared>) {
             None,
         );
         let error = match Publisher::connect(&t.platform, &t.url, &t.key) {
-            Err(e) if e.contains("refused the stream key") => {
+            // Once it has connected the key is good: a refusal then is a
+            // server that still holds the connection that dropped.
+            Err(e) if !again && e.contains("refused the stream key") => {
                 eprintln!("encoder: {e}");
                 s.set("failed", Some(e));
+                lock(&s.queue).clear();
                 return;
             }
             Err(e) => e,
             Ok(p) => {
-                tries = 0;
+                let began = Instant::now();
                 let r = s.publish(&t, p, again);
                 again = true;
+                if began.elapsed() >= HELD {
+                    tries = 0;
+                }
                 match r {
                     Some(e) => e,
                     None => return,
@@ -335,9 +350,14 @@ impl Output {
         Output::new(platform, layout, false, state)
     }
 
+    /// Whether it has failed and sends nothing more.
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
     /// Queues a packet; never waits on the connection.
     pub fn push(&self, p: Packet) {
-        if self.thread.is_none() {
+        if self.ended() {
             return;
         }
         if p.kind == flv::VIDEO {
@@ -391,13 +411,18 @@ impl Output {
         })
     }
 
-    /// Unpublishes and closes, waiting for its thread.
-    pub fn close(mut self) {
-        lock(&self.shared.queue).stop = true;
+    /// Sends what's queued for up to `DRAIN`, unpublishes and closes,
+    /// waiting for its thread. Answers its last view.
+    pub fn close(mut self) -> Value {
+        lock(&self.shared.queue).stop = Some(Instant::now() + DRAIN);
         self.shared.ready.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        if lock(&self.shared.state).state != "failed" {
+            self.shared.set("stopped", None);
+        }
+        self.view()
     }
 }
 
@@ -503,6 +528,21 @@ mod tests {
         let kinds: Vec<(u8, u32)> = first.iter().map(|p| (p.kind, p.time)).collect();
         assert_eq!(kinds, [(flv::SCRIPT, 100), (flv::VIDEO, 100)]);
         assert_eq!(s.next(&mut head_sent).unwrap()[0].time, 133);
+
+        // Closing sends what's queued, then ends; out of time, it ends
+        // with the rest unsent, which may be out of order.
+        let mut q = lock(&s.queue);
+        q.push(v(166, false));
+        q.stop = Some(Instant::now() + Duration::from_secs(60));
+        drop(q);
+        assert_eq!(s.next(&mut head_sent).unwrap()[0].time, 166);
+        assert!(s.next(&mut head_sent).is_none());
+        let mut q = lock(&s.queue);
+        q.push(v(200, false));
+        q.push(Packet::new(flv::AUDIO, 190, vec![], false));
+        q.stop = Some(Instant::now());
+        drop(q);
+        assert!(s.next(&mut head_sent).is_none());
     }
 
     #[test]

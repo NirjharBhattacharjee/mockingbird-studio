@@ -114,7 +114,7 @@ fn two_platforms_share_packets_and_one_reconnects_without_holding_the_other() {
     let b = Output::start(target(&url, "instagram", B));
     feed(&[&a, &b], 5.0, 2000);
     assert_eq!(a.view()["state"], "live", "{}", a.view());
-    a.close();
+    assert_eq!(a.close()["state"], "stopped");
     b.close();
     wait_for("both to close", || {
         conns.lock().unwrap().iter().all(|g| g.lock().unwrap().done)
@@ -151,6 +151,37 @@ fn two_platforms_share_packets_and_one_reconnects_without_holding_the_other() {
         let last = g.commands.last().unwrap();
         assert_eq!(last[0].as_str(), Some("deleteStream"));
     }
+}
+
+/// A server that still holds the dropped session refuses the key for a
+/// while: the output waits and connects again.
+#[test]
+fn a_refusal_on_a_reconnect_is_tried_again() {
+    let (url, conns) = ingest(|_, before| Rules {
+        cut_after: (before == 0).then_some(10),
+        refuse: before == 1,
+        ..Rules::default()
+    });
+    let a = Output::start(target(&url, "youtube", A));
+    feed(&[&a], 6.0, 2000);
+    assert_eq!(a.view()["state"], "live", "{}", a.view());
+    assert!(of(&conns, A).len() >= 3);
+    a.close();
+}
+
+/// A server that accepts and then drops is dialled after 1, 2 and 4
+/// seconds, not every second.
+#[test]
+fn a_server_that_accepts_then_drops_is_backed_off() {
+    let (url, conns) = ingest(|_, _| Rules {
+        cut_after: Some(10),
+        ..Rules::default()
+    });
+    let a = Output::start(target(&url, "youtube", A));
+    feed(&[&a], 6.0, 2000);
+    let n = of(&conns, A).len();
+    assert!((2..=3).contains(&n), "{n} connections in 6 seconds");
+    a.close();
 }
 
 #[test]
@@ -243,5 +274,6 @@ layout = "vertical"
         1,
         "a refusal isn't retried"
     );
-    outs.into_iter().for_each(Output::close);
+    let last: Vec<_> = outs.into_iter().map(Output::close).collect();
+    assert_eq!(last[0]["state"], "failed", "{}", last[0]);
 }
