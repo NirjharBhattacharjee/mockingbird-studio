@@ -17,6 +17,7 @@ use super::super::Page;
 use super::super::backend::Backend;
 use super::super::card;
 use super::super::keys;
+use super::super::platforms;
 use super::super::settings;
 use super::super::theme;
 use super::{Frames, POLL, State, hms, now, secs};
@@ -98,6 +99,10 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         })
         .flatten();
     if let Some(w) = warning {
+        ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
+    }
+    if let Some(w) = s.view["record_only"].as_str() {
+        let w = format!("{}.", platforms::title(w));
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
     // The encoder stopped (died, or a restart that failed left it
@@ -340,6 +345,8 @@ fn previews(enc: &Value, frames: &mut Frames, ui: &mut Ui) {
     let Some((first, rest)) = layouts.split_first() else {
         return;
     };
+    // The pictures change five times a second.
+    ui.ctx().request_repaint_after(Duration::from_millis(200));
     frame(first, ui, true);
     ui.horizontal(|ui| {
         for l in rest {

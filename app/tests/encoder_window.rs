@@ -73,6 +73,7 @@ fn setup() -> (MutexGuard<'static, ()>, Cleanup) {
     let streams = root().join("streams");
     let _ = fs::remove_dir_all(&streams);
     let _ = fs::remove_file(home().join("live"));
+    let _ = fs::remove_file(home().join("encoder/status.json"));
     fs::create_dir_all(&streams).unwrap();
     let config = format!(
         "projects = []\n[live]\nfolder = {streams:?}\nencoder = \"studio\"\nupload_mbps = 20\n"
@@ -188,6 +189,71 @@ fn set_up_starts_a_preview_and_leaving_stops_it() {
 }
 
 #[test]
+fn leaving_right_after_opening_stops_the_encoder_once_its_up() {
+    let _one = setup();
+    let mut h = open(real, 1.0);
+    go(&mut h, "Videos");
+    until(&mut h, "the encoder stopped", 15, |_| {
+        lock_free() && encoder()["state"] == "stopped"
+    });
+}
+
+#[test]
+fn closing_the_window_on_set_up_stops_the_encoder() {
+    let _one = setup();
+    let mut h = open(real, 1.0);
+    // With on=yes still on its way.
+    eframe::App::on_exit(h.state_mut(), None);
+    assert!(lock_free());
+    assert_eq!(encoder()["state"], "stopped");
+}
+
+#[test]
+fn a_source_change_starts_the_preview_again() {
+    let _one = setup();
+    let mut h = open(real, 1.0);
+    until(&mut h, "the preview running", 10, |h| {
+        encoder()["state"] == "preview" && h.query_by_label("System sound").is_some()
+    });
+    let first = encoder()["pid"].clone();
+    h.get_by_label("System sound").click();
+    h.run_steps(2);
+    until(&mut h, "a new encoder", 15, |_| {
+        encoder()["state"] == "preview" && encoder()["pid"] != first
+    });
+    let config = fs::read_to_string(home().join("config.toml")).unwrap();
+    assert!(config.contains("system_sound = true"), "{config}");
+    go(&mut h, "Videos");
+    until(&mut h, "the preview stopped", 10, |_| lock_free());
+}
+
+#[test]
+fn a_preview_that_dies_is_said_and_started_again() {
+    let _one = setup();
+    let mut h = open(real, 1.0);
+    until(&mut h, "the layout", 10, |h| {
+        shows(h, "Horizontal 1920×1080") && encoder()["state"] == "preview"
+    });
+    let first = encoder()["pid"].clone();
+    let _ = Command::new("kill")
+        .args(["-9", &first.to_string()])
+        .status();
+    until(&mut h, "why it stopped", 5, |h| {
+        shows(
+            h,
+            "The preview stopped: the encoder stopped without saying why",
+        ) && !shows(h, "Horizontal 1920×1080")
+    });
+    until(&mut h, "a new encoder", 15, |h| {
+        encoder()["state"] == "preview"
+            && encoder()["pid"] != first
+            && shows(h, "Horizontal 1920×1080")
+    });
+    go(&mut h, "Videos");
+    until(&mut h, "the preview stopped", 10, |_| lock_free());
+}
+
+#[test]
 fn a_refused_preview_says_which_job() {
     let _one = setup();
     let mut h = open(uploading, 1.0);
@@ -223,6 +289,10 @@ fn record_only_goes_live_then_end_stream_shows_the_recording() {
         "{view}"
     );
     h.get_by_label("REC");
+    // Core's word on it stays past the next status poll.
+    std::thread::sleep(Duration::from_millis(2500));
+    h.run_steps(2);
+    h.get_by_label_contains("This stream records only: ");
     until(&mut h, "the timer running", 5, |h| shows(h, "0:00:0"));
     // Leaving Set up didn't stop the encoder it handed the stream.
     h.run_steps(5);

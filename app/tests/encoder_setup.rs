@@ -55,6 +55,7 @@ fn setup(config: &str) -> MutexGuard<'static, ()> {
     });
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::remove_dir_all(keychain());
+    LOG.lock().unwrap().clear();
     let streams = root().join("streams");
     fs::create_dir_all(&streams).unwrap();
     let config = format!("projects = []\n[live]\nfolder = {streams:?}\n{config}");
@@ -100,6 +101,60 @@ fn sample(name: &str, args: &Value) -> Result<Value, String> {
         _ => backend::window(name, args),
     }
 }
+
+/// The `preview` starts and stops, and the other calls a test names, as
+/// they were made and as they answered.
+static LOG: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn log(line: &str) {
+    LOG.lock().unwrap().push(line.into());
+}
+
+fn logged() -> Vec<String> {
+    LOG.lock().unwrap().clone()
+}
+
+/// [`sample`], logging; a start that takes a moment and is refused; and a
+/// camera macOS hasn't been asked about until `permission_ask`.
+fn noted(name: &str, args: &Value) -> Result<Value, String> {
+    match (name, args["on"].as_str()) {
+        ("preview", Some(on)) => {
+            log(&format!("preview {on}"));
+            // Slow, so leaving or a change comes while it's on its way.
+            std::thread::sleep(Duration::from_millis(300));
+            log(&format!("{on} answered"));
+        }
+        ("stream_start", _) => {
+            log("start");
+            std::thread::sleep(Duration::from_millis(600));
+            log("start refused");
+            return Err("no room".into());
+        }
+        ("permission_ask", _) => {
+            log(&format!("ask {}", args["what"].as_str().unwrap()));
+            return Ok(json!({"screen": "allowed", "camera": "allowed", "mic": "allowed"}));
+        }
+        ("go_live_check", _) => {
+            let mut v = sample(name, args)?;
+            if !logged().iter().any(|l| l == "ask camera") {
+                v["permissions"]["camera"] = json!("not_asked");
+            }
+            return Ok(v);
+        }
+        _ => {}
+    }
+    sample(name, args)
+}
+
+/// A preview started, stopped and started again, one call at a time.
+const AGAIN: [&str; 6] = [
+    "preview yes",
+    "yes answered",
+    "preview no",
+    "no answered",
+    "preview yes",
+    "yes answered",
+];
 
 fn open(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
     let mut h = Harness::builder()
@@ -162,6 +217,90 @@ fn two_layouts_each_with_its_platforms_and_one_switched_off() {
     h.get_by_label("● Go live on 1 platform");
     let config = fs::read_to_string(home().join("config.toml")).unwrap();
     assert!(config.contains("on = false"), "{config}");
+}
+
+#[test]
+fn changing_the_layouts_in_use_starts_the_preview_again() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "both previews", |h| shows(h, "Vertical 1080×1920"));
+    h.get_by_role_and_label(Role::CheckBox, "instagram").click();
+    h.run_steps(2);
+    until(&mut h, "the preview again", |_| logged() == AGAIN);
+    // The horizontal layout is recorded anyway: nothing to start again for.
+    h.get_by_role_and_label(Role::CheckBox, "youtube").click();
+    h.run_steps(2);
+    until(&mut h, "no platform on", |h| {
+        shows(h, "0.0 Mbps for 0 platforms")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    h.run_steps(5);
+    assert_eq!(logged(), AGAIN);
+}
+
+#[test]
+fn asking_for_the_camera_starts_the_preview_again_once_its_allowed() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "the Ask button", |h| {
+        shows(h, "Ask for the camera") && logged().len() == 2
+    });
+    h.get_by_label("Ask for the camera").click();
+    h.run_steps(2);
+    until(&mut h, "the preview again", |_| {
+        let l = logged();
+        l.iter().any(|x| x == "ask camera")
+            && l.iter().filter(|x| *x != "ask camera").eq(AGAIN.iter())
+    });
+    until(&mut h, "the button gone", |h| {
+        !shows(h, "Ask for the camera")
+    });
+}
+
+#[test]
+fn a_start_on_its_way_locks_the_sources_and_a_refused_one_stops_the_preview_left() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(noted, 1.0);
+    until(&mut h, "Record only on", |h| {
+        logged().len() == 2 && enabled(h, "Record only") && shows(h, "System sound")
+    });
+    h.get_by_label("Record only").click();
+    h.run_steps(2);
+    until(&mut h, "the start", |_| {
+        logged().iter().any(|l| l == "start")
+    });
+    assert!(!enabled(&h, "System sound"));
+    let (_, icon, _) = PAGES.iter().find(|p| p.2 == "Videos").unwrap();
+    h.get_by_label(&format!("{icon}  Videos")).click();
+    h.run_steps(2);
+    until(&mut h, "the preview stopped", |_| {
+        logged().iter().any(|l| l == "no answered")
+    });
+    assert_eq!(
+        logged(),
+        [
+            "preview yes",
+            "yes answered",
+            "start",
+            "start refused",
+            "preview no",
+            "no answered"
+        ]
+    );
+}
+
+#[test]
+fn a_chosen_source_that_isnt_there_says_so() {
+    let _one =
+        setup("encoder = \"studio\"\n[sources]\nscreen = \"display:2\"\nmic = \"USB Mic\"\n");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the menus", |h| {
+        h.query_by_value("Display 2 (not connected)").is_some()
+    });
+    h.get_by_value("USB Mic (not connected)");
+    h.get_by_value("None");
 }
 
 #[test]

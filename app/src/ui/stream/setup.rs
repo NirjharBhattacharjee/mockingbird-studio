@@ -14,6 +14,8 @@ use eframe::egui::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
+use studio_core::platform::RECORDED;
+use studio_core::sources::screen_name;
 
 use super::super::backend::{self, Backend, page};
 use super::super::keys;
@@ -144,6 +146,12 @@ const RENEW: Duration = Duration::from_secs(60);
 /// How often the encoder's status is read, for the meters.
 const STATUS: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Start,
+    Stop,
+}
+
 /// Set up's own state with Studio as the encoder.
 #[derive(Default)]
 struct Studio {
@@ -155,8 +163,24 @@ struct Studio {
     sources: Value,
     /// This page started the preview, and hasn't stopped it.
     previewing: bool,
+    /// The `preview` call in flight. One at a time: `on=no` before the
+    /// encoder holds its lock does nothing, so it waits for `on=yes`.
+    calling: Option<Call>,
+    /// The encoder reads its sources and layouts when it starts, and one of
+    /// them changed: stop it, then start it again.
+    restart: bool,
     /// When `preview` was last asked to keep going.
     renewed: Option<Instant>,
+    /// Why the preview stopped under the page, until it runs again.
+    lost: Option<String>,
+    /// When it was last started again after that.
+    revived: Option<Instant>,
+    /// The status on its way was asked with no `preview` call in flight
+    /// since, so it's about the encoder this page has.
+    settled: bool,
+    /// The layouts in use when the check last said: besides the recorded
+    /// one, which is always drawn.
+    layouts: Option<Vec<String>>,
     /// When the status was last asked for, and whether it's on its way.
     polled: Option<Instant>,
     polling: bool,
@@ -175,34 +199,63 @@ struct Studio {
 }
 
 impl Studio {
-    fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
-        if to == "status" {
-            self.polling = false;
+    fn take(&mut self, to: &str, result: Result<Value, String>) {
+        match to {
+            "status" => self.polling = false,
+            "preview" | "off" => self.calling = None,
+            _ => {}
         }
         match (to, result) {
-            ("check", Ok(v)) => self.check = v,
-            ("status", Ok(v)) => self.encoder = v,
+            ("check", Ok(v)) => {
+                let used: Vec<String> = v["layouts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_str())
+                    .filter(|l| *l != RECORDED)
+                    .map(String::from)
+                    .collect();
+                let same = self.layouts.as_ref().is_none_or(|old| {
+                    old.len() == used.len() && old.iter().all(|l| used.contains(l))
+                });
+                self.restart |= !same;
+                self.layouts = Some(used);
+                self.check = v;
+            }
+            ("status", Ok(v)) => {
+                self.encoder = v;
+                if self.settled && self.previewing && self.calling.is_none() {
+                    self.died();
+                }
+            }
             ("preview", Ok(v)) => {
                 self.refused = None;
+                self.lost = None;
                 self.encoder = v;
             }
             ("preview", Err(e)) => {
                 self.previewing = false;
                 self.refused = Some(refused(&e));
             }
-            // The encoder reads the sources when it starts: start it again.
+            // Started again at once if the page still shows.
+            ("off", _) => {
+                self.previewing = false;
+                self.restart = false;
+                self.renewed = None;
+            }
             ("chose", Ok(v)) => {
                 self.sources = v;
                 self.asked = None;
-                if self.previewing {
-                    b.quiet("preview", json!({"on": "no"}), "restart");
-                }
-            }
-            ("restart", _) if self.previewing => {
-                self.renewed = Some(Instant::now());
-                b.quiet("preview", json!({"on": "yes"}), "preview");
+                self.restart = true;
             }
             ("sources", Ok(v)) => self.sources = v,
+            ("asked", Ok(v)) => {
+                self.asked = None;
+                let had = &self.check["permissions"];
+                self.restart |= ["camera", "mic"]
+                    .iter()
+                    .any(|k| v[k] == "allowed" && had[k] != "allowed");
+            }
             ("asked", _) => self.asked = None,
             // The check is asked again with the line it read back.
             ("line", Ok(_)) => {
@@ -211,6 +264,55 @@ impl Studio {
             }
             _ => {}
         }
+    }
+
+    /// The preview stopped with nobody asking: started again at once, the
+    /// second time within a minute only when told to.
+    fn died(&mut self) {
+        let state = &self.encoder["state"];
+        if state != "failed" && state != "stopped" {
+            return;
+        }
+        let why = self.encoder["error"].as_str().unwrap_or("it stopped");
+        if self.revived.is_some_and(|t| t.elapsed() < RENEW) {
+            // Still this page's to stop on leaving, if it only hangs.
+            self.refused = Some(format!("No preview: {why}"));
+        } else {
+            self.lost = Some(format!("The preview stopped: {why}. Starting it again."));
+            self.revived = Some(Instant::now());
+            // Stopped first: an encoder that only stopped answering still
+            // holds the lock.
+            self.restart = true;
+        }
+    }
+
+    /// Makes the preview's next call, if one is due and none is in flight.
+    /// While a stream is on its way nothing is: the encoder is its, or
+    /// this page's again if the start is refused.
+    fn drive(&mut self, sb: &Backend, s: &State, showing: bool) {
+        if s.live() {
+            self.previewing = false;
+        }
+        self.restart &= self.previewing;
+        if s.going_live || s.live() || self.calling.is_some() {
+            return;
+        }
+        let (on, to) = if self.previewing && (self.restart || !showing) {
+            self.calling = Some(Call::Stop);
+            ("no", "off")
+        } else if showing
+            && self.refused.is_none()
+            && self.renewed.is_none_or(|t| t.elapsed() >= RENEW)
+        {
+            self.renewed = Some(Instant::now());
+            self.previewing = true;
+            self.calling = Some(Call::Start);
+            ("yes", "preview")
+        } else {
+            return;
+        };
+        self.settled = false;
+        sb.quiet("preview", json!({"on": on}), to);
     }
 }
 
@@ -228,12 +330,17 @@ fn refused(e: &str) -> String {
         Some(j) if j.starts_with("render job") => {
             format!("No preview while a render runs ({j}). Wait for it, or cancel it on Activity.")
         }
-        _ => format!("No preview: {e}"),
+        // Core's own start, "no preview now: " or "no preview while ".
+        _ => match e.strip_prefix("no preview") {
+            Some(why) => format!("No preview{why}"),
+            None => format!("No preview: {e}"),
+        },
     }
 }
 
-/// Set up is left: the preview it started stops, unless the stream it
-/// set up is live (or on its way), which took the preview over.
+/// Takes the replies whatever page shows, and stops the preview once Set
+/// up is left, unless the stream it set up is live (or on its way), which
+/// took the preview over.
 pub(super) fn left(s: &State, ctx: &Context) {
     let held = page::<Studio>(ctx);
     let mut held = held.lock().unwrap();
@@ -241,11 +348,31 @@ pub(super) fn left(s: &State, ctx: &Context) {
         backend: sb,
         state: st,
     } = &mut *held;
-    let gone = st.seen.is_some_and(|p| p + 1 < ctx.cumulative_pass_nr());
-    if st.previewing && gone {
-        st.previewing = false;
-        if !s.going_live && s.view["live"]["state"].is_null() {
-            sb.quiet("preview", json!({"on": "no"}), "stopped");
+    for r in sb.replies() {
+        st.take(r.to, r.result);
+    }
+    if st.seen.is_none_or(|p| p + 1 < ctx.cumulative_pass_nr()) {
+        st.drive(sb, s, false);
+    }
+}
+
+/// The window closes: the preview stops, unless its stream is live. Waits
+/// for the calls it takes, until `end`.
+pub(super) fn quit(s: &State, ctx: &Context, end: Instant) {
+    let held = page::<Studio>(ctx);
+    let mut held = held.lock().unwrap();
+    let backend::Page {
+        backend: sb,
+        state: st,
+    } = &mut *held;
+    loop {
+        st.drive(sb, s, false);
+        if st.calling.is_none() {
+            return;
+        }
+        match sb.wait(end) {
+            Some(r) => st.take(r.to, r.result),
+            None => return,
         }
     }
 }
@@ -320,10 +447,12 @@ fn menu(
     chosen: &str,
     choices: &[(String, String)],
 ) {
-    let shown = choices
-        .iter()
-        .find(|(v, _)| v == chosen)
-        .map_or("None", |(_, w)| w.as_str());
+    let shown = match choices.iter().find(|(v, _)| v == chosen) {
+        Some((_, w)) => w.clone(),
+        None if chosen.is_empty() => "None".into(),
+        None if key == "screen" => format!("{} (not connected)", screen_name(chosen)),
+        None => format!("{chosen} (not connected)"),
+    };
     ui.horizontal(|ui| {
         let l = ui.label(word);
         ComboBox::from_id_salt(key)
@@ -350,26 +479,23 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         backend: sb,
         state: st,
     } = &mut *held;
-    for r in sb.replies() {
-        st.take(r.to, r.result, sb);
-    }
     if backend::opened(&mut st.seen, ctx) {
         st.asked = None;
         st.dir = None;
         st.refused = None;
         st.renewed = None;
+        st.lost = None;
+        st.revived = None;
+        st.layouts = None;
         sb.quiet("sources", json!({}), "sources");
     }
     // Started on showing, then kept going, so it isn't stopped under the
     // page. A refusal waits for Try again.
-    if st.refused.is_none() && st.renewed.is_none_or(|t| t.elapsed() >= RENEW) {
-        st.renewed = Some(Instant::now());
-        st.previewing = true;
-        sb.quiet("preview", json!({"on": "yes"}), "preview");
-    }
+    st.drive(sb, s, true);
     if !st.polling && st.polled.is_none_or(|t| t.elapsed() >= STATUS) {
         st.polled = Some(Instant::now());
         st.polling = true;
+        st.settled = st.calling.is_none();
         sb.quiet("preview", json!({}), "status");
     }
     // The pictures change five times a second.
@@ -404,17 +530,29 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 if ui.button("Try again").clicked() {
                     st.refused = None;
                     st.renewed = None;
+                    st.revived = None;
                 }
             });
+        } else if let Some(why) = &st.lost {
+            ui.vertical(|ui| {
+                ui.set_max_width(400.0);
+                ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
+            });
         } else {
-            // The encoder's layouts once it runs: the recorded one too,
-            // with no platform on.
+            // The recorded one once the encoder runs, even with no platform
+            // on, and the layouts in use.
+            let used = check["layouts"].as_array();
+            let running = matches!(
+                st.encoder["state"].as_str(),
+                Some("preview" | "live" | "starting")
+            );
             let drawn: Vec<String> = st.encoder["layouts"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|l| &l["name"])
-                .chain(check["layouts"].as_array().into_iter().flatten())
+                .filter(|n| *n == RECORDED || used.is_some_and(|u| u.contains(n)))
+                .chain(used.into_iter().flatten())
                 .filter_map(|n| n.as_str().map(String::from))
                 .fold(vec![], |mut v, n| {
                     if !v.contains(&n) {
@@ -430,7 +568,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find(|l| l["name"] == name)
+                    .find(|l| running && l["name"] == name)
                     .and_then(|l| l["preview"].as_str())
                     .and_then(|p| super::picture(ctx, &mut s.frames, p));
                 preview(ui, &layout, &feeds(name), 220.0, picture);
@@ -475,7 +613,11 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 v.extend(list(k).into_iter().map(|n| (n.clone(), n)));
                 v
             };
-            if st.sources.is_object() {
+            // A stream on its way has read them: nothing here changes it.
+            ui.add_enabled_ui(!s.going_live, |ui| {
+                if !st.sources.is_object() {
+                    return;
+                }
                 menu(ui, sb, "Screen", "screen", &chosen("screen"), &screens);
                 menu(
                     ui,
@@ -496,7 +638,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                         meter(ui, l);
                     }
                 });
-            }
+            });
             // What the encoder has: a source it can't get, and the levels.
             for (k, word) in [("screen", "Screen"), ("camera", "Camera"), ("mic", "Mic")] {
                 let Some(name) = src[k]["name"].as_str() else {
@@ -552,7 +694,9 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         });
     });
     ui.add_space(16.0);
-    settings::group(ui, "Platforms", platforms::show);
+    settings::group(ui, "Platforms", |ui| {
+        ui.add_enabled_ui(!s.going_live, platforms::show);
+    });
     let up = &check["upload"];
     ui.horizontal(|ui| {
         let n = platforms_n(on.len());
@@ -619,7 +763,10 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     ui.add_space(16.0);
     let problems = check["problems"].as_array().is_none_or(|p| !p.is_empty());
     let new = s.view.is_null();
-    let ready = !s.going_live && !problems && (!new || !folder.is_empty());
+    // A stream started while the preview stops would lose its encoder, and
+    // one started before it stops would keep the old sources.
+    let settled = !st.restart && st.calling != Some(Call::Stop);
+    let ready = !s.going_live && settled && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
             let word = match on.len() {
@@ -645,4 +792,29 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_no_preview_once() {
+        for (e, said) in [
+            (
+                "no preview now: the disk is full",
+                "No preview now: the disk is full",
+            ),
+            (
+                "no preview while a stream is live: wait",
+                "No preview while a stream is live: wait",
+            ),
+            (
+                "the encoder didn't start",
+                "No preview: the encoder didn't start",
+            ),
+        ] {
+            assert_eq!(refused(e), said);
+        }
+    }
 }

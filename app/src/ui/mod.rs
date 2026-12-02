@@ -347,6 +347,10 @@ impl eframe::App for App {
         self.ui(ctx);
     }
 
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        stream::quit(&self.backend.ctx);
+    }
+
     /// Clear, so the plan card's window can be translucent. The main window
     /// paints its own background over the whole of itself.
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

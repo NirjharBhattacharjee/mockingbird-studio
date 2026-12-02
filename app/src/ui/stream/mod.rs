@@ -26,6 +26,10 @@ pub use after::SENTENCE;
 
 const POLL: Duration = Duration::from_secs(2);
 
+/// How long closing the window waits, at most: starting the encoder takes
+/// up to 10 seconds, and stopping it up to 5.
+const QUIT: Duration = Duration::from_secs(20);
+
 #[derive(Default)]
 pub struct State {
     /// The stream shown, as `stream_status` (or the op that changed it)
@@ -201,9 +205,10 @@ impl State {
             self.pictures.clear();
         } else {
             // A tick's or a mark's reply doesn't say OBS's or the encoder's
-            // state. `section` isn't carried: without it Now is worked out
-            // from the plan the reply has, which is newer.
-            for k in ["obs", "encoder"] {
+            // state, and only the start says the stream records only.
+            // `section` isn't carried: without it Now is worked out from the
+            // plan the reply has, which is newer.
+            for k in ["obs", "encoder", "record_only"] {
                 if v.get(k).is_none()
                     && let Some(x) = self.view.get(k)
                 {
@@ -464,6 +469,22 @@ pub fn with<R>(ctx: &Context, f: impl FnOnce(&mut State, &Backend) -> R) -> R {
     state.poll(ctx, backend);
     setup::left(state, ctx);
     f(state, backend)
+}
+
+/// The window closes: lets a start in flight settle, then stops Set up's
+/// preview unless the stream is live.
+pub fn quit(ctx: &Context) {
+    let held = page::<State>(ctx);
+    let mut held = held.lock().unwrap();
+    let backend::Page { backend, state } = &mut *held;
+    let end = Instant::now() + QUIT;
+    while state.going_live {
+        match backend.wait(end) {
+            Some(r) => state.take(r.to, r.result, backend),
+            None => return,
+        }
+    }
+    setup::quit(state, ctx, end);
 }
 
 /// How long the live stream has run, for the LIVE pill; None when no

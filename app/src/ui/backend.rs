@@ -5,6 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use eframe::egui::{Context, Id};
 use serde_json::Value;
@@ -25,7 +26,7 @@ pub struct Reply {
 }
 
 pub struct Backend {
-    ctx: Context,
+    pub(super) ctx: Context,
     dispatch: Dispatch,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
@@ -107,6 +108,13 @@ impl Backend {
     /// The replies that have come in since the last call.
     pub fn replies(&self) -> Vec<Reply> {
         self.rx.try_iter().collect()
+    }
+
+    /// The next reply, waiting until `end` for it. Blocks the window, so
+    /// only for closing it.
+    pub fn wait(&self, end: Instant) -> Option<Reply> {
+        let left = end.saturating_duration_since(Instant::now());
+        self.rx.recv_timeout(left).ok()
     }
 }
 

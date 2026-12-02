@@ -140,6 +140,23 @@ fn sources_lists_and_chooses_keeping_the_rest_of_the_config() {
     assert_eq!(v["chosen"]["screen"], "display:2");
 }
 
+#[test]
+fn permission_ask_answers_the_faked_permissions_and_takes_camera_or_mic() {
+    let home = home("ask", "projects = []\n");
+    let fake = [(
+        "MOCKINGBIRD_STUDIO_PERMISSIONS",
+        "screen=allowed,camera=allowed,mic=refused",
+    )];
+    let ask = |what| cli(&home, &["permission-ask", "--what", what], &fake);
+    let v = ask("camera").unwrap();
+    assert_eq!(
+        v,
+        json!({"screen": "allowed", "camera": "allowed", "mic": "refused"})
+    );
+    let e = ask("screen").unwrap_err();
+    assert!(e.contains("what should be camera or mic"), "{e}");
+}
+
 fn check(home: &Path, permissions: &str) -> Value {
     cli(
         home,
