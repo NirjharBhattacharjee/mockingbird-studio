@@ -8,8 +8,8 @@ designed in full. M2 to M5 are designed far enough that M1's files don't have
 to change shape later. M6, live streams, is designed in [LIVE.md](./LIVE.md).
 M7, the window rebuilt in Rust, is designed in [WINDOW.md](./WINDOW.md).
 M8 to M14, the app as the stream's encoder, are planned in
-[ENCODER.md](./ENCODER.md). None of that is built, and where this document
-says what the app does today, it still does.
+[ENCODER.md](./ENCODER.md). That's being built, and OBS stays until it's
+done.
 
 ## The shape
 

@@ -1,7 +1,7 @@
 # M8 to M14. Studio as the encoder
 
 Status: a plan, written 2 December 2026 from the owner's decisions of that
-day. Nothing here is built. The tasks, their order and each one's "Done
+day. It's being built. The tasks, their order and each one's "Done
 when" are in [PLAN.md](./PLAN.md#m8-to-m14-studio-as-the-encoder). The
 gateway approved the design on autopilot. What the owner still has to
 confirm is listed under [Owner to confirm](#owner-to-confirm).
