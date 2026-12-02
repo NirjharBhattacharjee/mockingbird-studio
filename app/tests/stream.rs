@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,13 +27,18 @@ fn home() -> PathBuf {
     root().join("home")
 }
 
-/// The folder new streams go in. Each test empties it.
+/// Counts the calls to [`setup`].
+static SETUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// The folder new streams go in, a new one for each [`setup`]. A window's
+/// calls run on threads that can outlive its test, and a late `plan_set`
+/// mustn't write where the next test makes its project.
 fn streams() -> PathBuf {
-    root().join("streams")
+    root().join(format!("streams-{}", SETUPS.load(Ordering::SeqCst)))
 }
 
-/// One test at a time, each with no stream and an empty streams folder:
-/// they share the home, and its live file.
+/// One test at a time, each with no stream and an empty streams folder of
+/// its own: they share the home, and its live file.
 fn setup() -> MutexGuard<'static, ()> {
     static ENV: Once = Once::new();
     static ONE: Mutex<()> = Mutex::new(());
@@ -47,7 +53,7 @@ fn setup() -> MutexGuard<'static, ()> {
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     *CHAT.lock().unwrap() = Value::Null;
     let _ = fs::remove_file(home().join("live"));
-    let _ = fs::remove_dir_all(streams());
+    SETUPS.fetch_add(1, Ordering::SeqCst);
     fs::create_dir_all(streams()).unwrap();
     let config = format!("projects = []\n[live]\nfolder = {:?}\n", streams());
     fs::write(home().join("config.toml"), config).unwrap();
