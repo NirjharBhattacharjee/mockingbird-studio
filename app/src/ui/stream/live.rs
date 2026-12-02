@@ -111,7 +111,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
     let down = enc["state"]
         .as_str()
         .is_some_and(|st| !matches!(st, "live" | "starting"));
-    if studio && down {
+    if studio && down && enc["closing"] == true {
+        ui.label(RichText::new("The encoder is closing.").color(theme::DIM));
+    } else if studio && down {
         let why = enc["error"].as_str().unwrap_or("it stopped");
         let line =
             format!("The encoder stopped: {why}. Nothing is recorded until it starts again.");

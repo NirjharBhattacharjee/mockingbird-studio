@@ -184,6 +184,11 @@ fn missing(dir: &Path) -> bool {
     !dir.join(PROJECT_FILE).is_file()
 }
 
+/// Whether the live file names a project that has gone.
+pub(crate) fn stale() -> bool {
+    live_path().is_some_and(|d| missing(&d))
+}
+
 fn stale_why(dir: &Path) -> String {
     format!(
         "{} names {}, which has no {PROJECT_FILE}; stream_end with project={} clears it",
@@ -527,8 +532,9 @@ fn on_studio(live: &Live) -> bool {
 
 /// `go_live_check`'s problems refuse a start on Studio's encoder. Answers
 /// its warnings.
-fn check_go_live(dir: &Path, via: Via) -> Result<Value> {
-    let check = ops::dispatch("go_live_check", &json!({ "project": dir }), via)?;
+fn check_go_live(dir: &Path, to: &[String]) -> Result<Value> {
+    let dir = Some(dir.to_string_lossy().into_owned());
+    let check = crate::platform::check(dir, Some(to))?;
     let problems: Vec<&str> = check["problems"]
         .as_array()
         .into_iter()
@@ -549,7 +555,6 @@ fn check_go_live(dir: &Path, via: Via) -> Result<Value> {
 /// preview) and has it record, and send to the platforms `golive` chooses.
 pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
-    let file = live_file();
     // Live on Studio's encoder already: its encoder is started again if it
     // has stopped (ENCODER.md, Record).
     if live_path().is_some_and(|d| d == dir)
@@ -559,7 +564,15 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
         return crate::recordings::restart(&dir, a, via);
     }
     fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
-    let studio = studio_chosen()?;
+    if studio_chosen()? {
+        crate::recordings::one_at_a_time(|| start_now(a, via, &dir, true))
+    } else {
+        start_now(a, via, &dir, false)
+    }
+}
+
+fn start_now(a: &Args, via: Via, dir: &Path, studio: bool) -> Result<Value> {
+    let (dir, file) = (dir.to_path_buf(), live_file());
     // Started here, so stopped here if the start is refused.
     let mut ours = false;
     let (mut to, mut record_only, mut warnings) = (vec![], None, Value::Null);
@@ -575,7 +588,7 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
             None => {}
         }
         (to, record_only) = crate::golive::choose(a, via, None)?;
-        warnings = check_go_live(&dir, via)?;
+        warnings = check_go_live(&dir, &to)?;
         ours = crate::encoder::busy().is_none();
         // A refused preview, said as a refused start.
         crate::encoder::start(false).map_err(|e| {
@@ -652,7 +665,7 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     });
     let running = match running {
         Err(e) if ours => {
-            let _ = crate::encoder::stop_idle();
+            let _ = crate::encoder::stop();
             return Err(e);
         }
         r => r?,
@@ -660,24 +673,29 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     if studio {
         // Live from here whatever the encoder says: a stream is never ended
         // on a guess, and stream_status reports an encoder that failed.
-        let encoder =
-            match crate::encoder::record(&dir, &to, crate::chat::plan(&dir, via, &to), false) {
-                Ok(s) => {
-                    let r = &s["recording"];
-                    let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());
-                    let path = r["path"].as_str().map(str::to_string);
-                    store::update_project(&dir, |p| {
-                        let mut live = started(p)?;
-                        live.record_zero = zero;
-                        live.recording = path.clone();
-                        put(p, "live", &live)
-                    })?;
-                    s
-                }
-                Err(e) => {
-                    json!({ "error": format!("{e}; the stream stays live until stream_end") })
-                }
-            };
+        let encoder = match crate::encoder::record(
+            &dir,
+            &to,
+            record_only,
+            crate::chat::plan(&dir, via, &to),
+            false,
+        ) {
+            Ok(s) => {
+                let r = &s["recording"];
+                let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());
+                let path = r["path"].as_str().map(str::to_string);
+                store::update_project(&dir, |p| {
+                    let mut live = started(p)?;
+                    live.record_zero = zero;
+                    live.recording = path.clone();
+                    put(p, "live", &live)
+                })?;
+                s
+            }
+            Err(e) => {
+                json!({ "error": format!("{e}; the stream stays live until stream_end") })
+            }
+        };
         let mut v = view_of(&dir)?;
         v["running"] = running.into();
         v["encoder"] = encoder;
@@ -793,7 +811,9 @@ pub(crate) fn stream_status(a: &Args, _: Via) -> Result<Value> {
         v["obs"] = obs;
     }
     if studio {
-        v["encoder"] = crate::encoder::report();
+        let mut e = crate::encoder::report();
+        v["record_only"] = e["record_only"].take();
+        v["encoder"] = e;
     }
     Ok(v)
 }
@@ -980,6 +1000,17 @@ pub(crate) fn stream_end(a: &Args, _: Via) -> Result<Value> {
         return Ok(json!({"cleared": file, "project": stale, "live": null}));
     }
     let dir = ops::project_dir(&arg)?;
+    // A start or a restart under way goes first, and one that comes while
+    // the stream ends finds it ended.
+    if on_studio(&started(&read(&dir)?)?) {
+        crate::recordings::one_at_a_time(|| end_now(a, &dir))
+    } else {
+        end_now(a, &dir)
+    }
+}
+
+fn end_now(a: &Args, dir: &Path) -> Result<Value> {
+    let dir = dir.to_path_buf();
     let live = started(&read(&dir)?)?;
     let mut encoder = None;
     let recording = match live.state {

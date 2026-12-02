@@ -100,15 +100,35 @@ impl Home {
         self.cli(&args)
     }
 
+    fn mcp(&self) -> Client {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Client::start_env(&self.root, &env)
+    }
+
+    fn status(&self) -> Value {
+        self.cli(&["stream-status", "--project", &self.project])
+            .unwrap()
+    }
+
+    fn toml(&self) -> String {
+        fs::read_to_string(self.root.join("s/project.toml")).unwrap()
+    }
+
+    /// Holds the lock that starts, restarts and ends take turns with.
+    fn turn(&self) -> fs::File {
+        let f = fs::File::create(self.root.join("encoder/restart.lock")).unwrap();
+        f.lock().unwrap();
+        f
+    }
+
     fn end(&self) -> Value {
         self.cli(&["stream-end", "--project", &self.project])
             .unwrap()
     }
 
     fn encoder(&self) -> Value {
-        self.cli(&["stream-status", "--project", &self.project])
-            .unwrap()["encoder"]
-            .clone()
+        self.status()["encoder"].clone()
     }
 
     /// Waits for the platforms named to be live.
@@ -225,9 +245,7 @@ fn the_platforms_that_are_on_go_live_and_close_at_the_end() {
 fn over_mcp_a_stream_records_only_even_when_started_again() {
     let (url, conns) = ingest(|_, _| Rules::default());
     let h = Home::new("mcp", &url);
-    let env = h.env();
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let mut c = Client::start_env(&h.root, &env);
+    let mut c = h.mcp();
     let args = json!({"project": h.project, "platforms": ["a"]});
     for again in [false, true] {
         let (v, _) = c.call("stream_start", args.clone());
@@ -237,6 +255,7 @@ fn over_mcp_a_stream_records_only_even_when_started_again() {
         assert!(why.contains("records only: over MCP"), "{why}");
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(h.encoder()["outputs"], json!([]));
+        assert_eq!(h.status()["record_only"], why);
         if !again {
             h.kill();
             wait_for("the encoder to die", || h.lock_free());
@@ -244,6 +263,29 @@ fn over_mcp_a_stream_records_only_even_when_started_again() {
     }
     h.end();
     assert_eq!(count(&conns), 0);
+}
+
+/// A stream that was on air isn't started again over MCP: the user does it,
+/// and it goes where it went before.
+#[test]
+fn over_mcp_a_stream_that_was_on_air_isnt_started_again() {
+    let (url, conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("mcp-air", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    let r = h.mcp().request(
+        "tools/call",
+        json!({"name": "stream_start", "arguments": {"project": h.project}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("this stream was on air"), "{r}");
+    assert!(h.lock_free(), "no encoder was started");
+    assert_eq!(count(&conns), 1);
+    h.start(&[]).unwrap();
+    h.live(&["a"]);
+    h.end();
 }
 
 #[test]
@@ -355,4 +397,146 @@ fn a_stop_is_refused_once_the_live_file_is_there() {
     fs::remove_file(h.root.join("live")).unwrap();
     h.cli(&["preview", "--on", "no"]).unwrap();
     assert!(h.lock_free());
+}
+
+/// A stop that no live file answers for: an encoder left live can always be
+/// stopped.
+#[test]
+fn a_live_encoder_without_a_live_file_can_be_stopped() {
+    let (url, conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("orphan", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    fs::remove_file(h.root.join("live")).unwrap();
+    let v = h.cli(&["preview", "--on", "no"]).unwrap();
+    assert_eq!(v["state"], "stopped", "{v}");
+    assert!(h.lock_free());
+    wait_for("the close", || of(&conns, A)[0].lock().unwrap().done);
+}
+
+fn ended(h: &Home, conns: &Conns) {
+    assert!(h.toml().contains("state = \"ended\""), "{}", h.toml());
+    assert!(!h.root.join("live").exists());
+    assert!(h.lock_free(), "an encoder is left");
+    wait_for("every connection closed", || {
+        conns.lock().unwrap().iter().all(|g| g.lock().unwrap().done)
+    });
+    let before = count(conns);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(count(conns), before, "connected after the end");
+}
+
+/// A restart that comes while the stream ends finds it ended, and one that
+/// came first is ended: no encoder and no connection are left either way.
+#[test]
+fn a_stream_end_and_a_restart_take_turns() {
+    // The end first: the restart waits behind it.
+    let (url, conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("end-first", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    let turn = h.turn();
+    std::thread::scope(|t| {
+        let restart = t.spawn(|| h.start(&[]));
+        std::thread::sleep(Duration::from_secs(1));
+        // What the end wrote in its turn.
+        let toml = h.toml().replace("state = \"live\"", "state = \"ended\"");
+        fs::write(h.root.join("s/project.toml"), toml).unwrap();
+        fs::remove_file(h.root.join("live")).unwrap();
+        drop(turn);
+        let e = restart.join().unwrap().unwrap_err();
+        assert!(e.contains("has ended"), "{e}");
+    });
+    ended(&h, &conns);
+
+    // The restart first: the end waits for it, then stops what it started.
+    let (url, conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("restart-first", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    std::thread::scope(|t| {
+        let restart = t.spawn(|| h.start(&[]));
+        wait_for("the encoder to start", || !h.lock_free());
+        let end = t.spawn(|| h.end());
+        assert_eq!(restart.join().unwrap().unwrap()["restarted"], true);
+        assert_eq!(end.join().unwrap()["live"]["state"], "ended");
+    });
+    ended(&h, &conns);
+
+    // And the end takes its turn too.
+    let h = Home::new("end-waits", &url);
+    h.start(&["--record-only"]).unwrap();
+    let turn = h.turn();
+    std::thread::scope(|t| {
+        let end = t.spawn(|| h.end());
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(h.root.join("live").exists(), "it didn't wait");
+        assert!(!h.lock_free(), "it stopped the encoder before its turn");
+        drop(turn);
+        end.join().unwrap();
+    });
+    ended(&h, &conns);
+}
+
+/// A restart that fails changes nothing: the platforms are those it was
+/// started with. One that comes up late, in its preview, is taken over.
+/// `stream_status` says whether it records only, as the encoder was told.
+#[test]
+fn a_failed_restart_keeps_the_platforms_and_a_late_encoder_is_taken_over() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("late", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    assert!(h.status()["record_only"].is_null());
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    // Real capture is refused outside the app's bundle: nothing starts.
+    let out = Command::new(BIN)
+        .args(["stream-start", "--record-only", "--project", &h.project])
+        .envs(h.env())
+        .env("MOCKINGBIRD_STUDIO_CAPTURE", "display")
+        .output()
+        .unwrap();
+    let e = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && e.contains("stays live"), "{e}");
+    assert!(h.toml().contains("platforms = [\"a\"]"), "{}", h.toml());
+
+    let mut late = Command::new(BIN)
+        .arg("encoder")
+        .envs(h.env())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the late encoder's preview", || {
+        h.encoder()["state"] == "preview"
+    });
+    let v = h.start(&["--record-only"]).unwrap();
+    assert_eq!(v["encoder"]["pid"], late.id(), "{v}");
+    let why = h.status()["record_only"].clone();
+    assert!(why.as_str().unwrap().contains("as asked"), "{why}");
+    h.kill();
+    late.wait().unwrap();
+    wait_for("the encoder to die", || h.lock_free());
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    assert!(h.status()["record_only"].is_null());
+    h.end();
+}
+
+#[test]
+fn a_start_with_no_key_for_any_platform_is_refused() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("keyless", &url);
+    let e = h.start(&["--platforms", "c"]).unwrap_err();
+    assert!(e.contains("no stream key for c"), "{e}");
+    assert!(h.lock_free(), "no encoder was started");
+    assert!(!h.root.join("live").exists());
+    // Record only says nothing of keys.
+    let v = h.start(&["--record-only"]).unwrap();
+    assert!(!v["warnings"].to_string().contains("key"), "{v}");
+    h.end();
 }

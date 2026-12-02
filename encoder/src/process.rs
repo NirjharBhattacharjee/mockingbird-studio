@@ -273,6 +273,8 @@ fn serve() -> Result<bool, String> {
     let mut recording: Option<Recording> = None;
     let mut record_error: Option<String> = None;
     let mut into: Option<(String, Timestamp)> = None;
+    // Why nothing is sent, as the record command said.
+    let mut record_only = Value::Null;
     // Live chat, read while the YouTube output is connected.
     let mut chat: Option<Chat> = None;
     // The outputs while live; the clock's seconds when it went live, which
@@ -441,6 +443,7 @@ fn serve() -> Result<bool, String> {
                         // said in the status, and the stream goes on.
                         state = "live";
                         into = Some((folder.to_string(), Timestamp::now()));
+                        record_only = body["record_only"].clone();
                         // It reads while YouTube's output is connected.
                         chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
                         let names: Vec<String> = body["platforms"]
@@ -527,6 +530,7 @@ fn serve() -> Result<bool, String> {
             }
             s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
             s["outputs"] = outputs.iter().map(Output::view).collect();
+            s["record_only"] = record_only.clone();
             if let Err(e) = encoder::write_status(s) {
                 eprintln!("encoder: {e}");
             }
@@ -582,6 +586,8 @@ fn serve() -> Result<bool, String> {
         recording_view(&recording, &record_error, &into),
     );
     s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
+    s["record_only"] = record_only;
+    s["closing"] = json!(true);
     // Written while it waits: a status over 5 seconds old reads as an
     // encoder that hangs, and a second stream_end would kill it. "stopped"
     // even after a failed flush, for the same reason.
@@ -592,6 +598,7 @@ fn serve() -> Result<bool, String> {
         }
     })
     .into();
+    s["closing"] = json!(false);
     s["chat"] = chat.map_or(Value::Null, Chat::finish);
     let ok = flushed.is_ok();
     if let Err(e) = flushed {

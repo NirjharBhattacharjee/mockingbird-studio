@@ -462,7 +462,7 @@ pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce(Each<'_>
     }
     move |each: Each<'_>| {
         drop(done);
-        loop {
+        let ended = loop {
             let left = by.saturating_duration_since(Instant::now());
             each(&views);
             match closed.recv_timeout(left.min(CLOSING_TICK)) {
@@ -471,15 +471,16 @@ pub fn close_all(outputs: Vec<Output>, within: Duration) -> impl FnOnce(Each<'_>
                     threads[i] = None;
                 }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < by => {}
-                Err(_) => break,
+                Err(e) => break e,
             }
-        }
+        };
         for (v, t) in views.iter_mut().zip(threads) {
             if let Some(t) = t
                 && v["state"] != "failed"
             {
-                // Finished without an answer: it panicked.
-                v["error"] = json!(match t.is_finished() {
+                // Gone without an answer: it panicked.
+                let gone = ended == RecvTimeoutError::Disconnected || t.is_finished();
+                v["error"] = json!(match gone {
                     true => "closing it failed".to_string(),
                     false => format!("didn't close in {} seconds", within.as_secs()),
                 });

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::encoder;
 use crate::golive;
-use crate::live::{self, Live, opt_time};
+use crate::live::{self, Live, LiveState, opt_time};
 use crate::ops::Args;
 use crate::prep::{Cut, cut};
 use crate::project::{Project, Result, Via};
@@ -113,13 +113,24 @@ pub(crate) fn ended(dir: &Path, s: &Value) -> Result<()> {
 /// One restart at a time: a second waits for the first, then finds the
 /// encoder running and is refused.
 pub(crate) fn restart(dir: &Path, a: &Args, via: Via) -> Result<Value> {
-    let lock = encoder::dir().join("restart");
+    one_at_a_time(|| restart_now(dir, a, via))
+}
+
+/// Starting a stream's encoder, starting it again and ending the stream:
+/// one at a time, so nothing goes on air once the stream has ended. Taken
+/// before the live file's lock, never inside it.
+pub(crate) fn one_at_a_time<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
     std::fs::create_dir_all(encoder::dir())
         .map_err(|e| format!("can't make {}: {e}", encoder::dir().display()))?;
-    store::locked(&lock, || restart_now(dir, a, via))
+    store::locked(&encoder::dir().join("restart"), f)
 }
 
 fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
+    // It may have ended while this waited its turn.
+    let live: Live = live::started(&live::read(dir)?)?;
+    if live.state != LiveState::Live || live::live_path().is_none_or(|d| d != dir) {
+        return Err("this stream has ended".into());
+    }
     let s = encoder::status();
     // A recording that stopped early, its encoder still running, isn't
     // started again: the encoder is live, and a second would kill it.
@@ -130,18 +141,17 @@ fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
         return Err("this stream is already live, and its encoder is running".into());
     }
     // Only a dead or hung encoder is started again, never one starting.
-    if let Some(pid) = encoder::busy().filter(|_| s["state"] != "failed") {
+    // One that came up after an earlier restart gave up on it is taken over.
+    let preview = s["state"] == "preview";
+    if let Some(pid) = encoder::busy().filter(|_| s["state"] != "failed" && !preview) {
         return Err(format!(
             "the encoder is {} (pid {pid}); wait until it's live or has failed",
             s["state"].as_str().unwrap_or("starting")
         ));
     }
-    // Over MCP it records only, and the stream's own platforms are kept
-    // for a restart from the window or the CLI.
-    let saved = live::started(&live::read(dir)?)?.platforms;
-    let (to, record_only) = golive::choose(a, via, Some(&saved))?;
+    let (to, record_only) = golive::choose(a, via, Some(&live.platforms))?;
     // A hung encoder is stopped; a dead one is left as it is.
-    let last = encoder::end();
+    let last = if preview { s } else { encoder::end() };
     store::update_project(dir, |p| {
         let live: Live = live::started(p)?;
         let mut list = files(p)?;
@@ -157,20 +167,20 @@ fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
         if let Some(l) = list.last_mut() {
             close(l, &last, dir);
         }
-        live::put_list(p, "recording", &list)?;
-        if via != Via::Mcp {
-            let mut live: Live = live::started(p)?;
-            live.platforms = to.clone();
-            live::put(p, "live", &live)?;
-        }
-        Ok(())
+        live::put_list(p, "recording", &list)
     })?;
     // A refused start, said as a refused restart.
     encoder::start(true).map_err(|e| {
         let e = e.strip_prefix("no preview now: ").unwrap_or(&e);
         format!("{e}; the stream stays live")
     })?;
-    let s = match encoder::record(dir, &to, crate::chat::plan(dir, via, &to), true) {
+    let s = match encoder::record(
+        dir,
+        &to,
+        record_only,
+        crate::chat::plan(dir, via, &to),
+        true,
+    ) {
         Ok(s) => s,
         Err(e) => {
             let _ = encoder::stop_idle();
@@ -180,7 +190,10 @@ fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
     store::update_project(dir, |p| {
         let mut list = files(p)?;
         list.push(begun(&s, dir));
-        live::put_list(p, "recording", &list)
+        live::put_list(p, "recording", &list)?;
+        let mut live: Live = live::started(p)?;
+        live.platforms = to.clone();
+        live::put(p, "live", &live)
     })?;
     let mut v = live::view_of(dir)?;
     v["encoder"] = s;

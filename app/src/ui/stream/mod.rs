@@ -207,7 +207,7 @@ impl State {
             self.pictures.clear();
         } else {
             // A tick's or a mark's reply doesn't say OBS's or the encoder's
-            // state, and only the start says the stream records only.
+            // state, or that the stream records only.
             // `section` isn't carried: without it Now is worked out from the
             // plan the reply has, which is newer.
             for k in ["obs", "encoder", "record_only"] {
