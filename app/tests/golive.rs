@@ -94,6 +94,24 @@ impl Home {
         }
     }
 
+    /// Sets a platform's key, from stdin as the CLI takes it.
+    fn key(&self, name: &str, key: &str) {
+        let mut c = Command::new(BIN)
+            .args(["platform-key-set", "--name", name, "--json"])
+            .envs(self.env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(key.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        for text in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(text).contains("SECRET"));
+        }
+        assert!(out.status.success());
+    }
+
     fn start(&self, more: &[&str]) -> Result<Value, String> {
         let mut args = vec!["stream-start", "--project", &self.project];
         args.extend(more);
@@ -539,4 +557,74 @@ fn a_start_with_no_key_for_any_platform_is_refused() {
     let v = h.start(&["--record-only"]).unwrap();
     assert!(!v["warnings"].to_string().contains("key"), "{v}");
     h.end();
+}
+
+/// A key set while live has a failed output try again, and nothing else:
+/// not one that's live, one turned off, or one the stream isn't sent to.
+#[test]
+fn a_key_set_while_live_tries_a_failed_output_again() {
+    let (url, conns) = ingest(|key, _| Rules {
+        refuse: key == A,
+        ..Rules::default()
+    });
+    let h = Home::new("retry", &url);
+    h.start(&[]).unwrap();
+    h.live(&["b"]);
+    wait_for("the refusal", || {
+        output(&h.encoder(), "a")["state"] == "failed"
+    });
+    h.key("a", "key-A2-SECRET");
+    h.key("b", "key-B2-SECRET");
+    h.live(&["a", "b"]);
+    assert_eq!(of(&conns, "key-A2-SECRET").len(), 1);
+    assert_eq!(of(&conns, B).len(), 1);
+    assert_eq!(of(&conns, "key-B2-SECRET").len(), 0);
+
+    h.cli(&["platform-set", "--name", "c", "--on", "no"])
+        .unwrap();
+    h.key("c", "key-C-SECRET");
+    h.key("off", "key-OFF-SECRET");
+    wait_for("c to say why", || {
+        output(&h.encoder(), "c")["error"] == "c: it's turned off"
+    });
+    let e = h.encoder();
+    assert!(output(&e, "off").is_null(), "{e}");
+    h.cli(&["platform-set", "--name", "c", "--on", "yes"])
+        .unwrap();
+    h.key("c", "key-C-SECRET");
+    h.live(&["a", "b", "c"]);
+    h.end();
+    assert_eq!(of(&conns, "key-OFF-SECRET").len(), 0);
+    for f in ["encoder/status.json", "encoder/log.txt", "s/project.toml"] {
+        let text = fs::read_to_string(h.root.join(f)).unwrap();
+        assert!(!text.contains("SECRET"), "{f}");
+    }
+}
+
+/// Nothing goes on air by its key alone: in a preview, record only, or for
+/// a platform the stream was started without.
+#[test]
+fn a_key_set_puts_nothing_new_on_air() {
+    let (url, conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("key-only", &url);
+    h.cli(&["preview", "--on", "yes"]).unwrap();
+    h.key("a", A);
+    h.start(&["--record-only"]).unwrap();
+    for p in ["a", "b", "c"] {
+        h.key(p, A);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(h.encoder()["outputs"], json!([]));
+    h.end();
+    h.key("a", A);
+    assert_eq!(count(&conns), 0);
+
+    let h = Home::new("key-some", &url);
+    h.start(&["--platforms", "b"]).unwrap();
+    h.live(&["b"]);
+    h.key("a", A);
+    std::thread::sleep(Duration::from_secs(2));
+    h.end();
+    assert!(of(&conns, A).is_empty());
+    assert_eq!(count(&conns), 1);
 }

@@ -159,6 +159,15 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             }
         });
     }
+    for o in s.view["encoder"]["outputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some((text, _)) = super::live::output_error(o) {
+            ui.horizontal_wrapped(|ui| mark(ui, Mark::Failed, &text));
+        }
+    }
     // ponytail: looks for the file each frame; cheap next to drawing.
     let chat = s.view["project"]
         .as_str()

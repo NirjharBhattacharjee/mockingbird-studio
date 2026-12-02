@@ -134,8 +134,14 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         ui.add(Label::new(RichText::new(w).color(theme::WARN)).wrap());
     }
     for o in enc["outputs"].as_array().into_iter().flatten() {
-        if let Some((text, colour)) = output_error(o) {
+        if let Some((text, colour)) = output_error(o).filter(|_| o["state"] != "stopped") {
             ui.add(Label::new(RichText::new(text).color(colour)).wrap());
+        }
+        // A key pasted here has it try again.
+        if o["state"] == "failed"
+            && let Some(name) = o["platform"].as_str()
+        {
+            ui.horizontal(|ui| platforms::key(ui, name));
         }
     }
     let (on, off, failed) = keys::with(ui.ctx(), |k| {
@@ -264,11 +270,16 @@ fn output(o: &Value, at: i64) -> (String, Color32) {
     }
 }
 
-/// An output's error, under the health line, in its colour. A stopped
-/// output keeps its last one, which is over, so it isn't shown.
-fn output_error(o: &Value) -> Option<(String, Color32)> {
-    let e = o["error"].as_str().filter(|_| o["state"] != "stopped")?;
-    let name = platform(o["platform"].as_str().unwrap_or_default());
+/// An output's error in its colour, for under the health line and for
+/// After. Core's words start with the platform's name in the files.
+pub(super) fn output_error(o: &Value) -> Option<(String, Color32)> {
+    let e = o["error"].as_str()?;
+    let raw = o["platform"].as_str().unwrap_or_default();
+    let e = e
+        .strip_prefix(raw)
+        .and_then(|e| e.strip_prefix(": "))
+        .unwrap_or(e);
+    let name = platform(raw);
     let colour = if o["state"] == "failed" {
         theme::LIVE
     } else {
@@ -280,7 +291,8 @@ fn output_error(o: &Value) -> Option<(String, Color32)> {
 /// The rest of the health line with Studio's encoder: the recording, each
 /// output, and the late frames.
 fn health(enc: &Value, ui: &mut Ui) {
-    let rec = enc["recording"].is_object();
+    let rec = &enc["recording"];
+    let rec = rec.is_object() && rec["writing"] != false && rec["error"].is_null();
     ui.label(RichText::new("REC").color(theme::DIM));
     ui.label(RichText::new("●").color(if rec { theme::LIVE } else { theme::DIM }));
     let at = now();
@@ -843,6 +855,6 @@ mod tests {
             output_error(&o("failed")),
             Some(("X: it dropped".into(), theme::LIVE))
         );
-        assert_eq!(output_error(&o("stopped")), None);
+        assert_eq!(output_error(&json!({"platform": "x", "error": null})), None);
     }
 }

@@ -400,7 +400,7 @@ pub(crate) fn platform_remove(a: &Args, via: Via) -> Result<Value> {
 }
 
 /// `platform_key_set`: the key goes into the Keychain. The reply says only
-/// that it's there.
+/// that it's there. A live stream's output that failed is tried again.
 pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
     not_over_mcp(via, "platform_key_set")?;
     let name = a.text("name");
@@ -422,6 +422,8 @@ pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
     // After the config is written, so the Keychain isn't asked while the
     // config lock is held.
     keychain::save(STREAM_KEYS, &name, key.as_bytes())?;
+    crate::encoder::key_set(&name)
+        .map_err(|e| format!("the key is saved, but the encoder couldn't be told: {e}"))?;
     listing(&p)
 }
 

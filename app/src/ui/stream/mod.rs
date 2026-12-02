@@ -27,7 +27,7 @@ pub use after::SENTENCE;
 const POLL: Duration = Duration::from_secs(2);
 
 /// How long closing the window waits, at most: starting the encoder takes
-/// up to 10 seconds, and stopping it up to 5.
+/// up to 10 seconds, and stopping one that hangs about 10.
 const QUIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
@@ -189,6 +189,11 @@ impl State {
             return Err(Some(why.clone()));
         }
         if self.live() { Ok(()) } else { Err(None) }
+    }
+
+    /// Whether a preview's picture has been read.
+    pub fn pictured(&self) -> bool {
+        !self.frames.is_empty()
     }
 
     fn started(&self) -> i64 {

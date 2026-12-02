@@ -385,7 +385,7 @@ fn a_problem_disables_both_buttons() {
         shows(h, "✕ instagram uses no layout")
     });
     h.get_by_label("Fix what's marked ✕ above to go live.");
-    assert!(!enabled(&h, "● Go live on 2 platforms"));
+    assert!(!enabled(&h, "● Go live"));
     assert!(!enabled(&h, "Record only"));
 }
 
@@ -397,7 +397,8 @@ fn a_missing_key_is_warned_about_until_its_pasted() {
     until(&mut h, "the warning", |h| {
         shows(h, "! instagram has no stream key")
     });
-    assert!(enabled(&h, "● Go live on 2 platforms"));
+    // The one with no key is sent nothing.
+    assert!(enabled(&h, "● Go live on 1 platform"));
     assert!(enabled(&h, "Record only"));
     let field = Role::PasswordInput;
     h.get_by_role_and_label(field, "instagram").focus();
@@ -479,6 +480,111 @@ fn a_saved_key_cant_be_undone_back_and_an_unsaved_one_is_dropped() {
 }
 
 #[test]
+fn a_preset_adds_a_platform_with_its_url_and_layout() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the rows", |h| shows(h, "+ Add a platform"));
+    h.get_by_label("How?");
+    h.get_by_label("+ Add a platform").click();
+    h.run_steps(2);
+    let press = |h: &mut Harness<App>, word: &str| {
+        h.get_by_role_and_label(Role::Button, word).click();
+        h.run_steps(2);
+    };
+    let url = |h: &mut Harness<App>, text: &str| {
+        h.get_by_role_and_label(Role::TextInput, "URL").focus();
+        h.run_steps(1);
+        h.get_by_role_and_label(Role::TextInput, "URL")
+            .type_text(text);
+        h.run_steps(1);
+    };
+    press(&mut h, "YouTube");
+    assert!(shows(&h, "Live Control Room"));
+    url(&mut h, "rtmps://yt.example/live2");
+    press(&mut h, "Add");
+    let config = || fs::read_to_string(home().join("config.toml")).unwrap();
+    until(&mut h, "YouTube added", |h| {
+        shows(h, "→ youtube") && shows(h, "+ Add a platform")
+    });
+    let c = config();
+    assert!(c.contains("rtmps://yt.example/live2"), "{c}");
+    assert!(c.contains("layout = \"horizontal\""), "{c}");
+    // Its name is taken now, so a second one is another platform.
+    h.get_by_label("+ Add a platform").click();
+    h.run_steps(2);
+    press(&mut h, "YouTube");
+    let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
+    assert_eq!(name.as_deref(), Some("youtube-2"));
+    url(&mut h, "rtmps://yt2.example/live2");
+    // An address pasted for one platform isn't kept for the next.
+    press(&mut h, "Instagram");
+    let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
+    assert_eq!(name.as_deref(), Some("instagram"));
+    assert!(h.query_by_value("rtmps://yt2.example/live2").is_none());
+    url(&mut h, "rtmps://ig.example/rtmp");
+    press(&mut h, "Add");
+    until(&mut h, "Instagram added", |h| shows(h, "→ instagram"));
+    let c = config();
+    assert!(c.contains("rtmps://ig.example/rtmp"), "{c}");
+    assert!(c.contains("layout = \"vertical\""), "{c}");
+}
+
+/// Checks under way, the most at once, and how many there were.
+static CHECKS: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
+
+/// [`sample`], with slow checks, and the second an error.
+fn one_errs(name: &str, args: &Value) -> Result<Value, String> {
+    if name != "go_live_check" {
+        return sample(name, args);
+    }
+    let nth = {
+        let mut c = CHECKS.lock().unwrap();
+        c.0 += 1;
+        c.1 = c.1.max(c.0);
+        c.2 += 1;
+        c.2
+    };
+    let v = sample(name, args);
+    std::thread::sleep(Duration::from_millis(400));
+    CHECKS.lock().unwrap().0 -= 1;
+    match nth {
+        2 => Err("the disk is away".into()),
+        _ => v,
+    }
+}
+
+#[test]
+fn checks_take_turns_and_one_that_errs_is_asked_again() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(one_errs, 1.0);
+    until(&mut h, "both, ready", |h| {
+        shows(h, "● Go live on 2 platforms")
+            && enabled(h, "Record only")
+            && CHECKS.lock().unwrap().0 == 0
+    });
+    // Settings and Set up have each asked once: count from here.
+    *CHECKS.lock().unwrap() = (0, 0, 0);
+    // Two changes, the second while the first one's check is on its way.
+    for name in ["youtube", "instagram"] {
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(2);
+        until(&mut h, "its check", |_| CHECKS.lock().unwrap().0 == 1);
+    }
+    until(&mut h, "the error", |h| {
+        shows(h, "Can't check: the disk is away")
+    });
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    until(&mut h, "asked again by itself", |h| {
+        shows(h, "for 0 platforms") && !shows(h, "Can't check")
+    });
+    until(&mut h, "ready", |h| enabled(h, "Record only"));
+    let (_, most, n) = *CHECKS.lock().unwrap();
+    assert_eq!((most, n), (1, 3));
+}
+
+#[test]
 fn the_upload_line_turns_amber_over_three_quarters() {
     let _one = setup(&TWO.replace("upload_mbps = 20", "upload_mbps = 12"));
     key("youtube", "yt-secret-1");
@@ -523,6 +629,14 @@ fn snapshot() {
     h.render()
         .unwrap()
         .save(out.join("setup-studio.png"))
+        .unwrap();
+    h.get_by_label("+ Add a platform").click_accesskit();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "X").click_accesskit();
+    h.run_steps(5);
+    h.render()
+        .unwrap()
+        .save(out.join("setup-add-platform.png"))
         .unwrap();
     drop(h);
     drop(_one);

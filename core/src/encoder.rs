@@ -478,6 +478,16 @@ pub(crate) fn record(
     }
 }
 
+/// For `platform_key_set`: a live encoder tries the platform again, if its
+/// output has failed. The key isn't in the command: the encoder reads it
+/// from the Keychain.
+pub(crate) fn key_set(platform: &str) -> Result<()> {
+    match status()["state"].as_str() {
+        Some("live") => command_with("key", json!({ "platform": platform })),
+        _ => Ok(()),
+    }
+}
+
 /// The status's `recording` when it's this stream's, else Null.
 pub(crate) fn recording_of(s: &Value, folder: &Path) -> Value {
     let r = &s["recording"];

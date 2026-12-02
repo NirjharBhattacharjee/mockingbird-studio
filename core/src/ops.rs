@@ -790,7 +790,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "platform_key_set",
-        help: "Put a platform's stream key in the Keychain. The reply says only that it's there. The CLI reads the key from stdin. Refused over MCP.",
+        help: "Put a platform's stream key in the Keychain. The reply says only that it's there. A live stream's output to it that failed is tried again. The CLI reads the key from stdin. Refused over MCP.",
         args: &[
             req("name", Text, "The platform's name."),
             req("key", Secret, "The stream key."),

@@ -4,6 +4,9 @@
 //! runner go through the built binary, since this test's own binary can't
 //! be either.
 
+#[path = "../../core/tests/ingest/mod.rs"]
+mod ingest;
+
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,8 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use ingest::{Rules, ingest, of};
 use mockingbird_studio::ui::{App, PAGES, backend, settings, stream};
 use serde_json::Value;
 
@@ -196,6 +201,8 @@ fn go(h: &mut Harness<App>, name: &str) {
 fn set_up_starts_a_preview_and_leaving_stops_it() {
     let _one = setup();
     let mut h = open(real, 1.0);
+    let left = |h: &Harness<App>| h.get_by_label("Sources").rect().left();
+    let first = left(&h);
     until(&mut h, "the preview running", 10, |_| {
         !lock_free() && encoder()["state"] == "preview"
     });
@@ -203,6 +210,11 @@ fn set_up_starts_a_preview_and_leaving_stops_it() {
     until(&mut h, "the layout", 5, |h| {
         shows(h, "Horizontal 1920×1080")
     });
+    until(&mut h, "its picture", 10, |h| {
+        stream::with(&h.ctx, |s, _| s.pictured())
+    });
+    // The picture moved nothing: a click on Sources isn't lost.
+    assert_eq!(left(&h), first);
     go(&mut h, "Videos");
     until(&mut h, "the preview stopped", 10, |_| lock_free());
 }
@@ -346,6 +358,153 @@ fn record_only_goes_live_then_end_stream_shows_the_recording() {
         shows(h, "Recording saved · 0:00:02 · 3 MB")
     });
     assert!(lock_free());
+}
+
+/// Platforms on, each with a key `<name>-key`, sent to a server on this
+/// Mac. Only a debug build takes such an address.
+fn platforms(url: &str, names: &[&str]) {
+    let keys = root().join("keychain/mockingbird-studio-stream-key");
+    let _ = fs::remove_dir_all(&keys);
+    fs::create_dir_all(&keys).unwrap();
+    let mut config = fs::read_to_string(home().join("config.toml")).unwrap();
+    for n in names {
+        config += &format!("[[platform]]\nname = \"{n}\"\nurl = \"{url}\"\n");
+        fs::write(keys.join(n), format!("{n}-key")).unwrap();
+    }
+    fs::write(home().join("config.toml"), config).unwrap();
+}
+
+/// Presses Go live on two platforms once it's ready.
+fn go_live(h: &mut Harness<App>) {
+    let word = "● Go live on 2 platforms";
+    until(h, "Go live on", 15, |h| {
+        h.query_by_label(word)
+            .is_some_and(|n| !n.accesskit_node().is_disabled())
+    });
+    h.get_by_label(word).click();
+    h.run_steps(2);
+    until(h, "Live", 15, |h| shows(h, "● LIVE"));
+}
+
+fn end(h: &mut Harness<App>) {
+    h.get_by_label("End stream").click();
+    h.run_steps(2);
+    until(h, "After", 30, |h| shows(h, "Your clips are on their way"));
+    assert!(lock_free());
+}
+
+fn paste_key(h: &mut Harness<App>, name: &str, key: &str) {
+    let label = format!("New key for {name}");
+    h.get_by_role_and_label(Role::PasswordInput, &label).focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::PasswordInput, &label)
+        .type_text(key);
+    h.run_steps(1);
+    h.get_by_label("Save key").click();
+    h.run_steps(2);
+}
+
+#[test]
+fn go_live_on_two_platforms_shows_both_live() {
+    let _one = setup();
+    let (url, conns) = ingest(|_, _| Rules::default());
+    platforms(&url, &["youtube", "x"]);
+    let mut h = open(real, 1.0);
+    go_live(&mut h);
+    until(&mut h, "both live", 15, |h| {
+        shows(h, "YouTube ● 0.0 Mbps") && shows(h, "X ● 0.0 Mbps")
+    });
+    assert_eq!(conns.lock().unwrap().len(), 2);
+    end(&mut h);
+}
+
+#[test]
+fn a_key_pasted_while_live_brings_a_failed_platform_back() {
+    let _one = setup();
+    let (url, conns) = ingest(|key, _| Rules {
+        refuse: key == "x-key",
+        ..Rules::default()
+    });
+    platforms(&url, &["youtube", "x"]);
+    let mut h = open(real, 1.0);
+    go_live(&mut h);
+    until(&mut h, "X refused", 15, |h| {
+        shows(h, "X ● failed") && shows(h, "X: refused the stream key")
+    });
+    paste_key(&mut h, "x", "x-fresh");
+    until(&mut h, "X live", 15, |h| {
+        shows(h, "X ● 0.0 Mbps") && !shows(h, "New key for x")
+    });
+    assert!(!shows(&h, "x-fresh"));
+    assert_eq!(of(&conns, "x-fresh").len(), 1);
+    assert_eq!(of(&conns, "youtube-key").len(), 1);
+    end(&mut h);
+}
+
+/// Puts the variable back however the test ends.
+struct TestSource;
+
+impl TestSource {
+    fn on() -> TestSource {
+        // SAFETY: under the tests' one lock.
+        unsafe { std::env::set_var("MOCKINGBIRD_STUDIO_CAPTURE", "test") };
+        TestSource
+    }
+}
+
+impl Drop for TestSource {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("MOCKINGBIRD_STUDIO_CAPTURE", "none") };
+    }
+}
+
+/// With the test source, so something's sent: needs the GPU and
+/// VideoToolbox. YouTube's ingest stops mid-stream and refuses twice before
+/// it takes the stream back. X is refused, then given a new key.
+#[test]
+#[ignore]
+fn an_ingest_that_stops_is_shown_reconnecting_then_live() {
+    let _one = setup();
+    let _source = TestSource::on();
+    let (url, conns) = ingest(|key, before| Rules {
+        cut_after: (key == "youtube-key" && before == 0).then_some(200),
+        refuse: key == "x-key" || key == "youtube-key" && (1..=2).contains(&before),
+        ..Rules::default()
+    });
+    platforms(&url, &["youtube", "x"]);
+    let mut h = open(real, 1.0);
+    go_live(&mut h);
+    until(&mut h, "YouTube reconnecting", 20, |h| {
+        shows(h, "YouTube ● reconnecting")
+    });
+    paste_key(&mut h, "x", "x-fresh");
+    until(&mut h, "both live", 30, |h| {
+        shows(h, "YouTube ● ") && shows(h, "X ● ") && {
+            let v = stream::with(&h.ctx, |s, _| s.view["encoder"]["outputs"].clone());
+            v.as_array()
+                .is_some_and(|l| l.len() == 2 && l.iter().all(|o| o["state"] == "live"))
+        }
+    });
+    until(&mut h, "bytes on the line", 10, |h| {
+        !shows(h, "YouTube ● 0.0") && !shows(h, "X ● 0.0")
+    });
+    let yt = of(&conns, "youtube-key");
+    assert_eq!(yt.len(), 4, "cut, refused twice, then live");
+    // The output tried again starts as a first one does: the metadata and
+    // both configurations, then a keyframe.
+    let fresh = of(&conns, "x-fresh");
+    let first: Vec<(u8, u8)> = fresh[0]
+        .lock()
+        .unwrap()
+        .tags
+        .iter()
+        .take(4)
+        .map(|t| (t.0, t.2[0]))
+        .collect();
+    assert_eq!(first[1..], [(9, 0x17), (8, 0xAF), (9, 0x17)]);
+    assert_eq!(first[0].0, 18);
+    end(&mut h);
 }
 
 /// The images for the PR, at 2x, into `target/snapshots/`. Not run in CI.

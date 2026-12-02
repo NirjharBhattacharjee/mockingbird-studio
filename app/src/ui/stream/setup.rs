@@ -152,6 +152,9 @@ fn go_live(s: &mut State, b: &Backend, folder: &str, record_only: bool) {
 /// minutes it runs unasked.
 const RENEW: Duration = Duration::from_secs(60);
 
+/// How long after a check that errored it's asked again.
+const CHECK_AGAIN: Duration = Duration::from_secs(3);
+
 /// How often the encoder's status is read, for the meters.
 const STATUS: Duration = Duration::from_secs(1);
 
@@ -199,6 +202,8 @@ struct Studio {
     polling: bool,
     /// Why the preview was refused, in plain words.
     refused: Option<String>,
+    /// Why the last check errored, and when. Asked again a little later.
+    check_error: Option<(String, Instant)>,
     /// The platform rows' change count the check was asked at.
     asked: Option<u64>,
     /// The line's speed as typed, while it's being changed.
@@ -221,7 +226,9 @@ impl Studio {
             _ => {}
         }
         match (to, result) {
+            ("check", Err(e)) => self.check_error = Some((e, Instant::now())),
             ("check", Ok(v)) => {
+                self.check_error = None;
                 let used: Vec<String> = v["layouts"]
                     .as_array()
                     .into_iter()
@@ -514,7 +521,10 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     }
     // The pictures change five times a second.
     ctx.request_repaint_after(Duration::from_millis(200));
-    if st.asked != Some(changes) {
+    let failed = st.check_error.as_ref().map(|(_, at)| at.elapsed());
+    // One check at a time: two could answer out of order, and the older
+    // list of layouts would be the one kept.
+    if st.checking == 0 && (st.asked != Some(changes) || failed.is_some_and(|t| t >= CHECK_AGAIN)) {
         st.asked = Some(changes);
         let mut args = json!({});
         if s.view["project"].is_string() {
@@ -556,31 +566,23 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
             });
         } else {
-            // The recorded one once the encoder runs, even with no platform
-            // on, and the layouts in use.
+            // The recorded one from the start, even with no platform on, so
+            // its picture moves nothing when it comes, and the layouts in
+            // use.
             let used = check["layouts"].as_array();
             let running = matches!(
                 st.encoder["state"].as_str(),
                 Some("preview" | "live" | "starting")
             );
-            let drawn: Vec<String> = st.encoder["layouts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|l| &l["name"])
-                .filter(|n| *n == RECORDED || used.is_some_and(|u| u.contains(n)))
-                .chain(used.into_iter().flatten())
-                .filter_map(|n| n.as_str().map(String::from))
-                .fold(vec![], |mut v, n| {
-                    if !v.contains(&n) {
-                        v.push(n);
-                    }
-                    v
-                });
-            for name in &drawn {
-                let name = name.as_str();
+            let drawn = std::iter::once(RECORDED).chain(
+                used.into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str())
+                    .filter(|n| *n != RECORDED),
+            );
+            for name in drawn {
                 let layout = platforms::with(ctx, |p, _| p.layout(name).cloned())
-                    .unwrap_or_else(|| json!({"name": name}));
+                    .unwrap_or_else(|| json!({"name": name, "width": 1920, "height": 1080}));
                 let picture = st.encoder["layouts"]
                     .as_array()
                     .into_iter()
@@ -632,7 +634,9 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             };
             // A stream on its way has read them: nothing here changes it.
             ui.add_enabled_ui(!s.going_live, |ui| {
-                if !st.sources.is_object() {
+                // Not before the check names the layouts in use: their
+                // previews would move these.
+                if !st.sources.is_object() || check.is_null() {
                     return;
                 }
                 for (word, key, choices) in [
@@ -786,11 +790,13 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         && st.calling != Some(Call::Stop)
         && st.choosing == 0
         && st.checking == 0
+        && st.check_error.is_none()
         && platforms::with(ctx, |p, _| p.pending == 0 && st.asked == Some(p.changes));
     let ready = !s.going_live && settled && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-            let word = match on.len() {
+            // One with no key is sent nothing.
+            let word = match on.iter().filter(|p| p["key"] == true).count() {
                 0 => "● Go live".to_string(),
                 n => format!("● Go live on {}", platforms_n(n)),
             };
@@ -808,7 +814,14 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             }
             let why =
                 (problems && !check.is_null()).then_some("Fix what's marked ✕ above to go live.");
-            for line in [s.start_error.as_deref(), why].into_iter().flatten() {
+            let unchecked = st
+                .check_error
+                .as_ref()
+                .map(|(e, _)| format!("Can't check: {e}"));
+            for line in [s.start_error.as_deref(), unchecked.as_deref(), why]
+                .into_iter()
+                .flatten()
+            {
                 ui.add(Label::new(line).wrap());
             }
         });

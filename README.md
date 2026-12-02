@@ -29,11 +29,13 @@ them and renders them on this Mac, or through a command you set. The design
 is in [docs/LIVE.md](./docs/LIVE.md), and setting up OBS is in
 [docs/OBS.md](./docs/OBS.md). A cloud render command isn't built yet.
 
-Being built: the app as the stream's encoder. It's to capture the screen,
-the camera and the sound, send the stream to several platforms at once with
-a layout for each, show your plan on a card your viewers can't see, and pop
-chat up on the stream. Not all of it works yet, and OBS is the default until
-then. The plan is in [docs/ENCODER.md](./docs/ENCODER.md).
+The app can be the stream's encoder too, in place of OBS. It captures the
+screen, the camera and the sound, records them, sends the stream to several
+platforms at once with a layout for each, and shows your plan on a card your
+viewers can't see. How to set it up is in
+[docs/STREAMING.md](./docs/STREAMING.md). It's been tested against servers
+on this Mac, not yet on a real platform, so OBS stays the default. Chat on
+the stream isn't built. The plan is in [docs/ENCODER.md](./docs/ENCODER.md).
 
 The rest of this README is the first plan, written after doing the whole
 pipeline by hand once, on 24 November 2026.
@@ -208,8 +210,8 @@ command = ["claude", "-p", "--tools", "", "--strict-mcp-config"]
 - Go online except for what you asked for: the feeds you listed, assets you
   approved for download, and the upload to your own channel that you
   approved. Live streams add two: OBS on this Mac, and the render backend
-  you set, which is called only after a stream has ended. The encoder, as
-  it's built, adds two more, both only while you're live: the broadcast
+  you set, which is called only after a stream has ended. Studio's encoder
+  adds two more, both only while you're live: the broadcast
   itself, sent over RTMPS to the platforms you turned on, and reading your
   stream's chat. The hosted service, if you turn it on, is contacted for the
   jobs you start. An agent command you configured, when the app starts it for

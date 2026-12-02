@@ -1228,7 +1228,12 @@ fn recorded(name: &str, args: &Value) -> Result<Value, String> {
     let mut v = after(name, args)?;
     if name == "stream_status" {
         v["encoder"] = json!({"state": "stopped", "recording":
-            {"path": "/streams/Q&A/recording.mov", "seconds": 5025.2, "bytes": 3812000000u64}});
+        {"path": "/streams/Q&A/recording.mov", "seconds": 5025.2, "bytes": 3812000000u64},
+        "outputs": [
+            {"platform": "youtube", "state": "stopped", "error": null},
+            {"platform": "x", "state": "stopped", "error": "didn't close in 10 seconds"},
+            {"platform": "tiktok", "state": "failed", "error": "tiktok: it has no stream key"},
+        ]});
     }
     Ok(v)
 }
@@ -1244,6 +1249,10 @@ fn after_the_stream_says_the_recording_is_saved() {
             .is_some()
     });
     h.get_by_label("Show in Finder");
+    // What each output last said, too.
+    h.get_by_label("X: didn't close in 10 seconds");
+    h.get_by_label("TikTok: it has no stream key");
+    assert!(h.query_by_label_contains("YouTube:").is_none());
     snap(&mut h, "stream-after-recording");
 }
 
