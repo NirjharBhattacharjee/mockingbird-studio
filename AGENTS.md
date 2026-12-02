@@ -72,16 +72,14 @@ and say so. Don't implement it quietly.
   configured, when the app starts it, may reach the model service it's set
   up for. The app itself contacts no render machine, except that hosted
   service, for jobs the user started. The render backend the user set in
-  `config.toml` may.
-- mockingbird stays offline on this Mac. For the live workflow, the one
-  exception is the render backend the user chose, which may run mockingbird
-  on a rented machine. It is given one render job's cuts and edit files and
-  nothing else: not the recording, not a token, not another project. Before
-  it calls a backend that isn't this Mac, the render job refuses an edit
-  that names a file outside the stream's `cuts/` folder. The one other
-  exception is a job the user started on the hosted service, which may run
-  mockingbird there. It is given that job's files and nothing else: not a
-  token, not a stream key, not another project.
+  `config.toml` may. Contacting the hosted service doesn't change what
+  mockingbird may be given or where it may run.
+- mockingbird stays offline on this Mac. The one exception is the render
+  backend the user chose, which may run mockingbird on a rented machine. It
+  is given one render job's cuts and edit files and nothing else: not the
+  recording, not a token, not another project. Before it calls a backend
+  that isn't this Mac, the render job refuses an edit that names a file
+  outside the stream's `cuts/` folder.
 - While a stream is live, nothing heavy starts besides the stream, and
   nothing but the broadcast is uploaded. The app's own encoder, its
   outputs and the chat it reads are the stream. Nothing else is: no job,
