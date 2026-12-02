@@ -1370,25 +1370,11 @@ fn tick_offsets(file: &Path, from: f64, secs: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Issues #149 (E-S6) and #198: the test source recorded for two hours
-/// (`MOCKINGBIRD_STUDIO_DRIFT_SECONDS` shortens it; at least 70 s), then how
-/// late the tick sounds against where it shows, over the minute after the
-/// first two seconds and the minute before the last two. Sound and picture
-/// must line up within 10 ms at both ends, so the AAC priming has to be
-/// trimmed from the file's times. Both ends are printed before anything is
-/// asserted of them, and a run that fails keeps its recording.
-#[test]
-#[ignore]
-fn sound_and_picture_stay_together_over_two_hours() {
-    let secs: f64 =
-        std::env::var("MOCKINGBIRD_STUDIO_DRIFT_SECONDS").map_or(7200.0, |s| s.parse().unwrap());
-    let home = home("drift");
-    let _cleanup = Cleanup(home.clone());
-    let folder = record_test_source(&home, secs, &[]);
-    command(&home, "stop", json!({}));
-    wait_for("the encoder to stop", 60, || lock_free(&home));
-    let file = folder.join("recording.mov");
-    let length: f64 = ffprobe(&["-show_entries", "format=duration"], &file)
+/// Prints, then asserts, that sound and picture line up within 10 ms over
+/// the minute after the first two seconds of `file` and the minute before
+/// the last two. `file` holds `secs` seconds.
+fn assert_in_step(file: &Path, secs: f64) {
+    let length: f64 = ffprobe(&["-show_entries", "format=duration"], file)
         .trim()
         .parse()
         .unwrap();
@@ -1401,7 +1387,7 @@ fn sound_and_picture_stay_together_over_two_hours() {
     };
     let mut at = vec![];
     for (name, from) in [("start", 2.0), ("end", (length - 62.0).max(0.0))] {
-        let v = tick_offsets(&file, from, 60.0);
+        let v = tick_offsets(file, from, 60.0);
         let (lo, hi) = v
             .iter()
             .fold((f64::NAN, f64::NAN), |(l, h), &d| (l.min(d), h.max(d)));
@@ -1423,5 +1409,64 @@ fn sound_and_picture_stay_together_over_two_hours() {
         assert!(ticks >= 50, "{name}: only {ticks} ticks matched");
         assert!(a.abs() < 0.010, "{name}: sound is {:.1} ms behind", a * 1e3);
     }
+}
+
+/// Issues #149 (E-S6) and #198: the test source recorded for two hours
+/// (`MOCKINGBIRD_STUDIO_DRIFT_SECONDS` shortens it; at least 70 s), then how
+/// late the tick sounds against where it shows, over the minute after the
+/// first two seconds and the minute before the last two. Sound and picture
+/// must line up within 10 ms at both ends, so the AAC priming has to be
+/// trimmed from the file's times. Both ends are printed before anything is
+/// asserted of them, and a run that fails keeps its recording.
+#[test]
+#[ignore]
+fn sound_and_picture_stay_together_over_two_hours() {
+    let secs: f64 =
+        std::env::var("MOCKINGBIRD_STUDIO_DRIFT_SECONDS").map_or(7200.0, |s| s.parse().unwrap());
+    let home = home("drift");
+    let _cleanup = Cleanup(home.clone());
+    let folder = record_test_source(&home, secs, &[]);
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 60, || lock_free(&home));
+    let file = folder.join("recording.mov");
+    assert_in_step(&file, secs);
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// Issue #201: the same of what's sent. ffmpeg's ingest on 127.0.0.1
+/// copies it to a file, so the file's times are the stream's. Needs the
+/// GPU, VideoToolbox and ffmpeg.
+#[test]
+#[ignore]
+fn the_sent_sound_and_picture_stay_together() {
+    let secs = 102.0;
+    let home = home("sent");
+    let _cleanup = Cleanup(home.clone());
+    let file = home.join("sent.flv");
+    let (url, mut ingest) = ffmpeg_ingest("key", &file);
+    let keychain = platforms(&home, &[("youtube", &url, "key")]);
+    let env = [
+        ("MOCKINGBIRD_STUDIO_CAPTURE", "test"),
+        ("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keychain.as_str()),
+    ];
+    let folder = home.join("s");
+    fs::create_dir_all(&folder).unwrap();
+    let out = run(&home, &["preview", "--on", "yes", "--json"], &env);
+    assert!(out.status.success(), "{out:?}");
+    command(
+        &home,
+        "record",
+        json!({"folder": folder, "platforms": ["youtube"]}),
+    );
+    wait_for("the recording", secs as u64 + 20, || {
+        status(&home)["recording"]["seconds"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= secs
+    });
+    command(&home, "stop", json!({}));
+    wait_for("the encoder to stop", 30, || lock_free(&home));
+    assert!(ingest.0.wait().unwrap().success(), "ffmpeg ended badly");
+    assert_in_step(&file, secs);
     fs::remove_dir_all(&home).unwrap();
 }
