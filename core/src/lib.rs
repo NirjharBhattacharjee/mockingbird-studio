@@ -4,6 +4,7 @@ pub mod chat;
 pub mod cli;
 pub mod encoder;
 pub mod flv;
+mod golive;
 pub mod jobs;
 pub(crate) mod keychain;
 pub mod live;

@@ -56,10 +56,12 @@ pub fn run() -> ExitCode {
     };
     eprintln!("encoder: started, pid {}", std::process::id());
     match serve() {
-        Ok(()) => {
+        Ok(true) => {
             eprintln!("encoder: stopped");
             ExitCode::SUCCESS
         }
+        // Its last status and the log already say why.
+        Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("encoder: {e}");
             let _ = encoder::write_status(json!({"state": "failed", "error": e}));
@@ -157,7 +159,8 @@ fn write_picture(p: &Picture) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(io)
 }
 
-fn serve() -> Result<(), String> {
+/// Answers whether it ended well; its last status is written either way.
+fn serve() -> Result<bool, String> {
     let mode = encoder::capture();
 
     // The sound: whatever can be had of it. A missing microphone or system
@@ -451,24 +454,11 @@ fn serve() -> Result<(), String> {
                         if cookie.is_some() && aac.is_none() {
                             eprintln!("encoder: no AAC configuration, so no sound is sent");
                         }
-                        outputs = match &feed {
-                            Some((_, pipeline)) => {
-                                let names_drawn: Vec<&str> =
-                                    pipeline.layouts.iter().map(|l| l.name.as_str()).collect();
-                                heads = vec![false; names_drawn.len()];
-                                output::open(&names, &names_drawn)
-                            }
-                            None => names
-                                .iter()
-                                .map(|p| {
-                                    Output::failed(
-                                        p,
-                                        "",
-                                        &format!("{p}: nothing is captured to send"),
-                                    )
-                                })
-                                .collect(),
-                        };
+                        // With nothing captured they connect all the same
+                        // and send nothing: CAPTURE=none, on this Mac only.
+                        let drawn: Vec<&str> = layouts.iter().map(|l| l.name.as_str()).collect();
+                        heads = vec![false; drawn.len()];
+                        outputs = output::open(&names, &drawn, body["restarted"] == true);
                         // Nothing captured means nothing recorded.
                         if feed.is_some() {
                             match Recording::start(folder.as_ref(), cookie.as_deref(), clock) {
@@ -582,7 +572,7 @@ fn serve() -> Result<(), String> {
     drop(pictures);
     let _ = writer.join();
     let mut s = status(
-        if flushed.is_ok() { "stopped" } else { "failed" },
+        "stopped",
         None,
         0.0,
         late as f64 / n.max(1) as f64,
@@ -591,13 +581,25 @@ fn serve() -> Result<(), String> {
         &system,
         recording_view(&recording, &record_error, &into),
     );
+    s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
+    // Written while it waits: a status over 5 seconds old reads as an
+    // encoder that hangs, and a second stream_end would kill it. "stopped"
+    // even after a failed flush, for the same reason.
+    s["outputs"] = closed(&mut |views| {
+        s["outputs"] = views.into();
+        if let Err(e) = encoder::write_status(s.clone()) {
+            eprintln!("encoder: {e}");
+        }
+    })
+    .into();
     s["chat"] = chat.map_or(Value::Null, Chat::finish);
-    s["outputs"] = closed().into();
+    let ok = flushed.is_ok();
     if let Err(e) = flushed {
         eprintln!("encoder: {e}");
+        s["state"] = json!("failed");
         s["error"] = json!(e);
     }
-    encoder::write_status(s)
+    encoder::write_status(s).map(|()| ok)
 }
 
 /// Keeps each layout's encode while an output sends it, or, for the main

@@ -8,10 +8,12 @@ use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::encoder;
+use crate::golive;
 use crate::live::{self, Live, opt_time};
+use crate::ops::Args;
 use crate::prep::{Cut, cut};
 use crate::project::{Project, Result, Via};
 use crate::store;
@@ -110,14 +112,14 @@ pub(crate) fn ended(dir: &Path, s: &Value) -> Result<()> {
 /// file before is ended where the encoder last said, and both are listed.
 /// One restart at a time: a second waits for the first, then finds the
 /// encoder running and is refused.
-pub(crate) fn restart(dir: &Path, via: Via) -> Result<Value> {
+pub(crate) fn restart(dir: &Path, a: &Args, via: Via) -> Result<Value> {
     let lock = encoder::dir().join("restart");
     std::fs::create_dir_all(encoder::dir())
         .map_err(|e| format!("can't make {}: {e}", encoder::dir().display()))?;
-    store::locked(&lock, || restart_now(dir, via))
+    store::locked(&lock, || restart_now(dir, a, via))
 }
 
-fn restart_now(dir: &Path, via: Via) -> Result<Value> {
+fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
     let s = encoder::status();
     // A recording that stopped early, its encoder still running, isn't
     // started again: the encoder is live, and a second would kill it.
@@ -134,6 +136,10 @@ fn restart_now(dir: &Path, via: Via) -> Result<Value> {
             s["state"].as_str().unwrap_or("starting")
         ));
     }
+    // Over MCP it records only, and the stream's own platforms are kept
+    // for a restart from the window or the CLI.
+    let saved = live::started(&live::read(dir)?)?.platforms;
+    let (to, record_only) = golive::choose(a, via, Some(&saved))?;
     // A hung encoder is stopped; a dead one is left as it is.
     let last = encoder::end();
     store::update_project(dir, |p| {
@@ -151,17 +157,23 @@ fn restart_now(dir: &Path, via: Via) -> Result<Value> {
         if let Some(l) = list.last_mut() {
             close(l, &last, dir);
         }
-        live::put_list(p, "recording", &list)
+        live::put_list(p, "recording", &list)?;
+        if via != Via::Mcp {
+            let mut live: Live = live::started(p)?;
+            live.platforms = to.clone();
+            live::put(p, "live", &live)?;
+        }
+        Ok(())
     })?;
     // A refused start, said as a refused restart.
     encoder::start(true).map_err(|e| {
         let e = e.strip_prefix("no preview now: ").unwrap_or(&e);
         format!("{e}; the stream stays live")
     })?;
-    let s = match encoder::record(dir, crate::chat::plan(dir, via)) {
+    let s = match encoder::record(dir, &to, crate::chat::plan(dir, via, &to), true) {
         Ok(s) => s,
         Err(e) => {
-            let _ = encoder::stop();
+            let _ = encoder::stop_idle();
             return Err(format!("{e}; the stream stays live"));
         }
     };
@@ -173,6 +185,7 @@ fn restart_now(dir: &Path, via: Via) -> Result<Value> {
     let mut v = live::view_of(dir)?;
     v["encoder"] = s;
     v["restarted"] = true.into();
+    v["record_only"] = json!(record_only);
     Ok(v)
 }
 

@@ -24,6 +24,7 @@ fn target(url: &str, platform: &str, key: &str) -> Target {
         key: key.into(),
         layout: "horizontal".into(),
         chat: false,
+        restarted: false,
     }
 }
 
@@ -171,6 +172,39 @@ fn a_refusal_on_a_reconnect_is_tried_again() {
     a.close();
 }
 
+/// After an encoder that died, or a try that was given up on, the server
+/// may hold a session: a first refusal is then tried again.
+#[test]
+fn a_first_refusal_after_a_lost_session_is_tried_again() {
+    let (url, conns) = ingest(|_, before| Rules {
+        refuse: before == 0,
+        ..Rules::default()
+    });
+    let a = Output::start(Target {
+        restarted: true,
+        ..target(&url, "youtube", A)
+    });
+    // The second server takes the first try and never answers it.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lost = format!("rtmp://127.0.0.1:{}/live", l.local_addr().unwrap().port());
+    thread::spawn(move || {
+        drop(l.accept().unwrap());
+        for refuse in [true, false] {
+            let s = l.accept().unwrap().0;
+            let rules = Rules {
+                refuse,
+                ..Rules::default()
+            };
+            ingest::serve(s, &|_| rules, &Default::default());
+        }
+    });
+    let b = Output::start(target(&lost, "instagram", B));
+    wait_for("both to be live", || a.live() && b.live());
+    assert_eq!(of(&conns, A).len(), 2);
+    a.close();
+    b.close();
+}
+
 /// A server that accepts and then drops is dialled after 1, 2 and 4
 /// seconds, not every second.
 #[test]
@@ -204,7 +238,13 @@ fn closing_isnt_held_up_by_a_connect_that_hangs() {
     let b = Output::start(target(&url, "instagram", B));
     feed(&[&a, &b], 1.0, 2000);
     let began = Instant::now();
-    let last = output::close_all(vec![a, b], Duration::from_secs(2))();
+    let mut ticks = 0;
+    let last = output::close_all(vec![a, b], Duration::from_secs(2))(&mut |views| {
+        ticks += 1;
+        assert_eq!(views[0]["state"], "stopped");
+        assert!(views[0]["error"].is_null(), "{}", views[0]);
+    });
+    assert!(ticks >= 2, "{ticks} reports while it waited");
     assert!(began.elapsed() < Duration::from_secs(4));
     assert_eq!(last[0]["state"], "stopped", "{}", last[0]);
     assert_eq!(last[0]["error"], "didn't close in 2 seconds");
@@ -275,7 +315,7 @@ layout = "vertical"
         std::env::set_var("MOCKINGBIRD_STUDIO_INGEST", &url);
     }
     let names = ["youtube", "tiktok", "x", "instagram", "nope"].map(String::from);
-    let outs = output::open(&names, &["horizontal"]);
+    let outs = output::open(&names, &["horizontal"], false);
     // YouTube's address is the ingest's: the override reached it.
     wait_for("youtube to fail", || outs[0].view()["state"] == "failed");
     let errors: Vec<String> = outs

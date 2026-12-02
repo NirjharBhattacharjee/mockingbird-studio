@@ -31,6 +31,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// How long `stream_end` waits for the encoder to finish its file.
 const END_WAIT: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(50);
+const LIVE: &str = "the encoder is live; stream_end stops it";
 
 pub fn dir() -> PathBuf {
     store::home().join("encoder")
@@ -235,6 +236,13 @@ pub fn status() -> Value {
             s["error"] = json!(format!(
                 "the encoder stopped without saying why; its last status was at {updated}"
             ));
+            // It can't have said so itself: nothing is sent any more.
+            for o in s["outputs"].as_array_mut().into_iter().flatten() {
+                o["kbps"] = json!(0.0);
+                if o["state"] != "failed" {
+                    o["state"] = json!("stopped");
+                }
+            }
         }
         None => {}
         Some(pid) if s["pid"] != pid => s = json!({"state": "starting", "pid": pid}),
@@ -357,12 +365,25 @@ pub(crate) fn start(during_stream: bool) -> Result<Value> {
     Ok(s)
 }
 
-pub(crate) fn stop() -> Result<Value> {
+/// For `preview` on=no. Under the live file's lock, so no stream can take
+/// the encoder over while it's being stopped: one that has, or is about to
+/// say `record`, holds it from the moment its live file is there.
+fn stop() -> Result<Value> {
+    store::locked(&live::live_file(), || {
+        if running().is_some() && live::live_file().exists() {
+            return Err(LIVE.into());
+        }
+        stop_idle()
+    })
+}
+
+/// Stops the encoder unless it's live.
+pub(crate) fn stop_idle() -> Result<Value> {
     let Some(pid) = running() else {
         return Ok(status());
     };
     if status()["state"] == "live" {
-        return Err("the encoder is live; stream_end stops it".into());
+        return Err(LIVE.into());
     }
     halt(pid, WAIT)?;
     Ok(status())
@@ -405,11 +426,20 @@ pub(crate) fn report() -> Value {
 }
 
 /// For `stream_start`: makes the running encoder live, recording into
-/// `folder` and reading chat as `chat` says (`chat::plan`), and waits for
-/// its first frame to be written. The reply is its
-/// status, with `recording.record_zero` once that frame is in the file.
-pub(crate) fn record(folder: &Path, chat: Value) -> Result<Value> {
-    command_with("record", json!({ "folder": folder, "chat": chat }))?;
+/// `folder`, sending to `platforms` and reading chat as `chat` says
+/// (`chat::plan`), and waits for its first frame to be written.
+/// `restarted`: it takes over mid-stream from one that died. The reply is
+/// its status, with `recording.record_zero` once that frame is in the file.
+pub(crate) fn record(
+    folder: &Path,
+    platforms: &[String],
+    chat: Value,
+    restarted: bool,
+) -> Result<Value> {
+    command_with(
+        "record",
+        json!({ "folder": folder, "platforms": platforms, "chat": chat, "restarted": restarted }),
+    )?;
     // The file starts at the next keyframe, up to two seconds on, and the
     // status is written once a second.
     wait_up_to(WAIT, || {

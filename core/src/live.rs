@@ -80,6 +80,10 @@ pub struct Live {
     /// `studio` when Studio's own encoder records the stream; left out, OBS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<String>,
+    /// The platforms Studio's encoder was told to send to, for an encoder
+    /// started again mid-stream. Left out, none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     pub next_marker: u64,
     #[serde(flatten)]
     pub rest: toml::Table,
@@ -146,7 +150,7 @@ pub(crate) fn list<T: DeserializeOwned>(p: &Project, key: &str) -> Result<Vec<T>
     Ok(get(p, key)?.unwrap_or_default())
 }
 
-fn put<T: Serialize>(p: &mut Project, key: &str, v: &T) -> Result<()> {
+pub(crate) fn put<T: Serialize>(p: &mut Project, key: &str, v: &T) -> Result<()> {
     let v = toml::Value::try_from(v).map_err(|e| format!("can't write [{key}]: {e}"))?;
     p.rest.insert(key.into(), v);
     Ok(())
@@ -237,7 +241,7 @@ pub(crate) fn project(a: &Args) -> Result<PathBuf> {
     }
 }
 
-fn read(dir: &Path) -> Result<Project> {
+pub(crate) fn read(dir: &Path) -> Result<Project> {
     store::read(&dir.join(PROJECT_FILE))
 }
 
@@ -521,8 +525,9 @@ fn on_studio(live: &Live) -> bool {
     live.encoder.as_deref() == Some(STUDIO)
 }
 
-/// `go_live_check`'s problems refuse a start on Studio's encoder.
-fn check_go_live(dir: &Path, via: Via) -> Result<()> {
+/// `go_live_check`'s problems refuse a start on Studio's encoder. Answers
+/// its warnings.
+fn check_go_live(dir: &Path, via: Via) -> Result<Value> {
     let check = ops::dispatch("go_live_check", &json!({ "project": dir }), via)?;
     let problems: Vec<&str> = check["problems"]
         .as_array()
@@ -531,7 +536,7 @@ fn check_go_live(dir: &Path, via: Via) -> Result<()> {
         .filter_map(Value::as_str)
         .collect();
     if problems.is_empty() {
-        Ok(())
+        Ok(check["warnings"].clone())
     } else {
         Err(format!("not ready to go live: {}", problems.join("; ")))
     }
@@ -541,7 +546,7 @@ fn check_go_live(dir: &Path, via: Via) -> Result<()> {
 /// Under the live file's lock, which the runner takes before it starts a
 /// job, so no job starts once the file is written. With Studio's encoder,
 /// checks `go_live_check` first, starts the encoder (or takes over its
-/// preview) and has it record; it records only until M10 sends.
+/// preview) and has it record, and send to the platforms `golive` chooses.
 pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     let dir = ops::project_dir(&a.text("project"))?;
     let file = live_file();
@@ -551,12 +556,13 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
         && get::<Live>(&read(&dir)?, "live")?
             .is_some_and(|l| l.state == LiveState::Live && on_studio(&l))
     {
-        return crate::recordings::restart(&dir, via);
+        return crate::recordings::restart(&dir, a, via);
     }
     fs::create_dir_all(store::home()).map_err(|e| format!("can't make the studio's home: {e}"))?;
     let studio = studio_chosen()?;
     // Started here, so stopped here if the start is refused.
     let mut ours = false;
+    let (mut to, mut record_only, mut warnings) = (vec![], None, Value::Null);
     if studio {
         match live_path() {
             Some(other) if missing(&other) => return Err(stale_why(&other)),
@@ -568,7 +574,8 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
             }
             None => {}
         }
-        check_go_live(&dir, via)?;
+        (to, record_only) = crate::golive::choose(a, via, None)?;
+        warnings = check_go_live(&dir, via)?;
         ours = crate::encoder::busy().is_none();
         // A refused preview, said as a refused start.
         crate::encoder::start(false).map_err(|e| {
@@ -594,6 +601,13 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
             return Err(format!(
                 "Studio's encoder is running (pid {pid}); preview on=no stops it, then stream_start"
             ));
+        }
+        // A preview stopped since it was taken over: `preview` on=no takes
+        // this lock too.
+        if studio && crate::encoder::running().is_none() {
+            return Err(
+                "Studio's encoder stopped as the stream started; stream_start again".into(),
+            );
         }
         // The file first: from here the runner starts nothing. Through a
         // rename, so `mark` never reads half a path.
@@ -623,6 +637,7 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
                     record_stopped: None,
                     record_stopped_why: None,
                     encoder: studio.then(|| STUDIO.into()),
+                    platforms: to.clone(),
                     next_marker: 1,
                     rest: Default::default(),
                 };
@@ -637,7 +652,7 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     });
     let running = match running {
         Err(e) if ours => {
-            let _ = crate::encoder::stop();
+            let _ = crate::encoder::stop_idle();
             return Err(e);
         }
         r => r?,
@@ -645,26 +660,29 @@ pub(crate) fn stream_start(a: &Args, via: Via) -> Result<Value> {
     if studio {
         // Live from here whatever the encoder says: a stream is never ended
         // on a guess, and stream_status reports an encoder that failed.
-        let encoder = match crate::encoder::record(&dir, crate::chat::plan(&dir, via)) {
-            Ok(s) => {
-                let r = &s["recording"];
-                let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());
-                let path = r["path"].as_str().map(str::to_string);
-                store::update_project(&dir, |p| {
-                    let mut live = started(p)?;
-                    live.record_zero = zero;
-                    live.recording = path.clone();
-                    put(p, "live", &live)
-                })?;
-                s
-            }
-            Err(e) => json!({ "error": format!("{e}; the stream stays live until stream_end") }),
-        };
+        let encoder =
+            match crate::encoder::record(&dir, &to, crate::chat::plan(&dir, via, &to), false) {
+                Ok(s) => {
+                    let r = &s["recording"];
+                    let zero = r["record_zero"].as_str().and_then(|t| t.parse().ok());
+                    let path = r["path"].as_str().map(str::to_string);
+                    store::update_project(&dir, |p| {
+                        let mut live = started(p)?;
+                        live.record_zero = zero;
+                        live.recording = path.clone();
+                        put(p, "live", &live)
+                    })?;
+                    s
+                }
+                Err(e) => {
+                    json!({ "error": format!("{e}; the stream stays live until stream_end") })
+                }
+            };
         let mut v = view_of(&dir)?;
         v["running"] = running.into();
         v["encoder"] = encoder;
-        v["record_only"] =
-            json!("this stream records only: sending to the platforms comes in a later build");
+        v["warnings"] = warnings;
+        v["record_only"] = json!(record_only);
         return Ok(v);
     }
     let obs = match start_recording() {
@@ -1308,6 +1326,7 @@ mod tests {
                     record_stopped: None,
                     record_stopped_why: None,
                     encoder: None,
+                    platforms: vec![],
                     next_marker: 1,
                     rest: Default::default(),
                 },
@@ -1339,6 +1358,7 @@ mod tests {
             record_stopped: Some("2026-12-01T15:10:00Z".parse().unwrap()),
             record_stopped_why: Some("the disk was nearly full".into()),
             encoder: Some("studio".into()),
+            platforms: vec![],
             next_marker: 2,
             rest: Default::default(),
         };
@@ -1447,6 +1467,7 @@ mod tests {
             record_stopped: None,
             record_stopped_why: None,
             encoder: None,
+            platforms: vec![],
             next_marker: 1,
             rest: Default::default(),
         };

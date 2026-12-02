@@ -1000,13 +1000,13 @@ fn a_stream_on_studios_encoder_starts_marks_and_ends() {
 /// starts; a refusal after the encoder started stops it again.
 #[test]
 fn a_start_with_a_problem_leaves_no_live_file() {
-    let platform = "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\n";
+    let platform = "\n[[platform]]\nname = \"yt\"\nurl = \"rtmps://a.rtmps.youtube.com/live2\"\nlayout = \"nope\"\n";
     let (home, d) = studio_stream("problem", platform);
     let _cleanup = Cleanup(home.clone());
     let keys = home.join("keys");
     let env = [("MOCKINGBIRD_STUDIO_KEYCHAIN_DIR", keys.to_str().unwrap())];
     let e = cli_env(&home, &["stream-start", "--project", &d], &env).unwrap_err();
-    assert!(e.contains("yt has no stream key"), "{e}");
+    assert!(e.contains("yt uses no layout"), "{e}");
     assert!(!home.join("live").exists());
     assert!(lock_free(&home), "no encoder was started");
 

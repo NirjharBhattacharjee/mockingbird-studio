@@ -538,8 +538,16 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_start",
-        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. With [live] encoder = obs, asks OBS to record if it isn't; obs says when OBS didn't answer. With studio, refused when go_live_check has a problem; starts Studio's encoder, or takes over its preview, and has it record into the project's folder; encoder is its status. It records only: it never goes on air. On a stream live on Studio's encoder whose encoder has stopped, starts it again (restarted is true), recording into the next file, recording-2.mov and on; recordings lists each file with the clock time it starts and ends, and prep cuts each marker from the file that holds it.",
-        args: &[PROJECT],
+        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. With [live] encoder = obs, asks OBS to record if it isn't; obs says when OBS didn't answer. With studio, refused when go_live_check has a problem; starts Studio's encoder, or takes over its preview, and has it record into the project's folder; encoder is its status. It sends to the platforms that are on: platforms names fewer of them, record_only none. Over MCP it always records only and never goes on air. record_only in the reply says why nothing is sent; warnings has go_live_check's, such as a platform with no stream key, which is left out while the others go live. On OBS, platforms and record_only change nothing. On a stream live on Studio's encoder whose encoder has stopped, starts it again (restarted is true), sending to the platforms it was started with, or as platforms and record_only say, and recording into the next file, recording-2.mov and on; recordings lists each file with the clock time it starts and ends, and prep cuts each marker from the file that holds it.",
+        args: &[
+            PROJECT,
+            opt(
+                "platforms",
+                TextList,
+                "The platforms to send to, of those that are on. All of them if left out.",
+            ),
+            opt("record_only", Flag, "Send to no platform."),
+        ],
         run: live::stream_start,
     },
     Op {
@@ -903,6 +911,9 @@ impl Args<'_> {
     }
     pub(crate) fn flag(&self, key: &str) -> bool {
         self.0.get(key).and_then(Value::as_bool).unwrap_or_default()
+    }
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.0.get(key).is_some_and(|v| !v.is_null())
     }
     pub(crate) fn number(&self, key: &str) -> Option<f64> {
         self.0.get(key).and_then(Value::as_f64)

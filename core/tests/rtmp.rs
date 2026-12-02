@@ -7,10 +7,13 @@ mod ingest;
 use std::fs;
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ingest::{Rules, server, tls_server};
+use ingest::{Got, Rules, serve, server};
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use studio_core::flv::{self, Amf, Metadata};
 use studio_core::rtmp::{Publisher, SILENT};
 
@@ -311,4 +314,35 @@ fn publishes_to_ffmpeg_in_real_time() {
     assert!(streams.contains(&("audio", "aac")), "{streams:?}");
     let length: f64 = v["format"]["duration"].as_str().unwrap().parse().unwrap();
     assert!((length - 20.0).abs() < 0.5, "{length}");
+}
+
+fn tls_server() -> (String, RootCertStore, thread::JoinHandle<Got>) {
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert = CertificateDer::from(made.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("rtmps://127.0.0.1:{}/live", l.local_addr().unwrap().port());
+    let h = thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let got = Mutex::new(Got::default());
+        serve(
+            rustls::StreamOwned::new(conn, s),
+            &|_| Rules::default(),
+            &got,
+        );
+        got.into_inner().unwrap()
+    });
+    (url, roots, h)
 }

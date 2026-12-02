@@ -32,8 +32,16 @@ impl State {
         if self.has_plan() {
             self.save(b, "plan_start");
         } else {
-            b.send("stream_start", json!({"project": self.project()}), "start");
+            b.send("stream_start", self.start_args(), "start");
         }
+    }
+
+    pub(super) fn start_args(&self) -> Value {
+        let mut args = json!({"project": self.project()});
+        if self.record_only {
+            args["record_only"] = json!(true);
+        }
+        args
     }
 }
 
@@ -96,7 +104,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                 .fill(theme::ACCENT)
                 .min_size(theme::GO);
             if ui.add_enabled(ready, go).clicked() {
-                go_live(s, b, &folder);
+                go_live(s, b, &folder, false);
             }
             if let Some(e) = &s.start_error {
                 ui.add(Label::new(e.as_str()).wrap());
@@ -127,7 +135,8 @@ fn title(s: &State) -> &str {
 }
 
 /// Makes the stream's project if it has none yet, then starts it.
-fn go_live(s: &mut State, b: &Backend, folder: &str) {
+fn go_live(s: &mut State, b: &Backend, folder: &str, record_only: bool) {
+    s.record_only = record_only;
     if s.view.is_null() {
         let title = title(s).to_string();
         s.going_live = true;
@@ -789,13 +798,13 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 .fill(theme::ACCENT)
                 .min_size(theme::GO);
             if ui.add_enabled(ready, go).clicked() {
-                go_live(s, b, folder);
+                go_live(s, b, folder, false);
             }
             if ui
                 .add_enabled(ready, Button::new("Record only").min_size(theme::GO))
                 .clicked()
             {
-                go_live(s, b, folder);
+                go_live(s, b, folder, true);
             }
             let why =
                 (problems && !check.is_null()).then_some("Fix what's marked ✕ above to go live.");

@@ -459,7 +459,10 @@ pub(crate) fn go_live_check(a: &Args, _: Via) -> Result<Value> {
     for p in platforms_of(&c)?.iter().filter(|p| p.on) {
         let key = has_key(&p.name)?;
         if !key {
-            problems.push(format!("{} has no stream key", p.name));
+            warnings.push(format!(
+                "{} has no stream key, so nothing would be sent to it",
+                p.name
+            ));
         }
         match layouts.iter().find(|l| l.name == p.layout) {
             Some(l) => {
