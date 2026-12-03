@@ -72,7 +72,16 @@ pub fn sound(
             return Ok(None);
         }
         let made = mix::make(k.tools, k.meter, k.plugin, video);
-        for name in [SOUND, MIX, TIMES] {
+        let checked = mix_checks(video)?;
+        // The mix and its times are written just before they're measured:
+        // unmeasured, the ones in the folder are an older try's.
+        let measured = made.is_ok() || checked.len() > before;
+        let wrote: &[&str] = if measured {
+            &[SOUND, MIX, TIMES]
+        } else {
+            &[SOUND]
+        };
+        for name in wrote {
             let from = video.dir().join(name);
             if from.is_file() {
                 fs::copy(&from, dir.join(name)).map_err(|e| {
@@ -84,11 +93,10 @@ pub fn sound(
                 })?;
             }
         }
-        let checked = mix_checks(video)?;
         match made {
             Ok(_) => return SoundMap::read(video).map(Some),
             // Measured and failed: direct it again with the numbers.
-            Err(_) if checked.len() > before => {
+            Err(_) if measured => {
                 let failed = checked.last().into_iter().flatten().filter(|o| !o.passed());
                 why = failed.map(said).collect::<Vec<_>>().join("; ");
             }
@@ -220,7 +228,8 @@ fn shot(j: &Judged) -> String {
 
 /// The shots tied to a moment the new sound map changed: each that lands on
 /// a time where a sound no longer starts or stops, and each with a hit or
-/// the end added, moved or taken away within it.
+/// the end added, moved or taken away within it, and each past the new
+/// end.
 fn tied(old: &SoundMap, new: &SoundMap, plan: &Plan) -> Vec<Shot> {
     let changed = |a: Vec<f64>, b: Vec<f64>| {
         let missing = |x: &[f64], y: &[f64]| -> Vec<f64> {
@@ -242,6 +251,8 @@ fn tied(old: &SoundMap, new: &SoundMap, plan: &Plan) -> Vec<Shot> {
                 || edges
                     .iter()
                     .any(|t| (s.from - EPS..=s.to + EPS).contains(t))
+                // Past a shorter new end.
+                || s.to > new.length + EPS
         })
         .cloned()
         .collect()
@@ -386,6 +397,18 @@ mod tests {
         width: u32,
         f: impl FnOnce(&mut Makers, &mut Video) -> T,
     ) -> (T, Vec<String>) {
+        with_tools(v, turns, loud, width, Fake::default(), f)
+    }
+
+    /// [`with`], with these tools.
+    fn with_tools<T>(
+        v: &mut Video,
+        turns: &[Value],
+        loud: Vec<f64>,
+        width: u32,
+        tools: Fake,
+        f: impl FnOnce(&mut Makers, &mut Video) -> T,
+    ) -> (T, Vec<String>) {
         let script = v.dir().with_extension("script.json");
         let prompts = PathBuf::from(format!("{}.prompts", script.display()));
         let _ = fs::remove_file(&prompts);
@@ -396,7 +419,7 @@ mod tests {
             &format!("script={}", script.display()),
             Duration::from_secs(60),
         );
-        let mut tools = Both(Fake::default());
+        let mut tools = Both(tools);
         let mut ear = Ear { loud, width };
         let mut k = Makers {
             agent: &agent,
@@ -540,6 +563,43 @@ mod tests {
         assert_eq!(v.fix(), Some(err.0.as_str()));
         assert_eq!(mix_checks(&v).unwrap().len(), 2);
         done(v, recording);
+    }
+
+    #[test]
+    fn a_try_that_wrote_no_mix_keeps_no_older_one() {
+        let (mut v, recording) = at_sound("redo-stale", "");
+        v.write(SOUND, map().to_string().as_bytes()).unwrap();
+        v.write(MIX, b"an older mix").unwrap();
+        v.write(TIMES, b"its times").unwrap();
+        let mut tools = Fake::default();
+        tools.fail = Some("render");
+        let turns = [turn(sound::STEP.task, map())];
+        let (got, _) = with_tools(&mut v, &turns, vec![], 1080, tools, |k, v| {
+            sound(k, v, &Cancel::default(), "")
+        });
+        assert!(got.unwrap_err().0.contains("render"));
+        let tried = v.dir().join(ATTEMPTS).join("1");
+        assert!(tried.join(SOUND).is_file());
+        assert!(!tried.join(MIX).exists() && !tried.join(TIMES).exists());
+        done(v, recording);
+    }
+
+    #[test]
+    fn shots_past_a_shorter_new_end_are_tied() {
+        let old: SoundMap = serde_json::from_value(map()).unwrap();
+        let mut new = old.clone();
+        new.length = 20.0;
+        new.music.stop = 20.0;
+        let plan: Plan = serde_json::from_value(json!({"shots": [
+            {"from": 0.0, "to": 13.4, "picture": "a", "done_when": "b", "lands_on": 0.5},
+            {"from": 13.4, "to": 19.0, "picture": "a", "done_when": "b", "lands_on": 13.4},
+            {"from": 19.0, "to": 20.5, "picture": "a", "done_when": "b", "lands_on": 13.4},
+            {"from": 20.5, "to": 22.0, "picture": "a", "done_when": "b", "lands_on": 13.4},
+            {"from": 22.0, "to": 23.0, "picture": "a", "done_when": "b", "lands_on": 13.4},
+        ]}))
+        .unwrap();
+        let from: Vec<f64> = tied(&old, &new, &plan).iter().map(|s| s.from).collect();
+        assert_eq!(from, [19.0, 20.5, 22.0]);
     }
 
     #[test]

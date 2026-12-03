@@ -519,7 +519,7 @@ pub(crate) mod tests {
         /// Seconds added to where `edit` says the second clip starts.
         shift: f64,
         /// A tool that fails.
-        fail: Option<&'static str>,
+        pub(crate) fail: Option<&'static str>,
     }
 
     fn clock(t: f64) -> String {

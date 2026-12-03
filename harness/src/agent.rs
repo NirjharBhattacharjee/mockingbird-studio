@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::video::{Error, Result, State, Video};
+use crate::video::{Error, LOG, Result, State, Video};
 
 /// The built-in tools a step may give the agent. `--restricted` keeps them
 /// inside the video's folder.
@@ -290,6 +290,7 @@ pub fn run_in(
 
     let started = Instant::now();
     let mut seen = Seen {
+        log: root.join(LOG),
         base,
         dir,
         inputs: inputs
@@ -355,6 +356,8 @@ struct Seen {
     base: PathBuf,
     dir: PathBuf,
     inputs: Vec<PathBuf>,
+    /// The video's `log.jsonl`, resolved.
+    log: PathBuf,
     /// It said which tools it has, and they were all allowed.
     init: bool,
     /// Its result: whether it's an error, and its words.
@@ -435,6 +438,16 @@ impl Seen {
                                     "The agent tried to write {file}, which the agent CLI reads as instructions, so the run was stopped. Run the step again."
                                 )));
                             }
+                            // The log counts the tries: emptied, it would
+                            // give more.
+                            if matches!(name, "Write" | "Edit")
+                                && let Some(file) = input["file_path"].as_str()
+                                && self.is_log(file)
+                            {
+                                return Err(Error(format!(
+                                    "The agent tried to change {file}, the harness's own record, so the run was stopped. Run the step again."
+                                )));
+                            }
                             // Glob's pattern is a path too: "../**" lists
                             // the folder above. Grep's is a regex, not a path.
                             let pattern = input["pattern"].as_str().filter(|p| {
@@ -507,6 +520,24 @@ impl Seen {
 }
 
 impl Seen {
+    /// Whether `file` is the video's log: named so in any case, or, on
+    /// Unix, the same file by another name.
+    fn is_log(&self, file: &str) -> bool {
+        let Some(p) = resolve(&self.base.join(file)) else {
+            return false;
+        };
+        let named = p.parent() == self.log.parent()
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(LOG));
+        #[cfg(unix)]
+        let named = named || {
+            use std::os::unix::fs::MetadataExt;
+            matches!((fs::metadata(&p), fs::metadata(&self.log)),
+                (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        };
+        named
+    }
+
     /// Whether `s` names a path outside the video's folder that isn't one of
     /// the inputs. Text that doesn't look like a path is let through: a path
     /// without a separator can only be a name in the folder.
@@ -1286,6 +1317,63 @@ pub(crate) mod tests {
         let err = go(ok, &mut v, &std::env::temp_dir()).unwrap_err();
         assert!(err.0.contains("isn't in the video's folder"), "{err}");
         fs::remove_dir_all(v.dir()).unwrap();
+    }
+
+    #[test]
+    fn the_log_isnt_written_by_the_agent() {
+        let mut v = video("log");
+        let dir = v.dir().to_path_buf();
+        fs::create_dir_all(dir.join("attempts")).unwrap();
+        let mut go = |name: &str, input: Value| {
+            run(
+                &call(name, input),
+                &mut v,
+                &STEP,
+                &[],
+                &[],
+                &Cancel::default(),
+            )
+        };
+        let mut stops = vec![
+            ("Write", json!({"file_path": "log.jsonl", "content": ""})),
+            ("Write", json!({"file_path": "LOG.JSONL", "content": ""})),
+            (
+                "Write",
+                json!({"file_path": "attempts/../log.jsonl", "content": ""}),
+            ),
+            (
+                "Edit",
+                json!({"file_path": "Log.jsonl", "old_string": "a", "new_string": "b"}),
+            ),
+        ];
+        // On Unix, another name for the same file.
+        #[cfg(unix)]
+        {
+            fs::hard_link(dir.join(LOG), dir.join("attempts").join("kept")).unwrap();
+            stops.push((
+                "Write",
+                json!({"file_path": "attempts/kept", "content": ""}),
+            ));
+        }
+        for (tool, input) in stops {
+            let err = go(tool, input.clone()).unwrap_err();
+            assert!(err.0.contains("the harness's own record"), "{input}: {err}");
+        }
+        for (tool, input) in [
+            ("Read", json!({"file_path": "log.jsonl"})),
+            (
+                "Write",
+                json!({"file_path": "attempts/log.jsonl", "content": "{}"}),
+            ),
+            ("Write", json!({"file_path": "log.json", "content": "{}"})),
+        ] {
+            assert_eq!(
+                go(tool, input.clone()),
+                Ok(Outcome::Done("done".into())),
+                "{input}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
