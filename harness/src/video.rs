@@ -137,6 +137,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stamp: Option<String>,
     },
+    /// What the agent is doing in a step: a tool it called, or a few words
+    /// it wrote.
+    Progress { step: State, what: String },
     /// What a step cost.
     Usage {
         step: State,
@@ -403,6 +406,14 @@ impl Video {
             what: what.into(),
             passed,
             stamp,
+        })
+    }
+
+    /// Logs what the agent is doing in a step.
+    pub fn progress(&mut self, step: State, what: &str) -> Result<()> {
+        self.log(Event::Progress {
+            step,
+            what: what.into(),
         })
     }
 

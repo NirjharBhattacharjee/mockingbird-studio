@@ -1,6 +1,7 @@
 //! The video-making harness. No Apple code: CI builds and tests it on macOS,
 //! Linux and Windows.
 
+pub mod agent;
 pub mod video;
 
 use std::fs::{self, File};
