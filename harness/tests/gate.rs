@@ -1,8 +1,9 @@
-//! From outside the crate, the only way to the shots is a passed mix: the
-//! log can't be written to directly.
+//! From outside the crate, the only way to the shots is a mix passed by its
+//! measured sound checks: the log can't be written to directly.
 
 use std::fs;
 
+use studio_harness::checks::{Outcome, SOUND_CHECKS};
 use studio_harness::video::{MIX, SOUND, STORY, State, Video};
 
 #[test]
@@ -24,7 +25,19 @@ fn the_public_api_cant_reach_the_shots_without_a_passed_mix() {
     }
     assert!(v.new_try().is_ok(), "a try alone opens no door");
     assert!(v.go(State::Shots).is_err());
-    v.check(MIX, true).unwrap();
+    // Passed by hand is refused; only measured sound checks pass it.
+    assert!(v.check(MIX, true).is_err());
+    let passed: Vec<Outcome> = SOUND_CHECKS
+        .iter()
+        .map(|n| Outcome {
+            name: n.to_string(),
+            passed: true,
+            measured: Some(0.0),
+            limit: Some(0.0),
+            detail: String::new(),
+        })
+        .collect();
+    assert!(v.check_measured(MIX, &passed).unwrap());
     v.go(State::Shots).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }

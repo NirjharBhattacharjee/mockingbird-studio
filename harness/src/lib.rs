@@ -2,6 +2,7 @@
 //! Linux and Windows.
 
 pub mod agent;
+pub mod checks;
 pub mod sound;
 pub mod story;
 pub mod video;
