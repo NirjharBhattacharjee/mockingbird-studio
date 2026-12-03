@@ -876,6 +876,25 @@ pub const OPS: &[Op] = &[
         run: crate::make::status,
     },
     Op {
+        name: "make_notes",
+        help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. Fix notes records the hand-off and nothing more: the video isn't made again yet. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
+        args: &[
+            req("id", Text, "The make job's id."),
+            opt("text", Text, "A note to add: what to change."),
+            opt("about", Text, "What the note is about: sound or picture."),
+            opt("at", Number, "Where in the video the note is, in seconds."),
+            opt("to", Number, "Where a stretch from at ends, in seconds."),
+            opt("remove", Integer, "The id of a note to take off."),
+            opt("fix", Text, "yes hands the notes over to be fixed."),
+            opt(
+                "note",
+                Text,
+                "The person's words asking for the fix. Needed over MCP.",
+            ),
+        ],
+        run: crate::make::notes,
+    },
+    Op {
         name: "look_setting",
         help: "Read \"Studio picks the look\", after switching it if on is given. Only with it on does make skip mockingbird's look approval and let the agent pick the look; it's the person's choice, saved with its time, where, and their words, in Studio's own settings outside every video's folder.",
         args: &[
@@ -971,6 +990,9 @@ impl Args<'_> {
     }
     pub(crate) fn number(&self, key: &str) -> Option<f64> {
         self.0.get(key).and_then(Value::as_f64)
+    }
+    pub(crate) fn integer(&self, key: &str) -> Option<u64> {
+        self.0.get(key).and_then(Value::as_u64)
     }
     pub(crate) fn list(&self, key: &str) -> Vec<String> {
         let items = self.0.get(key).and_then(Value::as_array);
@@ -1738,6 +1760,7 @@ mod tests {
                 "permission_ask",
                 "make",
                 "make_status",
+                "make_notes",
                 "look_setting",
                 "preview",
             ]

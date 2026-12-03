@@ -3,7 +3,8 @@
 //! on, the frames its try has drawn, the time so far, and Cancel. It calls
 //! `look_setting`, `make`, `jobs`, `make_status` and `job_cancel`, as the
 //! MCP tools do; the job keeps going after the window closes, and the page
-//! finds a running one again when it opens.
+//! finds a running one again when it opens. A made video opens in Watch
+//! ([`super::watch`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 use super::Page as Go;
 use super::backend::{self, Page, page};
 use super::theme;
-use super::timeline::{Playhead, clock};
+use super::timeline::{self, clock};
+use super::watch::Watch;
 
 /// `(label, the make op's length)`.
 pub const LENGTHS: [(&str, &str); 3] = [
@@ -75,7 +77,8 @@ pub struct NewVideo {
     cancelling: bool,
     /// Frames loaded, by path; `None` when one couldn't be read.
     frames: HashMap<PathBuf, Option<TextureHandle>>,
-    playhead: Playhead,
+    /// The made video and its notes (C4).
+    watch: Watch,
 }
 
 /// Where a followed make is.
@@ -124,6 +127,9 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
 impl NewVideo {
     /// A refusal is also a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>) {
+        if matches!(to, "notes" | "note_add" | "notes_set") {
+            return self.watch.take(to, result);
+        }
         if matches!(to, "make" | "look_on") {
             self.sending = false;
         }
@@ -367,20 +373,14 @@ impl NewVideo {
             ui.set_width(ui.available_width());
             match &phase {
                 Phase::Running => self.progress(ui, &s),
-                Phase::Ready => {
-                    match s["video"].as_str() {
-                        Some(path) => {
-                            self.playhead.load(std::path::Path::new(path));
-                            let w = ui.available_width().min(640.0);
-                            self.playhead.show(ui, vec2(w, w * 9.0 / 16.0));
-                            let length = self.playhead.duration().unwrap_or(0.0);
-                            ui.horizontal(|ui| self.playhead.controls(ui, length));
-                        }
-                        None => {
-                            ui.label("It's made, in the folder below.");
-                        }
-                    };
-                }
+                Phase::Ready => match (s["video"].as_str(), &self.job) {
+                    (Some(path), Some(id)) => {
+                        self.watch.show(ui, id, std::path::Path::new(path), send);
+                    }
+                    _ => {
+                        ui.label("It's made, in the folder below.");
+                    }
+                },
                 Phase::Failed(fix) => {
                     let fix = if fix.is_empty() {
                         "Nothing says why. Open Activity to see the job's log.".to_string()
@@ -429,6 +429,7 @@ impl NewVideo {
                 .add(Button::new("Make another").min_size(theme::GO))
                 .clicked()
             {
+                timeline::stop();
                 *self = Self {
                     look: self.look,
                     seen: self.seen,
@@ -572,7 +573,7 @@ fn choose(ui: &mut Ui, what: &str, options: &[(&str, &str)], picked: &mut usize)
 
 /// The op's refusal as the window says it: its first letter upper case and
 /// a full stop at the end.
-fn sentence(why: &str) -> String {
+pub(super) fn sentence(why: &str) -> String {
     let mut c = why.trim().chars();
     let mut s: String = c
         .next()

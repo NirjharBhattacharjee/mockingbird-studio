@@ -12,18 +12,20 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use studio_harness::agent::{Agent, Cancel};
 use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
 use studio_harness::redo::{self, Makers};
 use studio_harness::story::{Brief, Length};
-use studio_harness::video::{ATTEMPTS, Event, LOG, State, Video, read_log};
+use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, State, Video, read_log};
 
 use crate::jobs;
 use crate::live;
 use crate::ops::Args;
-use crate::project::{Result, Via};
+use crate::project::{Note, NoteState, Result, Via};
 use crate::store;
 
 /// The frame rate a hit's distance from its cut is counted in.
@@ -44,6 +46,13 @@ pub fn look_file() -> PathBuf {
 
 fn video_dir(id: &str) -> PathBuf {
     store::home().join("videos").join(id)
+}
+
+/// The person's notes on a made video, in Studio's own home outside every
+/// video's folder, as `look.json` is: the agent writes in the video's
+/// folder, so a note there couldn't be told from one it made up.
+pub fn notes_file(id: &str) -> PathBuf {
+    store::home().join("notes").join(format!("{id}.json"))
 }
 
 /// `[make]` in config.toml.
@@ -210,14 +219,7 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
     let folder = video_dir(&id);
     // No log yet: not started.
     let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
-    let (mut state, mut fix, mut tries) = (None, None, 0);
-    for e in &entries {
-        match &e.event {
-            Event::State { to, fix: f } => (state, fix) = (Some(*to), f.clone()),
-            Event::Try { n } => tries = *n,
-            _ => {}
-        }
-    }
+    let (state, fix, tries) = replay(&entries);
     let made = (state == Some(State::Ready))
         .then(|| folder.join(ATTEMPTS).join(tries.to_string()).join(VIDEO));
     let recent: Vec<_> = entries.iter().rev().take(10).rev().collect();
@@ -237,6 +239,155 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
         "recent": recent,
         "log": jobs::log_tail(&id),
     }))
+}
+
+/// The video's step, what to do when it failed, and its last try.
+fn replay(entries: &[Entry]) -> (Option<State>, Option<String>, u32) {
+    let (mut state, mut fix, mut tries) = (None, None, 0);
+    for e in entries {
+        match &e.event {
+            Event::State { to, fix: f } => (state, fix) = (Some(*to), f.clone()),
+            Event::Try { n } => tries = *n,
+            _ => {}
+        }
+    }
+    (state, fix, tries)
+}
+
+/// [`notes_file`]: the notes, oldest first, and each Fix notes.
+#[derive(Serialize, Deserialize, Default)]
+struct Notes {
+    #[serde(default)]
+    notes: Vec<Note>,
+    #[serde(default)]
+    fixes: Vec<Fix>,
+}
+
+/// One Fix notes, written with the time as an approval is: the notes it
+/// handed over, where from, and the person's words.
+#[derive(Serialize, Deserialize)]
+struct Fix {
+    notes: Vec<u64>,
+    at: Timestamp,
+    via: Via,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+/// The `make_notes` operation: lists a made video's notes, after adding
+/// one, taking one off or handing them over to be fixed. Fix notes only
+/// records the hand-off; nothing is made again here.
+pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
+    let id = a.text("id");
+    let job = jobs::read(&id)?;
+    if job.kind != KIND {
+        return Err(format!("job {id} is a {} job, not a make", job.kind));
+    }
+    let path = notes_file(&id);
+    let read = || -> Result<Notes> {
+        match path.exists() {
+            true => store::read_json(&path),
+            false => Ok(Notes::default()),
+        }
+    };
+    let fix = match a.opt("fix").as_deref() {
+        None => false,
+        Some("yes") => true,
+        Some(_) => return Err("fix: yes, or leave it out".into()),
+    };
+    let asks = [a.has("text"), a.has("remove"), fix];
+    match asks.iter().filter(|x| **x).count() {
+        0 => return Ok(json!(read()?)),
+        1 => {}
+        _ => return Err("one change at a time: text, remove or fix".into()),
+    }
+    let (entries, _) = read_log(&video_dir(&id).join(LOG)).unwrap_or_default();
+    let (state, _, tries) = replay(&entries);
+    if state != Some(State::Ready) {
+        let state = state.map_or("not started".into(), |s| s.to_string());
+        return Err(format!(
+            "notes are for a made video, and this one is {state}: wait until it's ready"
+        ));
+    }
+    let words = a.opt("note").filter(|n| !n.trim().is_empty());
+    if fix && via == Via::Mcp && words.is_none() {
+        return Err(
+            "fix only when the person asked for these notes to be fixed in this chat, and put their words in note"
+                .into(),
+        );
+    }
+    let dir = path.parent().unwrap_or(&path);
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    store::locked(&path, || {
+        let mut n = read()?;
+        let handed = |n: &Notes, id: u64| n.fixes.iter().any(|f| f.notes.contains(&id));
+        if fix {
+            let open: Vec<u64> = n
+                .notes
+                .iter()
+                .map(|x| x.id)
+                .filter(|id| !handed(&n, *id))
+                .collect();
+            if open.is_empty() {
+                return Err("no notes to fix: add one first".into());
+            }
+            n.fixes.push(Fix {
+                notes: open,
+                at: Timestamp::now(),
+                via,
+                note: words.clone(),
+            });
+        } else if a.has("remove") {
+            let gone = a.integer("remove");
+            let at = n.notes.iter().position(|x| Some(x.id) == gone);
+            let Some(at) = at else {
+                return Err(format!("no note {}", gone.unwrap_or_default()));
+            };
+            if handed(&n, n.notes[at].id) {
+                return Err("that note was handed over to be fixed, so it stays".into());
+            }
+            n.notes.remove(at);
+        } else {
+            n.notes.push(note(a, &n.notes, tries, via)?);
+        }
+        store::write_json(&path, &n)?;
+        Ok(json!(n))
+    })
+}
+
+/// A new note from `make_notes`'s text, about, at and to.
+fn note(a: &Args, notes: &[Note], tries: u32, via: Via) -> Result<Note> {
+    let text = a.text("text").trim().to_string();
+    if text.is_empty() {
+        return Err("a note needs text".into());
+    }
+    let about = a.text("about");
+    if !matches!(about.as_str(), "sound" | "picture") {
+        return Err("about: sound or picture".into());
+    }
+    let at = a
+        .number("at")
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .ok_or("at: where in the video the note is, in seconds, 0 or more")?;
+    let to = a.number("to");
+    if to.is_some_and(|to| !(to.is_finite() && to > at)) {
+        return Err(format!("to must come after at ({at} s)"));
+    }
+    let mut rest = toml::Table::new();
+    rest.insert("via".into(), json!(via).as_str().unwrap_or_default().into());
+    Ok(Note {
+        id: notes.iter().map(|n| n.id + 1).max().unwrap_or(1),
+        step: about,
+        path: None,
+        at: Some(at),
+        to,
+        text,
+        created: Timestamp::now(),
+        round: tries,
+        state: NoteState::Open,
+        reply: None,
+        rest,
+    })
 }
 
 /// The most pictures [`frames`] gives.

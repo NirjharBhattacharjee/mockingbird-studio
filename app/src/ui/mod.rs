@@ -16,6 +16,7 @@ pub mod settings;
 pub mod stream;
 mod timeline;
 mod videos;
+mod watch;
 mod welcome;
 
 use std::collections::HashMap;
