@@ -871,7 +871,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "make_status",
-        help: "A make job and its video: the step it's in (state), what to do when it failed (fix), the mix once it passed its checks, to play while the picture is made (mix), the made video once it's ready (video), the try it's on (tries) and the last 12 pictures that try has made so far, oldest first (frames), the latest steps, decisions and checks from its log.jsonl (recent), and the end of the job's log.",
+        help: "A video and its newest make job, a fix of it included (job; id is the video's): the step it's in (state), what to do when it failed (fix), the mix once it passed its checks, to play while the picture is made (mix), the made video once it's ready (video), the try it's on (tries) and the last 12 pictures that try has made so far, oldest first (frames), the latest steps, decisions and checks from its log.jsonl (recent), and the end of the job's log.",
         args: &[req("id", Text, "The make job's id.")],
         run: crate::make::status,
     },
@@ -883,7 +883,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "make_notes",
-        help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Every answer carries the video's id. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. Fix notes records the hand-off and nothing more: the video isn't made again yet. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
+        help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Every answer carries the video's id. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. fix=yes also queues a make job, given in the answer as job, that makes again only the shots under the notes, the sound first for a note about the sound, and fails if anything outside them changed; make_status on the video follows it. Each fix in the answer carries its job's state (job_state) and error; a fix whose job failed or was cancelled gives its notes back, to fix again. It refuses during a stream. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
         args: &[
             req("id", Text, "The make job's id."),
             opt("text", Text, "A note to add: what to change."),

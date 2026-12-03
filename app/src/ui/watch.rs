@@ -2,8 +2,8 @@
 //! moments, each about its sound or its picture, and Fix notes. Every change
 //! goes through `make_notes`, as over MCP and the command line. The notes are
 //! kept outside the video's folder, and each is saved as it's added, so
-//! closing the window loses none. Fix notes only records the hand-off: making
-//! the video again from the notes comes later.
+//! closing the window loses none. Fix notes hands them over and starts a job
+//! that makes only the noted moments again (C5); Making follows it.
 
 use std::path::Path;
 
@@ -35,9 +35,16 @@ pub struct Watch {
     busy: bool,
     /// The last change refused, in the op's words.
     refused: Option<String>,
+    /// Read the notes again: a fix ended.
+    stale: bool,
 }
 
 impl Watch {
+    /// Reads the notes again on the next frame, keeping these meanwhile.
+    pub fn reload(&mut self) {
+        self.stale = true;
+    }
+
     /// Takes a `make_notes` reply: `notes` the first read, `note_add` and
     /// `notes_set` a change. Every answer is the whole list.
     pub fn take(&mut self, to: &str, result: Result<Value, String>) {
@@ -67,8 +74,9 @@ impl Watch {
         video: &Path,
         send: &mut dyn FnMut(&str, Value, &'static str),
     ) {
-        if self.notes.is_none() && self.failed.is_none() && !self.loading {
+        if (self.stale || self.notes.is_none() && self.failed.is_none()) && !self.loading {
             self.loading = true;
+            self.stale = false;
             send("make_notes", json!({"id": id}), "notes");
         }
         self.playhead.load(video);
@@ -118,8 +126,11 @@ impl Watch {
         length: f64,
         send: &mut dyn FnMut(&str, Value, &'static str),
     ) {
+        // A fix whose job failed or was cancelled gives its notes back.
+        let gave_back = |f: &Value| matches!(f["job_state"].as_str(), Some("failed" | "cancelled"));
         let handed: Vec<u64> = fixes
             .iter()
+            .filter(|f| !gave_back(f))
             .flat_map(|f| f["notes"].as_array().cloned().unwrap_or_default())
             .filter_map(|n| n.as_u64())
             .collect();
@@ -238,12 +249,28 @@ impl Watch {
                 .as_str()
                 .and_then(|t| t.parse::<jiff::Timestamp>().ok())
                 .map_or(String::new(), |t| format!(" {} ago", since(t.as_second())));
-            ui.label(
-                RichText::new(format!(
-                    "Handed over{ago}. Studio doesn't make the changes yet: that comes in a later version."
-                ))
-                .color(theme::DIM),
-            );
+            let (said, colour) = match last["job_state"].as_str() {
+                Some("done") => (
+                    format!(
+                        "Handed over{ago}. Only the noted moments were made again; the rest was measured against the video before and is unchanged."
+                    ),
+                    theme::DIM,
+                ),
+                Some("failed" | "cancelled") => {
+                    let why = last["error"]
+                        .as_str()
+                        .map(|e| e.trim_start_matches("make: "))
+                        .unwrap_or("it was cancelled");
+                    (
+                        sentence(&format!(
+                            "The fix didn't go through: {why}. The video is as it was, and its notes are open again"
+                        )),
+                        theme::LIVE,
+                    )
+                }
+                _ => (format!("Handed over{ago}."), theme::DIM),
+            };
+            ui.label(RichText::new(said).color(colour));
         }
     }
 }

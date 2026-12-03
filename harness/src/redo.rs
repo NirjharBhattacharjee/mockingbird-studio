@@ -10,10 +10,20 @@
 //!   again. Any other failure is made again over the same mix: a bad picture
 //!   never changes the mix, and [`Video::go`] refuses to move on if it did.
 //!
-//! The tries are counted from `log.jsonl`, so a restart doesn't get more.
+//! - The person's notes on a made video ([`notes`]): only the shots under a
+//!   noted moment are made again. A note on the sound goes to the director
+//!   first, then only the shots tied to what it changed; a note on the
+//!   picture keeps the mix. Before the video is ready again, everything
+//!   outside the noted shots is measured against the video before the fix,
+//!   and the fix fails if it changed.
+//!
+//! The tries are counted from `log.jsonl`, since the video was last ready,
+//! so a restart doesn't get more and a fix gets its own.
 
 use std::fs;
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel};
 use crate::checks::{self, Asked, LIMITS, Meter, Outcome};
@@ -23,7 +33,7 @@ use crate::picture::{self, Plan, Shot, sounds};
 use crate::review::{self, Judged, Verdict};
 use crate::sound::{self, SoundMap};
 use crate::story;
-use crate::video::{ATTEMPTS, Error, Event, LOG, MIX, Result, SOUND, State, VERDICT, Video};
+use crate::video::{ATTEMPTS, Error, Event, LOG, MIX, NOTES, Result, SOUND, State, VERDICT, Video};
 
 /// The most tries a piece gets.
 pub const TRIES: usize = 2;
@@ -106,12 +116,235 @@ pub fn sound(
     }
 }
 
+/// One of the person's notes on a made video, as Studio kept it outside the
+/// video's folder: what it's about, where, in seconds of the video, and
+/// their words. A note on a moment has `from` and `to` the same.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    pub about: About,
+    pub from: f64,
+    pub to: f64,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum About {
+    Sound,
+    Picture,
+}
+
+impl Note {
+    /// Whether the note falls in the shot: a moment on it, or a stretch
+    /// overlapping it.
+    fn on(&self, s: &Shot) -> bool {
+        match self.to - self.from <= EPS {
+            true => s.from - EPS <= self.from && self.from < s.to - EPS,
+            false => self.from < s.to - EPS && s.from + EPS < self.to,
+        }
+    }
+}
+
+/// A fix under way: the try that was ready before it, and the stretches
+/// outside the noted shots, which must come out unchanged. Worked out
+/// before any agent runs, from the notes Studio handed over, never from
+/// the folder the agent writes.
+pub struct Fixing {
+    before: u32,
+    rest: Vec<(f64, f64)>,
+}
+
+/// Stretches shorter than this aren't compared: under a few frames,
+/// there's nothing to measure.
+// ponytail: fixed; take it from the frame rate if a layout runs slower.
+const SHORTEST: f64 = 0.1;
+
+/// Fixes the person's notes on a ready video: only the shots under a noted
+/// moment are made again, the sound first when a note is about the sound,
+/// then the video is checked as a made one is, and everything outside the
+/// noted shots is compared with the video before the fix. The notes are
+/// kept in the folder's `notes.json`. Returns the passing verdict once the
+/// video is ready again; `None` if it was cancelled.
+pub fn notes(
+    k: &mut Makers,
+    video: &mut Video,
+    cancel: &Cancel,
+    notes: &[Note],
+) -> Result<Option<Verdict>> {
+    let state = video.state();
+    if state != State::Ready {
+        return Err(Error(format!(
+            "Notes are fixed on a made video: it is in the {state} step."
+        )));
+    }
+    if notes.is_empty() {
+        return Err(Error("No notes to fix. Add one first.".into()));
+    }
+    let plan = Plan::read(video)?;
+    let map = SoundMap::read(video)?;
+    for n in notes {
+        if !(n.from.is_finite() && 0.0 <= n.from && n.from <= n.to && n.to <= map.length + EPS) {
+            return Err(Error(format!(
+                "The note from {} to {} s isn't within the video's {} s. Pin it inside the video.",
+                n.from, n.to, map.length
+            )));
+        }
+        if !plan.shots.iter().any(|s| n.on(s)) {
+            return Err(Error(format!(
+                "The note at {} s is on no shot of the video's {} s. Pin it inside a shot.",
+                n.from, map.length
+            )));
+        }
+    }
+    let noted = |s: &Shot| notes.iter().any(|n| n.on(s));
+    // The rest: every stretch between the noted shots.
+    let mut rest = vec![];
+    let mut from = 0.0;
+    for s in plan.shots.iter().filter(|s| noted(s)) {
+        rest.push((from, s.from));
+        from = s.to;
+    }
+    rest.push((from, map.length));
+    rest.retain(|(a, b)| b - a >= SHORTEST);
+    let fix = Fixing {
+        before: video.tries(),
+        rest,
+    };
+    let json = serde_json::to_vec_pretty(notes).expect("notes always serialise");
+    video.write(NOTES, &json)?;
+    video.go(State::Redoing)?;
+    let heard: Vec<String> = notes
+        .iter()
+        .filter(|n| n.about == About::Sound)
+        .map(|n| format!("{} (from {} to {} s)", n.text, n.from, n.to))
+        .collect();
+    let why = |s: &Shot| {
+        let words: Vec<&str> = notes
+            .iter()
+            .filter(|n| n.on(s))
+            .map(|n| n.text.as_str())
+            .collect();
+        match words.is_empty() {
+            true => "its sound changed, and it was planned again on the new sound".into(),
+            false => format!("the person's note: {}", words.join("; ")),
+        }
+    };
+    let redo = |shots: &[Shot], keep: &[Shot]| -> Vec<Judged> {
+        shots
+            .iter()
+            .filter(|s| !keep.contains(s) || noted(s))
+            .map(|s| Judged {
+                from: s.from,
+                to: s.to,
+                passed: false,
+                reason: why(s),
+                at: notes
+                    .iter()
+                    .find(|n| n.on(s))
+                    .map_or(s.from, |n| n.from.clamp(s.from, s.to)),
+                sound: false,
+            })
+            .collect()
+    };
+    let redo = if heard.is_empty() {
+        video.go(State::Making)?;
+        redo(&plan.shots, &plan.shots)
+    } else {
+        let told = format!(
+            "the person's notes on the sound: {}. Change the sound only there, and keep every other time in the map as it was",
+            heard.join("; ")
+        );
+        let Some((new, keep)) = resound(k, video, cancel, &told, &map, &plan)? else {
+            return Ok(None);
+        };
+        // A change that reaches past the noted shots would change the rest:
+        // stop before anything is planned or drawn.
+        let past: Vec<String> = plan
+            .shots
+            .iter()
+            .filter(|s| !keep.contains(s) && !noted(s))
+            .map(|s| format!("the shot from {} to {} s", s.from, s.to))
+            .chain(
+                ((new.length - map.length).abs() > EPS)
+                    .then(|| format!("the length, {} s against {} s", new.length, map.length)),
+            )
+            .collect();
+        if !past.is_empty() {
+            return give_up(
+                video,
+                format!(
+                    "The new sound changes more than the notes: {}. Nothing was drawn. The video before the fix is kept in {ATTEMPTS}/{}/{VIDEO}; start the video again with another line.",
+                    past.join("; "),
+                    fix.before
+                ),
+            );
+        }
+        let Some(plan) = replan(k, video, cancel, plan, &keep)? else {
+            return Ok(None);
+        };
+        redo(&plan.shots, &keep)
+    };
+    if making::make(k.agent, k.tools, k.setting, video, cancel, &redo)?.is_none() {
+        return Ok(None);
+    }
+    video.go(State::Checking)?;
+    check(k, video, cancel, Some(&fix))
+}
+
+/// Sends the sound back to the director, saying `why`. Gives the new map
+/// and the shots of `plan` not tied to what it changed; the video is left
+/// in the shots step. `None` if it was cancelled.
+fn resound(
+    k: &mut Makers,
+    video: &mut Video,
+    cancel: &Cancel,
+    why: &str,
+    map: &SoundMap,
+    plan: &Plan,
+) -> Result<Option<(SoundMap, Vec<Shot>)>> {
+    video.go(State::Sound)?;
+    let Some(new) = sound(k, video, cancel, why)? else {
+        return Ok(None);
+    };
+    video.go(State::Shots)?;
+    let moved = tied(map, &new, plan);
+    let keep = plan
+        .shots
+        .iter()
+        .filter(|s| !moved.contains(s))
+        .cloned()
+        .collect();
+    Ok(Some((new, keep)))
+}
+
+/// Plans again every shot of `plan` not in `keep`. `None` if it was
+/// cancelled.
+fn replan(
+    k: &mut Makers,
+    video: &mut Video,
+    cancel: &Cancel,
+    plan: Plan,
+    keep: &[Shot],
+) -> Result<Option<Plan>> {
+    match keep.len() == plan.shots.len() {
+        true => Ok(Some(plan)),
+        false => picture::plan(k.agent, video, cancel, keep),
+    }
+}
+
 /// The checking step with its redo: measures the last try's video, has it
 /// reviewed, and makes again what fails, until everything passes and the
 /// video is ready, or a piece has had its tries and the video fails, saying
-/// what still fails. Returns the passing verdict; `None` if it was
-/// cancelled.
-pub fn check(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Option<Verdict>> {
+/// what still fails. In a `fix`, the video is ready only once everything
+/// outside the notes measures as it did before; otherwise it fails. Returns
+/// the passing verdict; `None` if it was cancelled.
+pub fn check(
+    k: &mut Makers,
+    video: &mut Video,
+    cancel: &Cancel,
+    fix: Option<&Fixing>,
+) -> Result<Option<Verdict>> {
     loop {
         let state = video.state();
         if state != State::Checking {
@@ -130,6 +363,21 @@ pub fn check(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Optio
         };
         let whole: Vec<String> = measured.iter().filter(|o| !o.passed()).map(said).collect();
         if whole.is_empty() && verdict.shots.iter().all(|j| j.passed) {
+            if let Some(f) = fix {
+                let was = format!("{ATTEMPTS}/{}/{VIDEO}", f.before);
+                let same =
+                    checks::unchanged(k.meter, &video.dir().join(&was), &path, &f.rest, &LIMITS);
+                if !video.measured(&format!("{made} against {was}"), &same)? {
+                    let what: Vec<String> = same.iter().filter(|o| !o.passed()).map(said).collect();
+                    return give_up(
+                        video,
+                        format!(
+                            "The fix changed the video outside the notes: {}. The video before the fix is kept in {was}; watch the two, then start the video again with another line.",
+                            what.join("; ")
+                        ),
+                    );
+                }
+            }
             video.go(State::Ready)?;
             return Ok(Some(verdict));
         }
@@ -142,24 +390,11 @@ pub fn check(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Optio
         let redo = if !heard.is_empty() {
             let why = heard.iter().map(|j| shot(j)).collect::<Vec<_>>().join("; ");
             video.go(State::Redoing)?;
-            video.go(State::Sound)?;
-            let Some(new) = sound(k, video, cancel, &why)? else {
+            let Some((_, keep)) = resound(k, video, cancel, &why, &map, &plan)? else {
                 return Ok(None);
             };
-            video.go(State::Shots)?;
-            let moved = tied(&map, &new, &plan);
-            let keep: Vec<Shot> = plan
-                .shots
-                .iter()
-                .filter(|s| !moved.contains(s))
-                .cloned()
-                .collect();
-            let plan = match moved.is_empty() {
-                true => plan,
-                false => match picture::plan(k.agent, video, cancel, &keep)? {
-                    Some(p) => p,
-                    None => return Ok(None),
-                },
+            let Some(plan) = replan(k, video, cancel, plan, &keep)? else {
+                return Ok(None);
             };
             let mut redo: Vec<Judged> = plan
                 .shots
@@ -241,7 +476,7 @@ pub fn whole(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Optio
         return Ok(None);
     }
     video.go(State::Checking)?;
-    check(k, video, cancel)
+    check(k, video, cancel, None)
 }
 
 /// A failed shot in a sentence's words.
@@ -284,9 +519,10 @@ fn tied(old: &SoundMap, new: &SoundMap, plan: &Plan) -> Vec<Shot> {
         .collect()
 }
 
-/// The results of each check of the mix, oldest first.
+/// The results of each check of the mix since the video was last ready,
+/// oldest first.
 fn mix_checks(video: &Video) -> Result<Vec<Vec<Outcome>>> {
-    Ok(events(video)?
+    Ok(since_ready(video)?
         .into_iter()
         .filter_map(|e| match e {
             Event::Check { what, results, .. } if what == MIX => Some(results),
@@ -295,9 +531,10 @@ fn mix_checks(video: &Video) -> Result<Vec<Vec<Outcome>>> {
         .collect())
 }
 
-/// The reviews since the mix last passed: the picture's tries on that mix.
+/// The reviews since the mix last passed or the video was last ready: the
+/// picture's tries on that mix.
 fn picture_tries(video: &Video) -> Result<usize> {
-    Ok(events(video)?
+    Ok(since_ready(video)?
         .iter()
         .rev()
         .take_while(|e| !matches!(e, Event::Check { what, passed: true, .. } if what == MIX))
@@ -308,6 +545,15 @@ fn picture_tries(video: &Video) -> Result<usize> {
 fn events(video: &Video) -> Result<Vec<Event>> {
     let (entries, _) = crate::video::read_log(&video.dir().join(LOG))?;
     Ok(entries.into_iter().map(|e| e.event).collect())
+}
+
+/// The log since the video was last ready: a fix's own.
+fn since_ready(video: &Video) -> Result<Vec<Event>> {
+    let mut all = events(video)?;
+    let ready = all
+        .iter()
+        .rposition(|e| matches!(e, Event::State { to, .. } if *to == State::Ready));
+    Ok(all.split_off(ready.map_or(0, |i| i + 1)))
 }
 
 fn give_up<T>(video: &mut Video, fix: String) -> Result<T> {
@@ -331,10 +577,11 @@ mod tests {
 
     /// Measures a clean mix and video as mockingbird would. `loud` is the
     /// whole mix's loudness, one per mix measured, then -14 LUFS; `width`
-    /// is the video's.
+    /// is the video's. Two videos' frames differ at the `differs` times.
     struct Ear {
         loud: Vec<f64>,
         width: u32,
+        differs: Vec<f64>,
     }
 
     impl Meter for Ear {
@@ -343,6 +590,15 @@ mod tests {
             path: &Path,
             span: Option<(f64, f64)>,
         ) -> std::result::Result<Sound, String> {
+            // A made video sounds the same all through.
+            if path.extension().is_some_and(|x| x == "mp4") {
+                return Ok(Sound {
+                    lufs: Some(-14.0),
+                    true_peak: -2.0,
+                    sample_peak: -2.5,
+                    under_voice: Some(20.0),
+                });
+            }
             let map: SoundMap =
                 serde_json::from_slice(&fs::read(path.with_file_name(SOUND)).unwrap()).unwrap();
             let Some((from, to)) = span else {
@@ -389,6 +645,16 @@ mod tests {
         fn blanks(&mut self, _: &Path) -> std::result::Result<Vec<Blank>, String> {
             Ok(vec![])
         }
+        fn alike(
+            &mut self,
+            _: &Path,
+            _: &Path,
+            from: f64,
+            to: f64,
+        ) -> std::result::Result<f64, String> {
+            let differ = self.differs.iter().any(|t| (from..=to).contains(t));
+            Ok(if differ { 50.0 } else { 100.0 })
+        }
     }
 
     /// The mix maker's fake, which also takes the picture maker's look.
@@ -423,7 +689,7 @@ mod tests {
         width: u32,
         f: impl FnOnce(&mut Makers, &mut Video) -> T,
     ) -> (T, Vec<String>) {
-        with_tools(v, turns, loud, width, Fake::default(), f)
+        with_tools(v, turns, loud, width, Fake::default(), vec![], f)
     }
 
     /// [`with`], with these tools.
@@ -433,6 +699,7 @@ mod tests {
         loud: Vec<f64>,
         width: u32,
         tools: Fake,
+        differs: Vec<f64>,
         f: impl FnOnce(&mut Makers, &mut Video) -> T,
     ) -> (T, Vec<String>) {
         let script = v.dir().with_extension("script.json");
@@ -446,7 +713,11 @@ mod tests {
             Duration::from_secs(60),
         );
         let mut tools = Both(tools);
-        let mut ear = Ear { loud, width };
+        let mut ear = Ear {
+            loud,
+            width,
+            differs,
+        };
         let mut k = Makers {
             agent: &agent,
             tools: &mut tools,
@@ -600,7 +871,7 @@ mod tests {
         let mut tools = Fake::default();
         tools.fail = Some("render");
         let turns = [turn(sound::STEP.task, map())];
-        let (got, _) = with_tools(&mut v, &turns, vec![], 1080, tools, |k, v| {
+        let (got, _) = with_tools(&mut v, &turns, vec![], 1080, tools, vec![], |k, v| {
             sound(k, v, &Cancel::default(), "")
         });
         assert!(got.unwrap_err().0.contains("render"));
@@ -637,7 +908,7 @@ mod tests {
             turn(review::STEP.task, verdict(None)),
         ];
         let (got, said) = with(&mut v, &turns, vec![], 1080, |k, v| {
-            check(k, v, &Cancel::default())
+            check(k, v, &Cancel::default(), None)
         });
         assert_eq!(
             serde_json::to_value(got.unwrap().unwrap()).unwrap(),
@@ -677,7 +948,7 @@ mod tests {
             turn(review::STEP.task, verdict(None)),
         ];
         let (got, said) = with(&mut v, &turns, vec![], 1080, |k, v| {
-            check(k, v, &Cancel::default())
+            check(k, v, &Cancel::default(), None)
         });
         got.unwrap().unwrap();
         assert_eq!((v.state(), v.tries()), (State::Ready, 3));
@@ -760,7 +1031,7 @@ mod tests {
         ];
         // Landscape where portrait was asked.
         let (got, said) = with(&mut v, &turns, vec![], 1920, |k, v| {
-            check(k, v, &Cancel::default())
+            check(k, v, &Cancel::default(), None)
         });
         let err = got.unwrap_err();
         assert!(
@@ -785,6 +1056,207 @@ mod tests {
             )
             .count();
         assert_eq!(measured, 2);
+        done(v, recording);
+    }
+
+    fn note(about: About, from: f64, to: f64, text: &str) -> Note {
+        Note {
+            about,
+            from,
+            to,
+            text: text.into(),
+        }
+    }
+
+    /// The checks of the made video against the one before the fix.
+    fn compared(v: &Video) -> Vec<(String, bool, Vec<Outcome>)> {
+        events(v)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Check {
+                    what,
+                    passed,
+                    results,
+                    ..
+                } if what.contains(" against ") => Some((what, passed, results)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_picture_note_makes_only_its_shot_again_over_the_same_mix() {
+        let (mut v, recording) = checking("note-picture");
+        let circle = note(About::Picture, 7.0, 7.0, "circle the stale entry in red");
+        // Only a made video takes notes.
+        let (early, _) = with(&mut v, &[], vec![], 1080, |k, v| {
+            notes(k, v, &Cancel::default(), std::slice::from_ref(&circle))
+        });
+        assert!(early.unwrap_err().0.contains("in the checking step"));
+        let turns = [
+            turn(review::STEP.task, verdict(None)),
+            turn(making::STEP.task, "circled it"),
+            turn(review::STEP.task, verdict(None)),
+        ];
+        let (got, said) = with(&mut v, &turns, vec![], 1080, |k, v| {
+            check(k, v, &Cancel::default(), None).unwrap().unwrap();
+            notes(k, v, &Cancel::default(), std::slice::from_ref(&circle))
+        });
+        got.unwrap().unwrap();
+        assert_eq!((v.state(), v.tries()), (State::Ready, 2));
+        // Only the noted shot, with the person's words.
+        let redo: Vec<Judged> =
+            serde_json::from_str(data(&said[1])["redo"].as_str().unwrap()).unwrap();
+        assert_eq!(redo.len(), 1);
+        assert_eq!(
+            (redo[0].from, redo[0].at, redo[0].reason.as_str()),
+            (5.1, 7.0, "the person's note: circle the stale entry in red")
+        );
+        // The mix was never touched, and the notes are kept in the folder.
+        assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF");
+        assert_eq!(states(&v).iter().filter(|s| **s == State::Sound).count(), 1);
+        let kept: Vec<Note> =
+            serde_json::from_slice(&fs::read(v.dir().join(NOTES)).unwrap()).unwrap();
+        assert_eq!(kept, [circle]);
+        // The rest was measured against the video before, and passed.
+        let c = compared(&v);
+        assert_eq!(c.len(), 1);
+        let (what, passed, results) = &c[0];
+        assert_eq!(what, "attempts/2/video.mp4 against attempts/1/video.mp4");
+        assert!(passed);
+        let spans: Vec<&str> = results.iter().map(|o| o.detail()).collect();
+        assert_eq!(
+            spans,
+            [
+                "23.00 s against 23.00 s before",
+                "from 0.00 to 5.10 s",
+                "from 0.00 to 5.10 s",
+                "from 13.40 to 23.00 s",
+                "from 13.40 to 23.00 s"
+            ]
+        );
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_sound_note_goes_to_the_director_then_only_its_shots_are_made_again() {
+        let (mut v, recording) = checking("note-sound");
+        // The director starts the music later, so the first shot moves.
+        let mut later = map();
+        later["music"]["start"] = json!(0.2);
+        later["music"]["energy"][0] = json!([0.2, 0.2]);
+        let mut replanned = shots();
+        replanned["shots"][0]["lands_on"] = json!(0.2);
+        let turns = [
+            turn(review::STEP.task, verdict(None)),
+            turn(sound::STEP.task, &later),
+            turn(picture::STEP.task, &replanned),
+            turn(making::STEP.task, "made the first shot again"),
+            turn(review::STEP.task, verdict(None)),
+        ];
+        let soft = note(About::Sound, 0.0, 1.0, "the music comes in too hard");
+        let (got, said) = with(&mut v, &turns, vec![], 1080, |k, v| {
+            check(k, v, &Cancel::default(), None).unwrap().unwrap();
+            notes(k, v, &Cancel::default(), &[soft])
+        });
+        got.unwrap().unwrap();
+        assert_eq!(v.state(), State::Ready);
+        let told = data(&said[1])["redo"].as_str().unwrap().to_string();
+        assert!(
+            told.contains("the music comes in too hard (from 0 to 1 s)")
+                && told.contains("Change the sound only there"),
+            "{told}"
+        );
+        let keep: Vec<Shot> =
+            serde_json::from_str(data(&said[2])["keep"].as_str().unwrap()).unwrap();
+        let before: Plan = serde_json::from_value(shots()).unwrap();
+        assert_eq!(keep, before.shots[1..]);
+        let redo: Vec<Judged> =
+            serde_json::from_str(data(&said[3])["redo"].as_str().unwrap()).unwrap();
+        assert_eq!(redo.iter().map(|j| j.from).collect::<Vec<_>>(), [0.0]);
+        // The rest is after the noted shot.
+        let c = compared(&v);
+        assert!(c[0].1);
+        assert_eq!(c[0].2[1].detail(), "from 5.10 to 23.00 s");
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_new_sound_that_reaches_past_the_notes_fails_before_drawing() {
+        let (mut v, recording) = checking("note-past");
+        // The note is on the second shot; the director moves the music's
+        // start, which the first shot lands on.
+        let mut later = map();
+        later["music"]["start"] = json!(0.2);
+        later["music"]["energy"][0] = json!([0.2, 0.2]);
+        let turns = [
+            turn(review::STEP.task, verdict(None)),
+            turn(sound::STEP.task, &later),
+        ];
+        let quieter = note(About::Sound, 7.0, 8.0, "quieter under the diagram");
+        let (got, _) = with(&mut v, &turns, vec![], 1080, |k, v| {
+            check(k, v, &Cancel::default(), None).unwrap().unwrap();
+            notes(k, v, &Cancel::default(), &[quieter])
+        });
+        let err = got.unwrap_err();
+        assert!(
+            err.0.starts_with(
+                "The new sound changes more than the notes: the shot from 0 to 5.1 s. Nothing was drawn."
+            ),
+            "{err}"
+        );
+        assert!(err.0.contains("kept in attempts/1/video.mp4"), "{err}");
+        // No shots planned, no try made after the sound's.
+        assert_eq!((v.state(), v.tries()), (State::Failed, 2));
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_note_on_no_shot_is_refused() {
+        let (mut v, recording) = checking("note-none");
+        let turns = [turn(review::STEP.task, verdict(None))];
+        let (got, _) = with(&mut v, &turns, vec![], 1080, |k, v| {
+            check(k, v, &Cancel::default(), None).unwrap().unwrap();
+            let end = note(About::Picture, 23.0, 23.0, "hold the end");
+            notes(k, v, &Cancel::default(), &[end])
+        });
+        assert!(got.unwrap_err().0.contains("on no shot"));
+        assert_eq!(v.state(), State::Ready);
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_fix_that_changes_the_rest_fails_saying_where() {
+        let (mut v, recording) = checking("note-rest");
+        let turns = [
+            turn(review::STEP.task, verdict(None)),
+            turn(making::STEP.task, "circled it"),
+            turn(review::STEP.task, verdict(None)),
+        ];
+        let circle = note(About::Picture, 6.0, 8.0, "circle the stale entry");
+        let (got, _) = with_tools(
+            &mut v,
+            &turns,
+            vec![],
+            1080,
+            Fake::default(),
+            vec![15.0],
+            |k, v| {
+                check(k, v, &Cancel::default(), None).unwrap().unwrap();
+                notes(k, v, &Cancel::default(), &[circle])
+            },
+        );
+        let err = got.unwrap_err();
+        assert!(
+            err.0.starts_with(
+                "The fix changed the video outside the notes: unchanged picture 50.0 against 98.0 (from 13.40 to 23.00 s)"
+            ),
+            "{err}"
+        );
+        assert!(err.0.contains("kept in attempts/1/video.mp4"), "{err}");
+        assert_eq!(v.state(), State::Failed);
+        assert!(!compared(&v)[0].1);
         done(v, recording);
     }
 }
