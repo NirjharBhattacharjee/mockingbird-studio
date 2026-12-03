@@ -34,8 +34,9 @@ screen, the camera and the sound, records them, sends the stream to several
 platforms at once with a layout for each, and shows your plan on a card your
 viewers can't see. How to set it up is in
 [docs/STREAMING.md](./docs/STREAMING.md). It's been tested against servers
-on this Mac, not yet on a real platform, so OBS stays the default. Chat on
-the stream isn't built. The plan is in [docs/ENCODER.md](./docs/ENCODER.md).
+on this Mac, not yet on a real platform, so OBS stays the default. Chat
+messages pop up on the stream, with words you list kept off it; that hasn't
+been tried on a real platform yet either. The plan is in [docs/ENCODER.md](./docs/ENCODER.md).
 
 The rest of this README is the first plan, written after doing the whole
 pipeline by hand once, on 24 November 2026.

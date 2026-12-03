@@ -75,8 +75,8 @@ fn poll_seconds() -> u64 {
         .map_or(POLL_SECONDS, |s| s.max(1) as u64)
 }
 
-/// `[chat]`'s pop-ups on the stream: `popups` (`all`, `picked` or `off`),
-/// the `seconds` each stays up and the `hide` words.
+/// `[chat]`'s pop-ups on the stream: `popups` (`all`, `picked` or `off`,
+/// in any case), the `seconds` each stays up and the `hide` words.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Popups {
     pub show: String,
@@ -85,29 +85,33 @@ pub struct Popups {
 }
 
 impl Popups {
-    /// From `config.toml`: all, 8 seconds and no words where it's left out
-    /// or isn't one of those.
+    /// From `config.toml`: all, 8 seconds and no words where it's left
+    /// out. A `popups` that isn't all, picked or off is off: a typo never
+    /// puts every message on the stream. A lone `hide` string is one word.
     pub fn of(c: &store::Config) -> Popups {
         let chat = c.rest.get("chat");
         let get = |k: &str| chat.and_then(|t| t.get(k));
-        let show = get("popups")
-            .and_then(|v| v.as_str())
-            .filter(|s| ["picked", "off"].contains(s))
-            .unwrap_or("all");
+        let show = match get("popups").map(|v| v.as_str().map(str::to_lowercase)) {
+            None => "all".to_string(),
+            Some(Some(s)) if ["all", "picked", "off"].contains(&s.as_str()) => s,
+            Some(_) => "off".to_string(),
+        };
         let seconds = get("seconds")
             .and_then(|v| v.as_float().or(v.as_integer().map(|i| i as f64)))
             .filter(|s| *s > 0.0)
             .unwrap_or(8.0);
         let hide = get("hide")
-            .and_then(|v| v.as_array())
+            .map(|v| match v {
+                toml::Value::Array(a) => a.iter().filter_map(|w| w.as_str()).collect(),
+                v => v.as_str().into_iter().collect::<Vec<_>>(),
+            })
             .into_iter()
             .flatten()
-            .filter_map(|w| w.as_str())
             .map(fold)
             .filter(|w| !w.is_empty())
             .collect();
         Popups {
-            show: show.into(),
+            show,
             seconds,
             hide,
         }
@@ -126,13 +130,33 @@ impl Popups {
 }
 
 /// Text as hide words are matched: lowercase, each run of spaces one
-/// space, without the invisible joiners and spaces, and Bangla's ড়, ঢ়
-/// and য় as a letter and a dot, since a keyboard may type them either way.
+/// space, without anything drawn as nothing (Unicode's default ignorable
+/// code points: joiners, direction marks and overrides, variation
+/// selectors, tag characters), and Bangla's ড়, ঢ় and য় as a letter and a
+/// dot and ৎ as ত্, since a keyboard may type them either way.
 fn fold(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         match c {
-            '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ad}' => {}
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}' => {}
+            // ত্ + ZWJ: the ZWJ goes above.
+            '\u{9ce}' => out.push_str("\u{9a4}\u{9cd}"),
             '\u{9dc}' => out.push_str("\u{9a1}\u{9bc}"),
             '\u{9dd}' => out.push_str("\u{9a2}\u{9bc}"),
             '\u{9df}' => out.push_str("\u{9af}\u{9bc}"),
@@ -526,6 +550,9 @@ pub(crate) fn chat_show(a: &Args, _: Via) -> Result<Value> {
     if crate::encoder::running().is_none() {
         return Err("Studio's encoder isn't running, so there's no stream to show it on".into());
     }
+    if crate::encoder::status()["state"] != "live" {
+        return Err("Studio's encoder isn't live, so there's no stream to show it on".into());
+    }
     let id = a.opt("id").filter(|i| !i.is_empty());
     if let Some(id) = &id {
         let text = fs::read_to_string(dir.join(FILE)).unwrap_or_default();
@@ -595,8 +622,32 @@ mod tests {
         assert!(p.hides("s\u{200b}pam", ""));
         let p = Popups::of(&c("[chat]\nhide = [\"ভ\u{9df}\", \"buy now\"]\n"));
         assert!(p.hides("ভ\u{9af}\u{9bc}", "") && p.hides("Buy \n now", ""));
-        // Anything else is the default.
+        // A popups value it doesn't know is off; any other bad value is
+        // the default.
         let p = Popups::of(&c("[chat]\npopups = \"some\"\nseconds = -1\n"));
-        assert_eq!((p.show.as_str(), p.seconds), ("all", 8.0));
+        assert_eq!((p.show.as_str(), p.seconds), ("off", 8.0));
+        assert_eq!(Popups::of(&c("[chat]\npopups = 1\n")).show, "off");
+        assert_eq!(
+            Popups::of(&c("[chat]\npopups = \"Picked\"\n")).show,
+            "picked"
+        );
+        // A lone word.
+        let p = Popups::of(&c("[chat]\nhide = \"Spam\"\n"));
+        assert_eq!(p.hide, ["spam"]);
+        // Marks drawn as nothing don't hide a word: a left-to-right mark, a
+        // right-to-left override drawing "maps" as "spam" (the encoder drops
+        // the override, so it's drawn "maps"), a variation selector, tag
+        // characters.
+        assert!(p.hides("sp\u{200e}am", ""));
+        assert!(p.hides("s\u{200f}p\u{61c}a\u{34f}m", ""));
+        assert!(!p.hides("\u{202e}maps", ""));
+        assert!(p.hides("\u{202e}spam\u{202c}", ""));
+        assert!(p.hides("s\u{fe0f}pa\u{e0041}\u{e007f}m", ""));
+        assert!(p.hides("", "Sp\u{2066}am\u{2069}"));
+        // ৎ typed as ত্ and a joiner.
+        let p = Popups::of(&c("[chat]\nhide = [\"হঠাৎ\"]\n"));
+        assert!(p.hides("হঠাত\u{9cd}\u{200d}", ""));
+        let p = Popups::of(&c("[chat]\nhide = [\"হঠাত\u{9cd}\u{200d}\"]\n"));
+        assert!(p.hides("হঠাৎ", ""));
     }
 }

@@ -1,11 +1,11 @@
 //! `chat_show` tells the encoder which message to put up: refused with no
-//! encoder, an id the stream's chat doesn't have, a message with a hidden
-//! word, or with pop-ups off.
+//! encoder or one that isn't live, an id the stream's chat doesn't have, a
+//! message with a hidden word, or with pop-ups off.
 
 use std::fs;
 
 use serde_json::{Value, json};
-use studio_core::encoder::{take_commands, take_lock};
+use studio_core::encoder::{take_commands, take_lock, write_status};
 use studio_core::{ops, project::Via};
 
 #[test]
@@ -32,6 +32,10 @@ fn chat_show_sends_a_known_message_or_takes_it_down() {
     assert!(e.contains("encoder isn't running"), "{e}");
 
     let _lock = take_lock().unwrap();
+    write_status(json!({"state": "preview"})).unwrap();
+    let e = show(json!({"id": "m1"})).unwrap_err();
+    assert!(e.contains("encoder isn't live"), "{e}");
+    write_status(json!({"state": "live"})).unwrap();
     let e = show(json!({"id": "m2"})).unwrap_err();
     assert!(e.contains("no chat message \"m2\""), "{e}");
     assert!(take_commands().is_empty());

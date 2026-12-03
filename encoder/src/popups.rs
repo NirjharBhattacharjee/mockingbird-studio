@@ -20,6 +20,7 @@ use objc2_foundation::NSData;
 use serde_json::Value;
 use studio_core::chat::{FILE, Popups as Settings};
 use studio_core::platform::{Layout, Source};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::{Block, draw_rgba};
 
@@ -57,11 +58,21 @@ impl Message {
     }
 }
 
-/// `text` as it's drawn: on one line before wrapping, cut at 200 characters.
+/// `text` as it's drawn: on one line before wrapping, cut at 200
+/// characters as they're seen (grapheme clusters), and without the
+/// direction overrides and isolates, so it's drawn in the order the hide
+/// words were looked for in.
 fn cut(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.chars().count() > CUT {
-        true => text.chars().take(CUT - 1).chain(['…']).collect(),
+    let text = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(
+            |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+            "",
+        );
+    match text.graphemes(true).count() > CUT {
+        true => text.graphemes(true).take(CUT - 1).chain(["…"]).collect(),
         false => text,
     }
 }
@@ -229,8 +240,7 @@ impl Drawer {
         let (picks, picked) = mpsc::channel::<Option<String>>();
         let (out, drawn) = mpsc::channel::<Drawn>();
         let (file, layouts) = (folder.join(FILE), layouts.to_vec());
-        let mut at = 0;
-        new_lines(&file, &mut at);
+        let mut at = end_of(&file);
         std::thread::spawn(move || {
             let start = Instant::now();
             let mut popups = Popups::default();
@@ -293,6 +303,29 @@ fn find(path: &Path, id: &str) -> Option<Message> {
         .iter()
         .find(|m| m["id"] == id)
         .and_then(Message::of)
+}
+
+/// Where `chat.jsonl`'s last whole line ends: the messages before it stay
+/// down. Reads the file's tail only, and parses nothing.
+fn end_of(path: &Path) -> u64 {
+    const TAIL: u64 = 64 * 1024;
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let Ok(len) = f.seek(SeekFrom::End(0)) else {
+        return 0;
+    };
+    let from = len.saturating_sub(TAIL);
+    let mut tail = vec![];
+    if f.seek(SeekFrom::Start(from))
+        .and_then(|_| f.read_to_end(&mut tail))
+        .is_err()
+    {
+        return len;
+    }
+    // ponytail: a last line longer than TAIL starts mid-line; what's left
+    // of it doesn't parse and is skipped, which an old message should be.
+    from + tail.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) as u64
 }
 
 /// `chat.jsonl`'s whole lines after byte `at`, which moves past them. A
@@ -415,6 +448,11 @@ mod tests {
         assert!(long.ends_with("ক…"));
         assert_eq!(cut(&"x".repeat(200)), "x".repeat(200));
         assert_eq!(cut("a\n\n\nb"), "a b");
+        // Cut between what's seen as characters, never inside one.
+        let long = cut(&"e\u{301}".repeat(250));
+        assert_eq!(long, format!("{}…", "e\u{301}".repeat(199)));
+        // Drawn in the order it was checked in: "maps", not "spam".
+        assert_eq!(cut("\u{202e}maps\u{202c} \u{2067}x\u{2069}"), "maps x");
         // A hide word past the cut still hides it.
         let m = msg("a", &format!("{}spam", "x".repeat(250)));
         let mut p = Popups::default();
@@ -450,6 +488,8 @@ mod tests {
         let got = new_lines(&path, &mut at);
         assert_eq!(got.len(), 2);
         assert_eq!(at, 22);
+        assert_eq!(end_of(&path), 22);
+        assert_eq!(end_of(&dir.join("none")), 0);
         std::fs::write(&path, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n{\"id\":\"c\"}\n").unwrap();
         assert_eq!(new_lines(&path, &mut at)[0]["id"], "c");
         std::fs::remove_dir_all(dir).unwrap();
