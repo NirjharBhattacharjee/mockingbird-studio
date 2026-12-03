@@ -3,6 +3,11 @@
 //! keeps going after the chat or window that started it, and `job_cancel`
 //! stops it. The video's folder is `videos/<job id>/` in Studio's home.
 //!
+//! Fix notes (`make_notes` fix=yes) is a make job too, on the same folder:
+//! it makes again only the moments the person's notes are on (C5). Its
+//! args name the video it fixes; `make_status` on the video follows the
+//! newest job on it.
+//!
 //! A run is a heavy job: no run starts while a stream is live (the runner
 //! holds it, and `make` refuses), and a stream doesn't start while one runs
 //! ([`crate::live::uploading`]).
@@ -18,11 +23,11 @@ use serde_json::{Value, json};
 use studio_harness::agent::{Agent, Cancel};
 use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
-use studio_harness::redo::{self, Makers};
+use studio_harness::redo::{self, About, Makers};
 use studio_harness::story::{Brief, Length};
 use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
 
-use crate::jobs;
+use crate::jobs::{self, Job, JobState};
 use crate::live;
 use crate::ops::Args;
 use crate::project::{Note, NoteState, Result, Via};
@@ -208,13 +213,31 @@ pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
     Ok(json!({"job": job, "folder": folder}))
 }
 
-/// The `make_status` operation: the job, and the video's step from its log.
+/// The video a fix job fixes; None for a make.
+fn fixes(job: &Job) -> Option<String> {
+    let args: Value = serde_json::from_str(job.args.as_deref()?).ok()?;
+    let id = args["fix"]["video"].as_str()?;
+    jobs::valid_id(id).then(|| id.to_string())
+}
+
+/// The newest job on video `id` among `all`, oldest first: the make that
+/// made it, or a fix of it since.
+fn newest(id: &str, all: &[Job]) -> Option<Job> {
+    all.iter()
+        .rfind(|j| j.kind == KIND && (j.id == id || fixes(j).as_deref() == Some(id)))
+        .cloned()
+}
+
+/// The `make_status` operation: the newest job on the video, and the
+/// video's step from its log. A fix job's id stands for the video it fixes.
 pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
-    let id = a.text("id");
-    let job = jobs::read(&id)?;
+    let asked = a.text("id");
+    let job = jobs::read(&asked)?;
     if job.kind != KIND {
-        return Err(format!("job {id} is a {} job, not a make", job.kind));
+        return Err(format!("job {asked} is a {} job, not a make", job.kind));
     }
+    let id = fixes(&job).unwrap_or(asked);
+    let job = newest(&id, &jobs::list(None)).unwrap_or(job);
     jobs::wake(std::slice::from_ref(&job));
     let folder = video_dir(&id);
     // No log yet: not started.
@@ -229,6 +252,7 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
         frames(&folder.join(ATTEMPTS).join(tries.to_string()))
     };
     Ok(json!({
+        "id": id,
         "job": job,
         "folder": folder,
         "state": state,
@@ -248,17 +272,20 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
 // ponytail: reads every make's log on each call; keep a summary per video
 // if Home's list grows into the hundreds.
 pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
-    let mut makes: Vec<_> = jobs::list(None)
-        .into_iter()
-        // Only ids jobs::read would take become a path.
-        .filter(|j| j.kind == KIND && jobs::valid_id(&j.id))
+    let all = jobs::list(None);
+    jobs::wake(&all);
+    let mut makes: Vec<&Job> = all
+        .iter()
+        // Only ids jobs::read would take become a path. A fix is its
+        // video's, not a video of its own.
+        .filter(|j| j.kind == KIND && jobs::valid_id(&j.id) && fixes(j).is_none())
         .collect();
-    jobs::wake(&makes);
     makes.reverse();
     let videos: Vec<Value> = makes
         .iter()
         .map(|job| {
             let folder = video_dir(&job.id);
+            let now = newest(&job.id, &all);
             let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
             let (state, fix, tries, _) = replay(&entries);
             let attempt = folder.join(ATTEMPTS).join(tries.to_string());
@@ -271,7 +298,7 @@ pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
                 "id": job.id,
                 "line": line,
                 "created": job.created,
-                "job": job.state,
+                "job": now.map_or(job.state, |j| j.state),
                 "state": state,
                 "fix": fix,
                 "video": (state == Some(State::Ready)).then(|| attempt.join(VIDEO)),
@@ -331,13 +358,14 @@ struct Fix {
 }
 
 /// The `make_notes` operation: lists a made video's notes, after adding
-/// one, taking one off or handing them over to be fixed. Fix notes only
-/// records the hand-off; nothing is made again here.
+/// one, taking one off or handing them over to be fixed. Fix notes records
+/// the hand-off with its time, then queues a make job that makes only the
+/// noted moments again; the answer carries that job.
 pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
     let id = a.text("id");
     let job = jobs::read(&id)?;
-    if job.kind != KIND {
-        return Err(format!("job {id} is a {} job, not a make", job.kind));
+    if job.kind != KIND || fixes(&job).is_some() {
+        return Err(format!("job {id} isn't a made video"));
     }
     let path = notes_file(&id);
     let read = || -> Result<Notes> {
@@ -372,6 +400,21 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                 .into(),
         );
     }
+    if fix {
+        if let Some(why) = live::held() {
+            return Err(format!(
+                "no video is made again during a stream or a preview: {why}"
+            ));
+        }
+        if let Some(j) = newest(&id, &jobs::list(None))
+            .filter(|j| matches!(j.state, JobState::Queued | JobState::Running))
+        {
+            return Err(format!(
+                "job {} is still working on this video: wait for it or job_cancel it",
+                j.id
+            ));
+        }
+    }
     let dir = path.parent().unwrap_or(&path);
     std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     store::locked(&path, || {
@@ -387,12 +430,53 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
             if open.is_empty() {
                 return Err("no notes to fix: add one first".into());
             }
-            n.fixes.push(Fix {
+            let fix = Fix {
                 notes: open,
                 at: Timestamp::now(),
                 via,
                 note: words.clone(),
+            };
+            n.fixes.push(fix);
+            store::write_json(&path, &n)?;
+            // Written first, so the job finds its notes; taken back if it
+            // can't be queued, so the notes can be fixed again.
+            let brief = job
+                .args
+                .as_deref()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .map(|a| a["brief"].clone())
+                .unwrap_or_default();
+            let fix = &n.fixes[n.fixes.len() - 1];
+            let args = json!({
+                "brief": brief,
+                "fix": {"video": id, "n": n.fixes.len() - 1},
+                "asked": {"via": fix.via, "at": fix.at, "note": fix.note},
             });
+            let queued = std::env::current_exe()
+                .map_err(|e| format!("can't find this program: {e}"))
+                .and_then(|exe| {
+                    jobs::queue(
+                        KIND,
+                        "harness",
+                        vec![exe.to_string_lossy().into_owned(), "make-run".into()],
+                        None,
+                        None,
+                        Default::default(),
+                        Some(args.to_string()),
+                    )
+                });
+            return match queued {
+                Ok(job) => {
+                    let mut v = with_id(json!(n), &id);
+                    v["job"] = json!(job);
+                    Ok(v)
+                }
+                Err(e) => {
+                    n.fixes.pop();
+                    store::write_json(&path, &n)?;
+                    Err(e)
+                }
+            };
         } else if a.has("remove") {
             let gone = a
                 .number("remove")
@@ -563,10 +647,24 @@ fn run_job() -> Result<PathBuf> {
         .and_then(|a| serde_json::from_str(a).ok())
         .ok_or("the make job has no brief")?;
     let brief = args["brief"].to_string();
-    let mut video = Video::create(&video_dir(&id), brief.as_bytes()).map_err(|e| e.0)?;
-    video
-        .decision("asked for this video", &args["asked"].to_string())
-        .map_err(|e| e.0)?;
+    let asked = args["asked"].to_string();
+    let (mut video, notes) = match fixes(&job) {
+        Some(of) => {
+            let notes = handed(&of, &args["fix"]["n"])?;
+            let mut video = Video::open(&video_dir(&of)).map_err(|e| e.0)?;
+            video
+                .decision("asked to fix the notes", &asked)
+                .map_err(|e| e.0)?;
+            (video, Some(notes))
+        }
+        None => {
+            let mut video = Video::create(&video_dir(&id), brief.as_bytes()).map_err(|e| e.0)?;
+            video
+                .decision("asked for this video", &asked)
+                .map_err(|e| e.0)?;
+            (video, None)
+        }
+    };
     let cancel = Cancel::default();
     // SAFETY: the handler only stores to an atomic.
     unsafe { libc::signal(libc::SIGTERM, term as libc::sighandler_t) };
@@ -577,7 +675,7 @@ fn run_job() -> Result<PathBuf> {
         }
         flag.cancel();
     });
-    let made = makers(&brief, &mut video, &cancel);
+    let made = makers(&brief, &mut video, &cancel, notes.as_deref());
     if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
         let _ = video.cancel();
         return Err("cancelled".into());
@@ -597,9 +695,47 @@ fn run_job() -> Result<PathBuf> {
     }
 }
 
-/// Makes the video with the configured agent and mockingbird. False if it
-/// was cancelled.
-fn makers(brief: &str, video: &mut Video, cancel: &Cancel) -> Result<bool> {
+/// The notes fix `n` of video `id` handed over, from Studio's own notes
+/// file: never from the video's folder, where the agent writes.
+fn handed(id: &str, n: &Value) -> Result<Vec<redo::Note>> {
+    let all: Notes = store::read_json(&notes_file(id))?;
+    let fix = n
+        .as_u64()
+        .and_then(|n| all.fixes.get(n as usize))
+        .ok_or("the fix's notes are gone from Studio's notes")?;
+    fix.notes
+        .iter()
+        .map(|want| {
+            let n = all
+                .notes
+                .iter()
+                .find(|x| x.id == *want)
+                .ok_or(format!("note {want} is gone from Studio's notes"))?;
+            let at =
+                n.at.ok_or(format!("note {want} isn't pinned to a moment"))?;
+            let about = match n.step.as_str() {
+                "sound" => About::Sound,
+                "picture" => About::Picture,
+                other => return Err(format!("note {want} is about {other:?}")),
+            };
+            Ok(redo::Note {
+                about,
+                from: at,
+                to: n.to.unwrap_or(at),
+                text: n.text.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Makes the video with the configured agent and mockingbird, or with
+/// `notes`, makes again only what they're on. False if it was cancelled.
+fn makers(
+    brief: &str,
+    video: &mut Video,
+    cancel: &Cancel,
+    notes: Option<&[redo::Note]>,
+) -> Result<bool> {
     let c = conf()?;
     let brief: Brief = serde_json::from_str(brief).map_err(|e| format!("the brief: {e}"))?;
     let (width, height) = size(&brief.layout)?;
@@ -626,7 +762,11 @@ fn makers(brief: &str, video: &mut Video, cancel: &Cancel) -> Result<bool> {
         asked: &asked,
         fps: FPS,
     };
-    let made = redo::whole(&mut k, video, cancel).map_err(|e| e.0)?;
+    let made = match notes {
+        Some(notes) => redo::notes(&mut k, video, cancel, notes),
+        None => redo::whole(&mut k, video, cancel),
+    }
+    .map_err(|e| e.0)?;
     Ok(made.is_some())
 }
 

@@ -158,6 +158,14 @@ impl NewVideo {
             {
                 return;
             }
+            // Fix notes started a job on this video: follow it here.
+            if let Ok(v) = &result
+                && v.get("job").is_some()
+            {
+                self.status = None;
+                self.status_failed = None;
+                self.asked = None;
+            }
             return self.watch.take(to, result);
         }
         if matches!(to, "make" | "look_on") {
@@ -181,8 +189,14 @@ impl NewVideo {
                     .find(|j| {
                         j["kind"] == "make" && (j["state"] == "running" || j["state"] == "queued")
                     })
-                    .and_then(|j| j["id"].as_str())
-                    .map(str::to_string);
+                    // A fix follows the video it fixes.
+                    .and_then(|j| {
+                        let args = j["args"]
+                            .as_str()
+                            .and_then(|a| serde_json::from_str::<Value>(a).ok());
+                        let of = args.and_then(|a| a["fix"]["video"].as_str().map(str::to_string));
+                        of.or_else(|| j["id"].as_str().map(str::to_string))
+                    });
             }
             ("jobs", _) => {}
             ("make", Ok(v)) => {
@@ -193,7 +207,9 @@ impl NewVideo {
             ("status", r) => {
                 self.asking = false;
                 match r {
-                    Ok(v) if v["job"]["id"].as_str() != self.job.as_deref() => {}
+                    // The video's id: its newest job may be a fix of it.
+                    Ok(v)
+                        if v["id"].as_str().or(v["job"]["id"].as_str()) != self.job.as_deref() => {}
                     Ok(v) => {
                         self.status = Some(v);
                         self.status_failed = None;
@@ -215,6 +231,8 @@ impl NewVideo {
             return Phase::Running;
         };
         match (s["state"].as_str(), s["job"]["state"].as_str()) {
+            // A fix queued on a ready video: running, not ready yet.
+            (_, Some("queued" | "running")) => Phase::Running,
             (Some("ready"), _) | (_, Some("done")) => Phase::Ready,
             (Some("failed"), _) | (_, Some("failed")) => Phase::Failed(
                 s["fix"]

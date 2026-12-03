@@ -219,10 +219,20 @@ fn no_make_starts_while_live() {
             "live",
         ],
     );
+    made(&home, "a1", "ready");
+    let note = ["make-notes", "--id", "a1", "--text", "Too loud"];
+    ok(
+        &home,
+        &[&note[..], &["--about", "sound", "--at", "1"]].concat(),
+    );
     ok(&home, &["stream-start", "--project", d]);
     let e = err(&home, &["make", &rec(&home), "Why the build broke"]);
     assert!(e.contains("no video is made during a stream"), "{e}");
-    assert!(!home.join("videos").exists());
+    assert_eq!(fs::read_dir(home.join("videos")).unwrap().count(), 1);
+    // Nor is one made again from its notes.
+    let e = err(&home, &["make-notes", "--id", "a1", "--fix", "yes"]);
+    assert!(e.contains("no video is made again during a stream"), "{e}");
+    assert_eq!(ok(&home, &["make-notes", "--id", "a1"])["fixes"], json!([]));
 }
 
 #[test]
@@ -251,7 +261,7 @@ fn made(home: &Path, id: &str, state: &str) {
     fs::write(
         job.join("job.toml"),
         format!(
-            "id = {id:?}\nkind = \"make\"\ntool = \"harness\"\ncommand = [\"x\"]\nstate = \"done\"\ncreated = \"2026-12-04T10:00:00Z\"\n"
+            "id = {id:?}\nkind = \"make\"\ntool = \"harness\"\ncommand = [\"x\"]\nstate = \"done\"\ncreated = \"2026-12-01T10:00:00Z\"\n"
         ),
     )
     .unwrap();
@@ -361,6 +371,23 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
             .parse::<jiff::Timestamp>()
             .is_ok()
     );
+    // The hand-off starts a make job on a1 that makes only the notes again.
+    let job = &v["job"];
+    assert_eq!(job["kind"], "make");
+    let args: Value = serde_json::from_str(job["args"].as_str().unwrap()).unwrap();
+    assert_eq!(args["fix"], json!({"video": "a1", "n": 0}));
+    assert_eq!(args["asked"]["note"], "fix the music note");
+    // make_status on the video follows it. This a1 has no plan, so the fix
+    // fails before changing anything, and the video stays made.
+    let s = wait(&home, "a1", |s| s["job"]["state"] == "failed");
+    assert_eq!((&s["id"], &s["job"]["id"]), (&json!("a1"), &job["id"]));
+    assert_eq!(s["state"], "ready");
+    let fix_id = job["id"].as_str().unwrap();
+    assert_eq!(ok(&home, &["make-status", "--id", fix_id])["id"], "a1");
+    let list = ok(&home, &["make-list"]).to_string();
+    assert!(!list.contains(&format!("\"id\":\"{fix_id}\"")), "{list}");
+    let e = err(&home, &["make-notes", "--id", fix_id]);
+    assert!(e.contains("isn't a made video"), "{e}");
     let e = err(&home, &["make-notes", "--id", "a1", "--remove", "1"]);
     assert!(e.contains("handed over"), "{e}");
     let e = err(&home, &["make-notes", "--id", "a1", "--fix", "yes"]);

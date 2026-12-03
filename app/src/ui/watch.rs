@@ -2,8 +2,8 @@
 //! moments, each about its sound or its picture, and Fix notes. Every change
 //! goes through `make_notes`, as over MCP and the command line. The notes are
 //! kept outside the video's folder, and each is saved as it's added, so
-//! closing the window loses none. Fix notes only records the hand-off: making
-//! the video again from the notes comes later.
+//! closing the window loses none. Fix notes hands them over and starts a job
+//! that makes only the noted moments again (C5); Making follows it.
 
 use std::path::Path;
 
@@ -240,7 +240,7 @@ impl Watch {
                 .map_or(String::new(), |t| format!(" {} ago", since(t.as_second())));
             ui.label(
                 RichText::new(format!(
-                    "Handed over{ago}. Studio doesn't make the changes yet: that comes in a later version."
+                    "Handed over{ago}. Only the noted moments were made again; the rest was measured against the video before and is unchanged."
                 ))
                 .color(theme::DIM),
             );

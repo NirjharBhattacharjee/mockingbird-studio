@@ -65,6 +65,13 @@ pub struct Limits {
     /// stretches of half a second and longer. Provisional, measure on real
     /// videos.
     pub blank_seconds: f64,
+    /// The least a frame outside the notes may look like the same frame
+    /// before a fix, as SSIM in percent: re-encoding moves it a little, a
+    /// changed picture a lot. Provisional, measure on real videos.
+    pub same_picture: f64,
+    /// The most the loudness or true peak of a stretch outside the notes may
+    /// move in a fix, in dB. Provisional, measure on real videos.
+    pub same_sound: f64,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -80,6 +87,8 @@ pub const LIMITS: Limits = Limits {
     sound_floor: -50.0,
     words_heard: 0.8,
     blank_seconds: 0.0,
+    same_picture: 98.0,
+    same_sound: 0.5,
 };
 
 /// One check's result: whether it passed, what was measured and the limit
@@ -195,6 +204,12 @@ pub trait Meter {
     fn words(&mut self, path: &Path, from: f64, to: f64) -> Result<Vec<Word>, String>;
     /// The black and frozen stretches of a video.
     fn blanks(&mut self, path: &Path) -> Result<Vec<Blank>, String>;
+    /// How alike the frames of `a` and `b` are from `from` to `to` seconds:
+    /// the lowest SSIM of any frame, in percent.
+    fn alike(&mut self, a: &Path, b: &Path, from: f64, to: f64) -> Result<f64, String> {
+        let _ = (a, b, from, to);
+        Err("this meter can't compare frames".into())
+    }
 }
 
 /// What the sound map plans, as far as the checks need it: the times the
@@ -610,6 +625,54 @@ pub fn script_numbers(script: &str, transcript: &str, brief: &str) -> Outcome {
     )
 }
 
+/// Whether each stretch of `after` looks and sounds as it did in `before`:
+/// the frames by SSIM, the sound by its loudness and true peak. A fix
+/// changes only the noted moments; these are the rest.
+pub fn unchanged(
+    m: &mut dyn Meter,
+    before: &Path,
+    after: &Path,
+    stretches: &[(f64, f64)],
+    l: &Limits,
+) -> Vec<Outcome> {
+    let mut out = vec![];
+    for &(from, to) in stretches {
+        let at = format!("from {from:.2} to {to:.2} s");
+        out.push(match m.alike(before, after, from, to) {
+            Ok(alike) => Outcome::new(
+                "unchanged picture",
+                alike >= l.same_picture,
+                alike,
+                l.same_picture,
+                at.clone(),
+            ),
+            Err(e) => Outcome::unmeasured("unchanged picture", format!("{at}: {e}")),
+        });
+        let span = Some((from, to));
+        out.push(match (m.sound(before, span), m.sound(after, span)) {
+            (Ok(a), Ok(b)) => {
+                let lufs = match (a.lufs, b.lufs) {
+                    (Some(x), Some(y)) => (x - y).abs(),
+                    (None, None) => 0.0,
+                    _ => f64::INFINITY,
+                };
+                let moved = lufs.max((a.true_peak - b.true_peak).abs());
+                Outcome::new(
+                    "unchanged sound",
+                    moved <= l.same_sound,
+                    moved,
+                    l.same_sound,
+                    at,
+                )
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                Outcome::unmeasured("unchanged sound", format!("{at}: {e}"))
+            }
+        });
+    }
+    out
+}
+
 /// mockingbird's tools over MCP, from `mockingbird mcp` on this machine,
 /// and ffmpeg for black and frozen frames.
 pub struct Mockingbird {
@@ -770,6 +833,38 @@ impl Meter for Mockingbird {
         }
         Ok(parse_blanks(&String::from_utf8_lossy(&out.stderr)))
     }
+
+    fn alike(&mut self, a: &Path, b: &Path, from: f64, to: f64) -> Result<f64, String> {
+        let (from, length) = (from.to_string(), (to - from).to_string());
+        let mut cmd = Command::new(&self.ffmpeg);
+        cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
+        for p in [a, b] {
+            let mut input = std::ffi::OsString::from("file:");
+            input.push(p);
+            cmd.args(["-ss", &from, "-t", &length, "-i"]).arg(input);
+        }
+        let out = cmd
+            .args(["-lavfi", "[0:v][1:v]ssim=stats_file=-", "-f", "null", "-"])
+            .output()
+            .map_err(|e| missing(&self.ffmpeg, "ffmpeg", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ffmpeg couldn't compare {} with {}",
+                a.display(),
+                b.display()
+            ));
+        }
+        parse_alike(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| format!("no frames from {from} s to compare"))
+    }
+}
+
+/// The lowest `All:` of ffmpeg's per-frame SSIM lines, in percent.
+fn parse_alike(text: &str) -> Option<f64> {
+    text.lines()
+        .filter_map(|l| after(l, "All:"))
+        .map(|x| x * 100.0)
+        .reduce(f64::min)
 }
 
 /// The number right after `key` in `text`, such as -19.5 after "loudness: ".
@@ -952,6 +1047,30 @@ mod tests {
     }
 
     const MIX: &str = "mix.wav";
+
+    #[test]
+    fn the_rest_is_unchanged_only_when_it_looks_and_sounds_the_same() {
+        let lines = "n:1 Y:0.999 U:0.998 V:0.997 All:0.995000 (23.0)\nn:2 Y:0.9 U:0.9 V:0.9 All:0.971234 (15.4)\n";
+        assert!((parse_alike(lines).unwrap() - 97.1234).abs() < 1e-9);
+        assert_eq!(parse_alike(""), None);
+        // The fake hears -20 LUFS everywhere but where a span says.
+        let mut f = Fake {
+            spans: vec![(5.0, 8.0, -12.0, -10.0)],
+            ..Fake::default()
+        };
+        let all = unchanged(
+            &mut f,
+            Path::new("a.mp4"),
+            Path::new("b.mp4"),
+            &[(0.0, 5.0)],
+            &LIMITS,
+        );
+        let names: Vec<&str> = all.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["unchanged picture", "unchanged sound"]);
+        // This fake can't compare frames, so the picture fails unmeasured.
+        assert!(!all[0].passed && all[0].measured.is_none(), "{all:?}");
+        assert!(all[1].passed && all[1].measured == Some(0.0), "{all:?}");
+    }
 
     #[test]
     fn a_good_mix_passes_every_sound_check() {

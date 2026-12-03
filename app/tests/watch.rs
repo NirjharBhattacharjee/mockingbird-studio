@@ -141,7 +141,7 @@ fn a_note_is_pinned_from_the_keyboard_then_handed_over() {
 
     h.get_by_label("Fix notes").click();
     until(&mut h, "the hand-off", |h| {
-        h.query_all_by_label_contains("doesn't make the changes yet")
+        h.query_all_by_label_contains("Only the noted moments were made again")
             .next()
             .is_some()
     });
@@ -151,6 +151,68 @@ fn a_note_is_pinned_from_the_keyboard_then_handed_over() {
     );
     h.get_by_label("✓ handed over");
     assert!(!shows(&h, "Remove"), "a handed-over note stays");
+}
+
+/// 0: w5 ready with a note; 1: Fix notes queued job f5, which is in the
+/// sound step; 2: f5 made w5 again.
+static STAGE: Mutex<u8> = Mutex::new(0);
+static STATUS_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn fixing(name: &str, args: &Value) -> Result<Value, String> {
+    let stage = *STAGE.lock().unwrap();
+    let fix = json!({
+        "id": "f5", "kind": "make", "state": if stage == 2 { "done" } else { "running" },
+        "created": "2026-12-04T10:05:00Z", "started": "2026-12-04T10:05:00Z",
+        "args": r#"{"brief":{"line":"A tip on cutting pauses"},"fix":{"video":"w5","n":0}}"#,
+    });
+    match name {
+        "make_notes" => {
+            let mut v = json!({"id": "w5", "notes": [{"id": 1, "step": "sound", "at": 3.0,
+                "text": "Music too loud", "created": "2026-12-04T10:03:00Z", "round": 1,
+                "state": "open"}], "fixes": []});
+            if args["fix"] == "yes" || stage > 0 {
+                v["fixes"] = json!([{"notes": [1], "at": "2026-12-04T10:05:00Z", "via": "window"}]);
+            }
+            if args["fix"] == "yes" {
+                *STAGE.lock().unwrap() = 1;
+                v["job"] = fix;
+            }
+            Ok(v)
+        }
+        "make_status" if stage > 0 => {
+            STATUS_IDS
+                .lock()
+                .unwrap()
+                .push(args["id"].as_str().unwrap().into());
+            let mut s = json!({"id": "w5", "job": fix, "folder": "/home/videos/w5",
+                "state": "sound", "tries": 2, "frames": [], "recent": []});
+            if stage == 2 {
+                s["state"] = json!("ready");
+                s["video"] = json!("/home/videos/w5/attempts/3/video.mp4");
+            }
+            Ok(s)
+        }
+        _ => base("w5", name),
+    }
+}
+
+#[test]
+fn fix_notes_follows_the_fix_then_shows_the_video_made_again() {
+    let mut h = open(fixing, 1.0);
+    until(&mut h, "the note", |h| shows(h, "Music too loud"));
+    h.get_by_label("Fix notes").click();
+    until(&mut h, "the fix being made", |h| {
+        shows(h, "Making your video") && shows(h, "Cancel")
+    });
+    // Followed by the video's id, whichever job is on it.
+    assert!(STATUS_IDS.lock().unwrap().iter().all(|id| id == "w5"));
+    *STAGE.lock().unwrap() = 2;
+    until(&mut h, "the video made again", |h| {
+        shows(h, "Your video is ready")
+            && h.query_all_by_label_contains("Only the noted moments were made again")
+                .next()
+                .is_some()
+    });
 }
 
 fn unreadable(name: &str, _: &Value) -> Result<Value, String> {
@@ -251,4 +313,15 @@ fn snapshots_watch() {
     until(&mut h, "loading", |h| shows(h, "Reading the notes…"));
     snap(&mut h, "loading");
     *SLOW.lock().unwrap() = false;
+    // Fix notes: the fix being made, then the video made again. Shares
+    // STAGE with the fix test, so run this test alone.
+    *STAGE.lock().unwrap() = 0;
+    let mut h = open(fixing, 2.0);
+    until(&mut h, "the note", |h| shows(h, "Music too loud"));
+    h.get_by_label("Fix notes").click_accesskit();
+    until(&mut h, "the fix", |h| shows(h, "Cancel"));
+    snap(&mut h, "fixing");
+    *STAGE.lock().unwrap() = 2;
+    until(&mut h, "made again", |h| shows(h, "Your video is ready"));
+    snap(&mut h, "made-again");
 }
