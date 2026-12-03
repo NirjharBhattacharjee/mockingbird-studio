@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{Button, Frame, Id, Modal, RichText, ScrollArea, Stroke, Ui};
+use eframe::egui::{Button, Id, Modal, RichText, ScrollArea, Stroke, Ui};
 use serde_json::{Value, json};
 use studio_core::jobs::{Job, JobState};
 
@@ -130,11 +130,8 @@ impl Activity {
         if !self.held {
             return;
         }
-        Frame::new()
-            .fill(theme::RAISED)
+        theme::inset()
             .stroke(Stroke::new(1.0, theme::LIVE))
-            .corner_radius(8)
-            .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Heavy jobs wait until the stream ends.").strong());
@@ -193,25 +190,20 @@ impl Activity {
             return;
         };
         ui.label(RichText::new(format!("Log · {id}")).text_style(theme::section()));
-        Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt(id)
-                    .stick_to_bottom(true)
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        let text = if log.is_empty() {
-                            "No output yet."
-                        } else {
-                            log
-                        };
-                        ui.label(RichText::new(text).monospace());
-                    });
-            });
+        theme::card().show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt(id)
+                .stick_to_bottom(true)
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let text = if log.is_empty() {
+                        "No output yet."
+                    } else {
+                        log
+                    };
+                    ui.label(RichText::new(text).monospace());
+                });
+        });
     }
 
     fn sheet(&mut self, ui: &mut Ui, send: &mut dyn FnMut(&str, Value, &'static str)) {

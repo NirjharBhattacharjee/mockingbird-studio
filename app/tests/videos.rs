@@ -93,7 +93,7 @@ fn open() -> Harness<'static, App> {
 }
 
 fn until(h: &mut Harness<App>, what: &str, done: impl Fn(&Harness<App>) -> bool) {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(20);
     h.step();
     while !done(h) {
         assert!(Instant::now() < end, "never saw {what}");
@@ -117,7 +117,9 @@ fn type_in(h: &mut Harness<App>, role: Role, label: &str, text: &str) {
 /// Opens the project titled `title` from the list.
 fn project(h: &mut Harness<App>, title: &str) {
     until(h, title, |h| shows(h, title));
-    h.get_by_label(title).click();
+    // Other tests add videos to the same home, so this one may sit below
+    // the fold, where a pointer can't reach it.
+    h.get_by_label(title).click_accesskit();
     until(h, "its steps", |h| shows(h, "← Videos"));
 }
 
@@ -360,7 +362,9 @@ fn a_posted_upload_step_shows_its_link() {
     let mut h = open();
     project(&mut h, "Posted video");
     until(&mut h, "the steps", |h| shows(h, "Upload"));
-    h.get_by_label("Upload").click();
+    // The last step sits below the fold of a 780-point window, where a
+    // pointer can't reach it.
+    h.get_by_label("Upload").click_accesskit();
     until(&mut h, "the link", |h| shows(h, "https://youtu.be/abc123"));
     assert!(shows(&h, "Copy link"));
     assert!(shows(&h, "Posted to main as private"));

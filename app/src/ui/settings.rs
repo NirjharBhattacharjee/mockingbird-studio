@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Color32, ComboBox, Context, Frame, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{Color32, ComboBox, Context, RichText, ScrollArea, TextEdit, Ui};
 use serde_json::{Map, Value, json};
 
 use super::backend::{self, Backend, page};
@@ -314,17 +314,12 @@ pub fn pick_folder(b: &Backend) {
 }
 
 pub fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(theme::PANEL)
-        .stroke((1.0, theme::BORDER))
-        .corner_radius(8)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).text_style(theme::section()));
-            ui.add_space(8.0);
-            add(ui);
-        });
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).text_style(theme::section()));
+        ui.add_space(8.0);
+        add(ui);
+    });
     ui.add_space(16.0);
 }
 
@@ -375,7 +370,7 @@ fn stream(s: &mut State, b: &Backend, ui: &mut Ui) {
         for (i, (_, label)) in KEYS.iter().enumerate() {
             ui.horizontal(|ui| {
                 field(ui, label, &mut f.keys[i], 200.0);
-                ui.label(RichText::new(chip(&f.keys[i])).color(theme::ACCENT));
+                ui.label(RichText::new(chip(&f.keys[i])).color(theme::ACCENT_TEXT));
             });
         }
         ui.label(
@@ -629,10 +624,7 @@ fn ideas(s: &mut State, b: &Backend, ui: &mut Ui) {
 
 fn niche(s: &mut State, b: &Backend, ui: &mut Ui, n: &Value) {
     let (id, name) = (text(&n["id"]), text(&n["name"]));
-    Frame::new()
-        .fill(theme::RAISED)
-        .corner_radius(8)
-        .inner_margin(12)
+    theme::inset()
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(&name).text_style(theme::section()));

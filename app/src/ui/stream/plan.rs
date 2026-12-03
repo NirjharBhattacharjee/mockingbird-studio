@@ -1,9 +1,7 @@
 //! ① Plan: the stream's title and its sections, each with its points,
 //! saved as they're typed (ENCODER.md, "1. Plan").
 
-use eframe::egui::{
-    Align, Button, Context, Frame, Id, Label, Layout, RichText, Sense, TextEdit, Ui,
-};
+use eframe::egui::{Align, Button, Context, Id, Label, Layout, RichText, Sense, TextEdit, Ui};
 use serde_json::{Value, json};
 
 use super::super::backend::Backend;
@@ -200,11 +198,9 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         } else {
             theme::BORDER
         };
-        Frame::new()
-            .fill(theme::PANEL)
+        theme::card()
             .stroke((1.0, stroke))
-            .corner_radius(6)
-            .inner_margin(8)
+            .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -378,34 +374,29 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
 /// the minutes spent of those planned, and its points, one line each.
 fn card(ui: &mut Ui, item: &Item) {
     ui.label(RichText::new("The card, as you'll see it").color(theme::DIM));
-    Frame::new()
-        .fill(theme::RAISED)
-        .stroke((1.0, theme::BORDER))
-        .corner_radius(8)
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width(260.0);
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    let title = item.title.trim();
-                    let of = item.minutes().map_or(String::new(), |m| format!("0/{m}"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(of).color(theme::DIM));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(Label::new(RichText::new(title).strong()).truncate());
-                        });
+    theme::inset().stroke((1.0, theme::BORDER)).show(ui, |ui| {
+        ui.set_width(260.0);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let title = item.title.trim();
+                let of = item.minutes().map_or(String::new(), |m| format!("0/{m}"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(of).color(theme::DIM));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(RichText::new(title).strong()).truncate());
                     });
                 });
-                for p in item
-                    .points
-                    .iter()
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
-                {
-                    ui.add(Label::new(format!("• {p}")).truncate());
-                }
             });
+            for p in item
+                .points
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+            {
+                ui.add(Label::new(format!("• {p}")).truncate());
+            }
         });
+    });
 }
 
 #[cfg(test)]

@@ -323,7 +323,7 @@ pub(super) fn plan(polls: &mut Polls, section: Option<u64>, ui: &mut Ui) -> bool
         }
         ui.horizontal(|ui| {
             ui.add_space(64.0);
-            let l = ui.label(RichText::new("▣ Poll").color(theme::ACCENT));
+            let l = ui.label(RichText::new("▣ Poll").color(theme::ACCENT_TEXT));
             let q = ui
                 .add(
                     TextEdit::singleline(&mut d.question)
