@@ -50,7 +50,8 @@ const EPS: f64 = 0.01;
 /// Words that say nothing about a shot. A reason made only of these, such as
 /// "Looks good" or "The shot is fine", is refused.
 // ponytail: a word list; a vague reason using a word not in it gets through.
-const VAGUE: [&str; 33] = [
+const VAGUE: [&str; 34] = [
+    "at",
     "the",
     "a",
     "it",
@@ -89,7 +90,7 @@ const VAGUE: [&str; 33] = [
 fn vague(reason: &str) -> bool {
     reason
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+        .filter(|w| !w.is_empty() && *w != "s" && w.parse::<f64>().is_err())
         .all(|w| VAGUE.contains(&w.to_lowercase().as_str()))
 }
 
@@ -263,7 +264,9 @@ pub struct Trial {
 // reason counts as found; match the reason to the fault if trials show that.
 pub fn score(planted: &[Planted], verdict: &Verdict) -> Trial {
     let failed: Vec<&Judged> = verdict.shots.iter().filter(|j| !j.passed).collect();
-    let within = |p: &Planted, j: &Judged| j.from <= p.at && p.at < j.to;
+    // Shots end where the next starts; the last one's end is its own.
+    let end = verdict.shots.last().map_or(0.0, |j| j.to);
+    let within = |p: &Planted, j: &Judged| j.from <= p.at && (p.at < j.to || p.at == end);
     let (found, missed) = planted
         .iter()
         .cloned()
@@ -401,6 +404,11 @@ mod tests {
                 with(2, "reason", json!("The shot is fine")),
                 "says nothing",
             ),
+            (
+                "timed",
+                with(2, "reason", json!("Looks good at 2.4 s")),
+                "says nothing",
+            ),
             ("extra", with(0, "score", json!(9)), "unknown field `score`"),
         ];
         for (name, reply, why) in cases {
@@ -451,5 +459,11 @@ mod tests {
         assert_eq!(recorded["missed"][1]["fault"], "music_drowns_word");
         // Nothing planted: every failed shot is a false alarm.
         assert_eq!(score(&[], &verdict).false_alarms.len(), 2);
+        // The video's last moment is in its last shot.
+        let last = [Planted {
+            fault: Fault::WrongSize,
+            at: 23.0,
+        }];
+        assert_eq!(score(&last, &verdict).found, last);
     }
 }
