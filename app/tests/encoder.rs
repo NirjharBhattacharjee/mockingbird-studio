@@ -91,6 +91,19 @@ fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) -> Duration 
     began.elapsed()
 }
 
+/// Waits for the prep job `stream_end` queued to end, and answers it. Its
+/// runner is a detached process writing into `home` (`runner.lock`, the
+/// job's files, the cuts) until then, so a test that removes `home` sooner
+/// races it (issue #230). Idle, the runner writes nothing more.
+fn prep_ended(home: &Path, end: &Value, secs: u64) -> Value {
+    let id = end["prep"]["id"].as_str().expect("stream_end queued prep");
+    let job = || cli(home, &["job", "--id", id]).unwrap();
+    wait_for("the prep job", secs, || {
+        !matches!(job()["state"].as_str(), Some("queued" | "running"))
+    });
+    job()
+}
+
 fn alive(pid: u64) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -1221,12 +1234,7 @@ fn a_restarted_encoder_gives_cuts_from_both_files() {
     std::thread::sleep(Duration::from_secs(3));
     let v = cli(&home, &["stream-end", "--project", &d]).unwrap();
     assert!(Path::new(&d).join("recording-2.mov").is_file(), "{v}");
-    let id = v["prep"]["id"].as_str().unwrap().to_string();
-    wait_for("the prep job", 600, || {
-        let j = cli(&home, &["job", "--id", &id]).unwrap();
-        !matches!(j["state"].as_str(), Some("queued" | "running"))
-    });
-    let j = cli(&home, &["job", "--id", &id]).unwrap();
+    let j = prep_ended(&home, &v, 600);
     assert_eq!(j["state"], "done", "{j}");
     let cuts = Path::new(&d).join("cuts");
     for (n, cut) in [("01", true), ("02", true), ("03", false), ("04", true)] {
@@ -1262,12 +1270,7 @@ fn the_test_source_through_three_marks_to_three_cuts() {
     let v = cli(&home, &["stream-end", "--project", &d]).unwrap();
     let file = Path::new(&d).join("recording.mov");
     assert_eq!(v["live"]["recording"], json!(file), "{v}");
-    let id = v["prep"]["id"].as_str().unwrap().to_string();
-    wait_for("the prep job", 600, || {
-        let j = cli(&home, &["job", "--id", &id]).unwrap();
-        !matches!(j["state"].as_str(), Some("queued" | "running"))
-    });
-    let j = cli(&home, &["job", "--id", &id]).unwrap();
+    let j = prep_ended(&home, &v, 600);
     assert_eq!(j["state"], "done", "{j}");
     let cuts = Path::new(&d).join("cuts");
     for n in ["01", "02", "03"] {
@@ -1370,6 +1373,7 @@ fn chat_asks_google_nothing_without_a_youtube_output() {
         assert_eq!(v["encoder"]["chat"]["state"], state, "{name}: {v}");
         let paths = fake.lock().unwrap().paths.clone();
         assert!(paths.is_empty(), "{name} asked Google: {paths:?}");
+        prep_ended(&home, &v, 60);
         fs::remove_dir_all(&home).unwrap();
     }
 }
