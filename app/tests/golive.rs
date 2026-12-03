@@ -800,6 +800,12 @@ fn an_encoder_live_just_after_the_wait_is_kept() {
                 .any(|e| e.file_name().to_string_lossy().ends_with(name))
         })
     };
+    // In its preview before the restart looks: until it has said so, it's an
+    // encoder still starting, which a restart leaves alone.
+    let preview = json!({
+        "state": "preview", "pid": std::process::id(), "updated": jiff::Timestamp::now(),
+    });
+    fs::write(dir.join("status.json"), preview.to_string()).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|t| {
         t.spawn(|| {
