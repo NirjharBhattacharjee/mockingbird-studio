@@ -351,18 +351,25 @@ impl Video {
             to,
             State::Shots | State::Making | State::Checking | State::Ready
         ) {
-            let Some(passed) = &self.mix_passed else {
-                return Err(Error(format!(
-                    "No shot is planned or drawn before the mix passes its checks. Check {MIX} and log a passed check first."
-                )));
-            };
-            if *passed != self.mix_stamp()? {
-                return Err(Error(format!(
-                    "{MIX} or {SOUND} changed after the mix passed its checks. Check {MIX} again first."
-                )));
-            }
+            self.mix_ok()?;
         }
         self.log(Event::State { to, fix: None })
+    }
+
+    /// Refuses unless the mix passed its checks, and neither it nor the
+    /// sound map has changed since.
+    pub fn mix_ok(&self) -> Result<()> {
+        let Some(passed) = &self.mix_passed else {
+            return Err(Error(format!(
+                "No shot is planned or drawn before the mix passes its checks. Check {MIX} and log a passed check first."
+            )));
+        };
+        if *passed != self.mix_stamp()? {
+            return Err(Error(format!(
+                "{MIX} or {SOUND} changed after the mix passed its checks. Check {MIX} again first."
+            )));
+        }
+        Ok(())
     }
 
     /// Fails the video, saying what to do about it.
@@ -597,7 +604,7 @@ pub fn read_log(path: &Path) -> Result<(Vec<Entry>, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn folder(test: &str) -> PathBuf {
@@ -609,7 +616,7 @@ mod tests {
         dir
     }
 
-    fn check_mix(v: &mut Video, passed: bool) {
+    pub(crate) fn check_mix(v: &mut Video, passed: bool) {
         let results: Vec<Outcome> = SOUND_CHECKS
             .iter()
             .map(|n| Outcome {

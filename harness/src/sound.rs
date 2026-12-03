@@ -768,8 +768,6 @@ pub(crate) mod tests {
         // A cut where two pieces are joined with no breath.
         let mut edge = map();
         edge["voice"][0]["at"] = json!(0.0);
-        edge["voice"][2]["breath"] = json!(0.0);
-        edge["length"] = json!(21.4);
         edge["voice"][1]["at"] = json!(4.0);
         edge["voice"][0]["breath"] = json!(0.0);
         edge["voice"][1]["breath"] = json!(0.0);

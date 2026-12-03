@@ -939,13 +939,13 @@ pub(crate) mod tests {
             // Replies with reply.txt from the video's folder, as a step's
             // agent would with its result.
             "reply" => {
-                // A CLI that honours --tools.
+                // A CLI that honours --tools. Every step gives `status`.
                 let files = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
                 let mut tools: Vec<&str> = files.split(',').collect();
-                tools.push("mcp__mockingbird__transcribe");
+                tools.push("mcp__mockingbird__status");
                 init(&tools);
                 say(json!({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "name": "mcp__mockingbird__transcribe", "input": {}}]}}));
+                    {"type": "tool_use", "name": "mcp__mockingbird__status", "input": {}}]}}));
                 let reply = fs::read_to_string("reply.txt").unwrap();
                 say(json!({"type": "result", "is_error": false, "result": reply,
                     "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}));
