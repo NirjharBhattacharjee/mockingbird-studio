@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::ops::Args;
 use crate::project::{Project, Result, Via};
@@ -129,15 +130,16 @@ impl Popups {
     }
 }
 
-/// Text as hide words are matched: lowercase, each run of spaces one
-/// space, without anything drawn as nothing (Unicode's default ignorable
-/// code points: joiners, direction marks and overrides, variation
-/// selectors, tag characters), and Bangla's ড়, ঢ় and য় as a letter and a
-/// dot and ৎ as ত্, since a keyboard may type them either way.
+/// Text as hide words are matched: without anything drawn as nothing
+/// (Unicode's default ignorable code points: joiners, direction marks and
+/// overrides, variation selectors, tag characters), in NFKC (fullwidth and
+/// mathematical letters as plain ones, and Bangla's ড়, ঢ় and য় as a letter
+/// and a dot), lowercase, each run of spaces one space, and ৎ as ত্, since a
+/// keyboard may type it either way.
 fn fold(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        match c {
+    let drawn = text.chars().filter(|c| {
+        !matches!(
+            c,
             '\u{ad}'
             | '\u{34f}'
             | '\u{61c}'
@@ -154,12 +156,14 @@ fn fold(text: &str) -> String {
             | '\u{fff0}'..='\u{fff8}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}' => {}
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+    });
+    let mut out = String::new();
+    for c in drawn.nfkc() {
+        match c {
             // ত্ + ZWJ: the ZWJ goes above.
             '\u{9ce}' => out.push_str("\u{9a4}\u{9cd}"),
-            '\u{9dc}' => out.push_str("\u{9a1}\u{9bc}"),
-            '\u{9dd}' => out.push_str("\u{9a2}\u{9bc}"),
-            '\u{9df}' => out.push_str("\u{9af}\u{9bc}"),
             c => out.extend(c.to_lowercase()),
         }
     }
@@ -602,6 +606,23 @@ mod tests {
         assert!(began.elapsed() < FINISH * 2, "{:?}", began.elapsed());
         assert_eq!(v["state"], "stopped", "{v}");
         assert_eq!(v["count"], 3, "{v}");
+    }
+
+    #[test]
+    fn hide_words_catch_fullwidth_and_mathematical_letters() {
+        let c = |t: &str| toml::from_str::<store::Config>(t).unwrap();
+        let p = Popups::of(&c("[chat]\nhide = [\"spam\"]\n"));
+        // Fullwidth, mathematical bold, mathematical script.
+        for s in ["ｓｐａｍ", "ＳＰＡＭ", "𝐬𝐩𝐚𝐦", "𝓈𝓅𝒶𝓂", "𝒮𝒫𝒜ℳ"]
+        {
+            assert!(p.hides(s, ""), "text {s}");
+            assert!(p.hides("", s), "author {s}");
+        }
+        // The hide word is folded the same way.
+        let p = Popups::of(&c("[chat]\nhide = [\"ＳＰ𝐀𝐌\"]\n"));
+        assert_eq!(p.hide, ["spam"]);
+        // Look-alikes from another script are other letters.
+        assert!(!p.hides("ѕрам", ""));
     }
 
     #[test]

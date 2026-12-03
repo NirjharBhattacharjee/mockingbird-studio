@@ -680,7 +680,9 @@ by default), text cut at 200 characters. `[chat] popups` is `all` (the
 default), `picked` (only messages the streamer pressed Show on) or `off`.
 `[chat] hide` is a list of words. A message that has one anywhere in its
 text or its author's name, in any case, is stored and never shown on the
-stream, even when picked by hand. Links are drawn as text and never opened.
+stream, even when picked by hand. Hide words match letters, fullwidth and
+mathematical ones included, not look-alikes: Cyrillic "ѕрам" isn't "spam".
+Links are drawn as text and never opened.
 
 **It's other people's text.** Chat is written by strangers. The window
 shows it as plain text. `stream_status` gives the agent a count and no
