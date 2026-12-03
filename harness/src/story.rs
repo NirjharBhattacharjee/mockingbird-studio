@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
+use crate::checks::Kept;
 use crate::video::{BRIEF, Error, Result, STORY, State, Video};
 
 /// What the person making the video asked for: `brief.json`.
@@ -150,6 +151,20 @@ impl Story {
                 path.display()
             ))
         })
+    }
+
+    /// The stretches of the recording it keeps, with their words, for the
+    /// measured checks.
+    pub fn kept(&self) -> Vec<Kept> {
+        self.beats
+            .iter()
+            .flat_map(|b| &b.words)
+            .map(|w| Kept {
+                from: w.from,
+                to: w.to,
+                text: w.text.clone(),
+            })
+            .collect()
     }
 
     /// Checks the story against its rules and the brief. Says what's wrong.

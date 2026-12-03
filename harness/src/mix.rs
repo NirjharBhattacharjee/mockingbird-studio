@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::sound::{Effect, SoundMap, Voice};
+use crate::checks::{LIMITS, Meter, Mockingbird, Outcome};
+use crate::sound::{Effect, SoundMap, Voice, name};
 use crate::story::Brief;
 use crate::video::{Error, MIX, Result, State, Video};
 
@@ -63,12 +64,38 @@ const PLACED_WITHIN: f64 = 0.02;
 /// mockingbird's `music` makes at least a second.
 const SHORTEST_BED: f64 = 1.0;
 
+impl Tools for Mockingbird {
+    fn tool(&mut self, name: &str, args: Value) -> std::result::Result<String, String> {
+        Mockingbird::tool(self, name, args)
+    }
+
+    fn ffmpeg(&mut self, args: &[String]) -> std::result::Result<(), String> {
+        let out = std::process::Command::new(&self.ffmpeg)
+            .args(args)
+            .output()
+            .map_err(|e| format!("can't run {}: {e}", self.ffmpeg.display()))?;
+        match out.status.success() {
+            true => Ok(()),
+            false => Err(format!(
+                "ffmpeg failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    }
+}
+
 /// Makes the mix of a video in the sound step from its `sound.json`, with
-/// mockingbird's generators and effects from its plugin folder `plugin`.
-/// On success `mix.wav` and `times.json` are written and the video stays
-/// in the sound step: only the measured checks pass the mix. On an error
-/// nothing is written but `mix-work`.
-pub fn make(tools: &mut dyn Tools, plugin: &Path, video: &mut Video) -> Result<Times> {
+/// mockingbird's generators and effects from its plugin folder `plugin`,
+/// then measures it with `meter`. `mix.wav` and `times.json` are written,
+/// and the mix passes only if every measured sound check passes; the
+/// numbers are logged either way. The video stays in the sound step. On an
+/// error before the mix is written, nothing is written but `mix-work`.
+pub fn make(
+    tools: &mut dyn Tools,
+    meter: &mut dyn Meter,
+    plugin: &Path,
+    video: &mut Video,
+) -> Result<Times> {
     let state = video.state();
     if state != State::Sound {
         return Err(Error(format!(
@@ -208,15 +235,29 @@ pub fn make(tools: &mut dyn Tools, plugin: &Path, video: &mut Video) -> Result<T
     let json = serde_json::to_vec_pretty(&times).expect("times always serialise");
     video.write(TIMES, &json)?;
     video.write(MIX, &bytes)?;
+
+    let results = video.check_mix(meter, &map.planned(), &LIMITS)?;
+    let failed: Vec<String> = results.iter().filter(|o| !o.passed()).map(said).collect();
+    if !failed.is_empty() {
+        return Err(Error(format!(
+            "The mix failed its sound checks: {}. Direct the sound again, or make the mix again.",
+            failed.join("; ")
+        )));
+    }
     Ok(times)
 }
 
-/// mockingbird's file name for a generator or an effect: its lowercase name.
-fn name(v: &impl Serialize) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .expect("a unit variant serialises to its name")
+/// A check's result in a sentence's words: its name, number, limit and
+/// where.
+fn said(o: &Outcome) -> String {
+    let number = |v: Option<f64>| v.map_or("not measured".to_string(), |v| format!("{v:.1}"));
+    format!(
+        "{} {} against {} ({})",
+        o.name(),
+        number(o.measured()),
+        number(o.limit()),
+        o.detail()
+    )
 }
 
 /// ffmpeg's arguments for a black, silent video `seconds` long.
@@ -376,8 +417,87 @@ fn placed_voice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::{Blank, Picture, Sound, Word};
     use crate::sound::tests::{at_sound, done, map};
-    use crate::video::{SOUND, STORY};
+    use crate::video::{Event, LOG, SOUND, STORY, read_log};
+
+    /// A mix that measures clean: -14 LUFS (or `lufs`), the voice 20 dB
+    /// over the music, 4 LU louder in the 0.4 s from each effect, and quiet
+    /// in each silence. It measures only sound.
+    struct Clean {
+        lufs: f64,
+        effects: Vec<f64>,
+        silences: Vec<(f64, f64)>,
+    }
+
+    impl Clean {
+        fn of(lufs: f64) -> Clean {
+            let m: SoundMap = serde_json::from_value(map()).unwrap();
+            Clean {
+                lufs,
+                effects: m.effects.iter().map(|e| e.at).collect(),
+                silences: m.silence.iter().map(|s| (s.from, s.to)).collect(),
+            }
+        }
+    }
+
+    impl Meter for Clean {
+        fn sound(
+            &mut self,
+            _: &Path,
+            span: Option<(f64, f64)>,
+        ) -> std::result::Result<Sound, String> {
+            let Some((from, to)) = span else {
+                return Ok(Sound {
+                    lufs: Some(self.lufs),
+                    true_peak: -2.0,
+                    sample_peak: -2.5,
+                    under_voice: Some(20.0),
+                });
+            };
+            let quiet = self
+                .silences
+                .iter()
+                .any(|&(a, b)| a <= from + 0.01 && to <= b + 0.01);
+            let effect = self.effects.iter().any(|&e| (e - from).abs() < 0.01);
+            Ok(Sound {
+                lufs: Some(if effect { -10.0 } else { -14.0 }),
+                true_peak: -2.0,
+                sample_peak: if quiet { -80.0 } else { -3.0 },
+                under_voice: Some(20.0),
+            })
+        }
+        fn picture(&mut self, _: &Path) -> std::result::Result<Picture, String> {
+            Err("no picture in a mix".into())
+        }
+        fn cuts(&mut self, _: &Path) -> std::result::Result<Vec<f64>, String> {
+            Err("no picture in a mix".into())
+        }
+        fn words(&mut self, _: &Path, _: f64, _: f64) -> std::result::Result<Vec<Word>, String> {
+            Err("not asked".into())
+        }
+        fn blanks(&mut self, _: &Path) -> std::result::Result<Vec<Blank>, String> {
+            Err("no picture in a mix".into())
+        }
+    }
+
+    /// The results of the last mix check in the video's log.
+    fn last_mix_check(v: &Video) -> (bool, Vec<Outcome>) {
+        let (entries, _) = read_log(&v.dir().join(LOG)).unwrap();
+        entries
+            .into_iter()
+            .rev()
+            .find_map(|e| match e.event {
+                Event::Check {
+                    what,
+                    passed,
+                    results,
+                    ..
+                } if what == MIX => Some((passed, results)),
+                _ => None,
+            })
+            .expect("a mix check")
+    }
 
     /// mockingbird and ffmpeg as far as the maker sees them: each writes
     /// the file it's asked for and answers as the real one does.
@@ -472,12 +592,20 @@ mod tests {
     fn a_mix_is_made_from_the_map_with_mockingbirds_tools() {
         let (mut v, recording) = mapped("ok");
         let mut fake = Fake::default();
-        let times = make(&mut fake, Path::new(PLUGIN), &mut v).unwrap();
+        let times = make(&mut fake, &mut Clean::of(-14.0), Path::new(PLUGIN), &mut v).unwrap();
         assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF mix");
         let written: Times =
             serde_json::from_slice(&fs::read(v.dir().join(TIMES)).unwrap()).unwrap();
         assert_eq!(written, times);
         assert_eq!(Video::open(v.dir()).unwrap().state(), State::Sound);
+        // Passed on the measured checks, and only on them: the effect's
+        // outcome was measured, not assumed.
+        let (passed, results) = last_mix_check(&v);
+        assert!(passed, "{results:?}");
+        let effects = results.iter().find(|o| o.name() == "effects").unwrap();
+        assert_eq!(effects.measured(), Some(4.0), "{effects:?}");
+        assert!(effects.detail().contains("whoosh at 5.10 s"), "{effects:?}");
+        v.go(State::Shots).unwrap();
 
         // The music is cut over the silence from 4.5 to 5 s: two beds, each
         // with its stretch of the energy curve.
@@ -589,7 +717,8 @@ mod tests {
         ] {
             let (mut v, recording) = mapped(name);
             let mut fake = fake;
-            let err = make(&mut fake, Path::new(PLUGIN), &mut v).unwrap_err();
+            let err =
+                make(&mut fake, &mut Clean::of(-14.0), Path::new(PLUGIN), &mut v).unwrap_err();
             assert!(
                 err.0.starts_with("The mix couldn't be made: "),
                 "{name}: {err}"
@@ -603,9 +732,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mix_that_fails_a_check_stays_in_sound_with_its_numbers() {
+        let (mut v, recording) = mapped("loud");
+        let err = make(
+            &mut Fake::default(),
+            &mut Clean::of(-9.0),
+            Path::new(PLUGIN),
+            &mut v,
+        )
+        .unwrap_err();
+        assert!(
+            err.0
+                .starts_with("The mix failed its sound checks: loudness -9.0 against -14.0"),
+            "{err}"
+        );
+        assert!(v.dir().join(MIX).exists(), "kept, to listen to");
+        let (passed, results) = last_mix_check(&v);
+        assert!(!passed);
+        let loudness = results.iter().find(|o| o.name() == "loudness").unwrap();
+        assert_eq!(
+            (loudness.measured(), loudness.limit()),
+            (Some(-9.0), Some(-14.0))
+        );
+        assert_eq!(v.state(), State::Sound);
+        assert!(v.go(State::Shots).is_err(), "no shot before the mix passes");
+        done(v, recording);
+    }
+
+    #[test]
     fn the_mix_waits_for_the_sound_map() {
         let (mut v, recording) = at_sound("mix-unmapped", "");
-        let err = make(&mut Fake::default(), Path::new(PLUGIN), &mut v).unwrap_err();
+        let err = make(
+            &mut Fake::default(),
+            &mut Clean::of(-14.0),
+            Path::new(PLUGIN),
+            &mut v,
+        )
+        .unwrap_err();
         assert!(err.0.contains("Direct the sound first"), "{err}");
         done(v, recording);
 
@@ -615,9 +778,122 @@ mod tests {
         let mut early = Video::create(&dir, b"{}").unwrap();
         early.go(State::Story).unwrap();
         early.write(STORY, b"{}").unwrap();
-        let err = make(&mut Fake::default(), Path::new(PLUGIN), &mut early).unwrap_err();
+        let err = make(
+            &mut Fake::default(),
+            &mut Clean::of(-14.0),
+            Path::new(PLUGIN),
+            &mut early,
+        )
+        .unwrap_err();
         assert!(err.0.contains("the video is in the story step"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real thing: mockingbird and ffmpeg on synthetic speech from
+    /// macOS's `say`. Needs both on the PATH, and MOCKINGBIRD_PLUGIN set to
+    /// mockingbird's plugin folder. No footage, no network.
+    #[test]
+    #[ignore]
+    fn mockingbird_makes_and_measures_a_synthetic_mix() {
+        let plugin =
+            PathBuf::from(std::env::var("MOCKINGBIRD_PLUGIN").expect("MOCKINGBIRD_PLUGIN"));
+        let dir =
+            std::env::temp_dir().join(format!("studio-harness-mix-real-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let input = dir.with_extension("in");
+        fs::create_dir_all(&input).unwrap();
+        let speech = input.join("speech.aiff");
+        let said = std::process::Command::new("say")
+            .arg("-o")
+            .arg(&speech)
+            .arg("The build broke on a Friday. The cache was stale, and nobody noticed.")
+            .status()
+            .unwrap();
+        assert!(said.success());
+        let recording = input.join("recording.mov");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x360:rate=30",
+                "-i",
+            ])
+            .arg(&speech)
+            .args([
+                "-shortest",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&recording)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let brief = json!({"line": "Why the build broke.", "recording": recording,
+            "length": {"min_s": 1, "max_s": 60}, "layout": "16:9"});
+        let mut v = Video::create(&dir, brief.to_string().as_bytes()).unwrap();
+        v.go(State::Story).unwrap();
+        let story = json!({"title": "t", "beats": [{"name": "all", "purpose": "p",
+            "words": [{"from": 0.0, "to": 4.0, "text": "the build broke on a friday"}]}]});
+        v.write(STORY, story.to_string().as_bytes()).unwrap();
+        v.go(State::Sound).unwrap();
+        let sound = json!({
+            "length": 6.5,
+            "feeling": [{"beat": "all", "from": 0.0, "to": 6.5, "feel": "calm", "change": "none"}],
+            "voice": [{"from": 0.0, "to": 1.0, "at": 1.5, "breath": 0.0},
+                      {"from": 1.0, "to": 2.0, "at": 2.5, "breath": 0.5},
+                      {"from": 2.0, "to": 4.0, "at": 4.0, "breath": 0.0}],
+            "music": {"generator": "lofi", "tempo": 84.0, "key": "A minor", "volume": 0.05,
+                "duck": true, "start": 0.0, "stop": 6.5, "energy": [[0.0, 0.3], [6.5, 0.5]]},
+            "effects": [{"at": 0.6, "sound": "tick", "volume": 0.1, "why": "opens it"}],
+            "silence": [{"from": 3.55, "to": 3.95, "why": "a breath"}],
+        });
+        v.write(SOUND, sound.to_string().as_bytes()).unwrap();
+
+        let mut m = Mockingbird::start(Path::new("mockingbird"), Path::new("ffmpeg")).unwrap();
+        let made = make_with(&mut m, &plugin, &mut v);
+        let (passed, results) = last_mix_check(&v);
+        for o in &results {
+            eprintln!(
+                "{} {} {:?} {:?} {}",
+                o.name(),
+                o.passed(),
+                o.measured(),
+                o.limit(),
+                o.detail()
+            );
+        }
+        let times: Times = serde_json::from_slice(&fs::read(dir.join(TIMES)).unwrap()).unwrap();
+        assert_eq!(times.music, [(0.0, 3.55), (3.95, 6.5)]);
+        assert!(fs::metadata(dir.join(MIX)).unwrap().len() > 100_000);
+        // Every check was measured on the real mix.
+        assert_eq!(results.len(), 6);
+        assert!(
+            results.iter().all(|o| o.measured().is_some()),
+            "{results:?}"
+        );
+        assert_eq!(made.is_ok(), passed, "{made:?}");
+        // Measured on this Mac: -14.1 LUFS, -1.9 dBTP, the voice 23.2 dB
+        // over the music, a 1.5 LU join, the tick up 4.9 LU, the silence
+        // at -90 dBFS. At volume 0.15 the music sat only 13.6 dB under.
+        assert!(passed, "{results:?}");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&input).unwrap();
+    }
+
+    /// `make` with one MCP session as both the tools and the meter.
+    fn make_with(m: &mut Mockingbird, plugin: &Path, v: &mut Video) -> Result<Times> {
+        // ponytail: one session can't be lent twice at once, so the meter
+        // is a second session.
+        let mut meter = Mockingbird::start(Path::new("mockingbird"), Path::new("ffmpeg")).unwrap();
+        make(m, &mut meter, plugin, v)
     }
 
     #[test]

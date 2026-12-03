@@ -593,7 +593,7 @@ pub struct Mockingbird {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next: u64,
-    ffmpeg: PathBuf,
+    pub(crate) ffmpeg: PathBuf,
 }
 
 impl Mockingbird {
@@ -660,7 +660,7 @@ impl Mockingbird {
     }
 
     /// A tool's text answer.
-    fn tool(&mut self, name: &str, args: Value) -> Result<String, String> {
+    pub(crate) fn tool(&mut self, name: &str, args: Value) -> Result<String, String> {
         let r = self.request("tools/call", json!({"name": name, "arguments": args}))?;
         let text = r["content"][0]["text"]
             .as_str()
