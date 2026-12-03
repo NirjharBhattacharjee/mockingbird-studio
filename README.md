@@ -238,5 +238,11 @@ It used to be MIT. Everything published before the commit that added
 [LICENSE-MIT](./LICENSE-MIT) was released under the MIT licence and stays
 MIT. That file keeps the licence text and copyright notice for that code.
 
+The bundle `scripts/bundle.sh` writes carries LICENSE, LICENSE-MIT and, in
+`Contents/Resources`, the notices of the crates and fonts built into the app
+(`THIRD-PARTY-NOTICES.txt` and `licenses/fonts/`). `scripts/notices.py`
+writes them at bundle time and fails the bundle on a licence it doesn't know
+as AGPL-compatible.
+
 [mockingbird](https://github.com/NirjharBhattacharjee/mockingbird) is a
 separate project and stays MIT.

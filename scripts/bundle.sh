@@ -16,6 +16,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/mockingbird-studio" "$APP/Contents/MacOS/"
 # The window's "How?" links open these copies.
 cp "$REPO/docs/OBS.md" "$REPO/docs/STREAMING.md" "$APP/Contents/Resources/"
+# The app's licence, the MIT notice for the code from before it, and the
+# notices of the crates and fonts in the binary.
+cp "$REPO/LICENSE" "$REPO/LICENSE-MIT" "$APP/Contents/Resources/"
+python3 "$REPO/scripts/notices.py" "$APP/Contents/Resources"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
