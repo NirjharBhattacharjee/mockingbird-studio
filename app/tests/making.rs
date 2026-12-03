@@ -273,6 +273,53 @@ fn the_look_check_shows_its_error_with_try_again() {
     h.get_by_label("Try again");
 }
 
+static MIX_GONE: Mutex<bool> = Mutex::new(false);
+
+/// j1's mix passed, until a new sound step takes it away. There's no file:
+/// headless, no player opens, so nothing is ever played.
+fn mixed(name: &str, _: &Value) -> Result<Value, String> {
+    match name {
+        "make_status" => {
+            let mut s = status("j1", "running", "making");
+            if !*MIX_GONE.lock().unwrap() {
+                s["mix"] = json!("/home/videos/j1/mix.wav");
+            }
+            Ok(s)
+        }
+        _ => base(name, json!([job("j1", "running")])),
+    }
+}
+
+#[test]
+fn the_mix_plays_from_making_once_it_passed() {
+    let mut h = open(mixed, 1.0);
+    until(&mut h, "the mix", |h| shows(h, "▶ Play"));
+    h.get_by_label("The sound");
+    h.get_by_label("0:00 / 0:00");
+    h.get_by_label("Timeline");
+    // Playing doesn't stop the making: its step and frames still show.
+    h.get_by_label("▶ Play").click();
+    h.run_steps(2);
+    h.get_by_label("Making the picture");
+    h.get_by_label("Frames so far");
+    h.get_by_label("Cancel");
+    *MIX_GONE.lock().unwrap() = true;
+    until(&mut h, "the mix taken away", |h| {
+        shows(h, "It plays here once it passes its checks.")
+    });
+    assert!(!shows(&h, "▶ Play"));
+}
+
+#[test]
+fn before_the_mix_passes_making_says_it_will_play() {
+    let mut h = open(reopened, 1.0);
+    until(&mut h, "the running make", |h| {
+        shows(h, "Making the picture")
+    });
+    h.get_by_label("It plays here once it passes its checks.");
+    assert!(!shows(&h, "▶ Play"));
+}
+
 /// The screen's states for the PR, at 2x, into `target/snapshots/`. Not run
 /// in CI: a runner may have no Metal.
 #[cfg(feature = "snapshots")]
@@ -319,6 +366,7 @@ fn snapshots_making() {
                         .collect::<Vec<_>>()
                 );
                 s["recent"][0]["what"] = json!("Rendering shot 3 of 5");
+                s["mix"] = json!("/home/videos/j2/mix.wav");
                 Ok(s)
             }
             _ => framing(name, a),

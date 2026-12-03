@@ -871,7 +871,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "make_status",
-        help: "A make job and its video: the step it's in (state), what to do when it failed (fix), the made video once it's ready (video), the try it's on (tries) and the last 12 pictures that try has made so far, oldest first (frames), the latest steps, decisions and checks from its log.jsonl (recent), and the end of the job's log.",
+        help: "A make job and its video: the step it's in (state), what to do when it failed (fix), the mix once it passed its checks, to play while the picture is made (mix), the made video once it's ready (video), the try it's on (tries) and the last 12 pictures that try has made so far, oldest first (frames), the latest steps, decisions and checks from its log.jsonl (recent), and the end of the job's log.",
         args: &[req("id", Text, "The make job's id.")],
         run: crate::make::status,
     },
