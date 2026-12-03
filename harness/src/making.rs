@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::agent::{Agent, Cancel, Outcome, Step, run};
+use crate::agent::{Agent, Cancel, Outcome, Step, outside, run, strings};
 use crate::mix::{Tools, rendered};
 use crate::picture::Plan;
 use crate::sound::SoundMap;
@@ -69,10 +69,18 @@ impl LookSetting {
             "\"Studio picks the look\" is off, and only you approve a video's look, so nothing was made. Switch on \"Studio picks the look\" in Studio's settings, then make the video again."
                 .into(),
         );
+        if !path.is_absolute() {
+            return Err(Error(format!(
+                "The look setting {} isn't a full path. Give the full path of Studio's own settings file, then make the video again.",
+                path.display()
+            )));
+        }
+        // Both where it's named and, through any link, where it really is.
         let dir = video.dir().canonicalize().ok();
-        let at = path.parent().and_then(|p| p.canonicalize().ok());
-        if let (Some(dir), Some(at)) = (&dir, &at)
-            && at.starts_with(dir)
+        let named = path.parent().and_then(|p| p.canonicalize().ok());
+        let real = path.canonicalize().ok();
+        if let Some(dir) = &dir
+            && [named, real].iter().flatten().any(|p| p.starts_with(dir))
         {
             return Err(Error(format!(
                 "The look setting {} is in the video's folder, where the agent can write, so it doesn't count. Keep it in Studio's own settings, then make the video again.",
@@ -130,7 +138,7 @@ pub fn make(
             "The video is made once its shots are planned: it is in the {state} step."
         )));
     }
-    let look = LookSetting::on(setting, video)?;
+    LookSetting::on(setting, video)?;
     video.mix_ok()?;
     let brief = Brief::read(video)?;
     let map = SoundMap::read(video)?;
@@ -172,6 +180,26 @@ pub fn make(
     if !fs::symlink_metadata(&project).is_ok_and(|m| m.is_file()) {
         return Err(failed(format!("the agent built no project at {built}")));
     }
+    // Every path in the project, JSON escapes undone, must be in the folder
+    // or the recording: mockingbird renders whatever the project names.
+    let names: serde_json::Value = fs::read(&project)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| failed(format!("the agent's project at {built} isn't JSON")))?;
+    let unopened = |e: std::io::Error| failed(format!("can't open {}: {e}", dir.display()));
+    let base = std::path::absolute(&dir).map_err(unopened)?;
+    let folder = video.dir().canonicalize().map_err(unopened)?;
+    let known: Vec<PathBuf> = brief.recording.canonicalize().into_iter().collect();
+    if let Some(name) = strings(&names)
+        .into_iter()
+        .find(|s| outside(&base, &folder, &known, s))
+    {
+        return Err(failed(format!(
+            "the agent's project names {name}, outside the video's folder"
+        )));
+    }
+    // It may have been switched off during the run.
+    let look = LookSetting::on(setting, video)?;
     video.decision(
         "Studio picks the look",
         &format!(
@@ -195,6 +223,8 @@ pub fn make(
     tools
         .ffmpeg(&[
             "-hide_banner".into(),
+            "-nostdin".into(),
+            "-y".into(),
             "-loglevel".into(),
             "error".into(),
             "-i".into(),
@@ -211,6 +241,7 @@ pub fn make(
             "aac".into(),
             "-b:a".into(),
             "256k".into(),
+            "-shortest".into(),
             path(&out),
         ])
         .map_err(failed)?;
@@ -281,7 +312,14 @@ mod tests {
 
     #[test]
     fn the_shots_become_video_over_the_unchanged_mix() {
-        let (mut v, recording, setting) = planned("ok", "attempts/1/project.json");
+        let (mut v, recording, setting) = planned("ok", "");
+        // A project naming the recording and a page in its own folder.
+        let project = json!({"clips": [{"path": recording}], "inserts": [{"path": "page.html"}]});
+        fs::write(
+            v.dir().join("touch.txt"),
+            format!("attempts/1/project.json\n{project}"),
+        )
+        .unwrap();
         LookSetting::save(&setting, true).unwrap();
         let mut tools = Fake::default();
         let out = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default())
@@ -333,12 +371,22 @@ mod tests {
         )
         .unwrap();
         LookSetting::save(&setting, false).unwrap();
-        let missing = v.dir().with_extension("never-set.json");
-        for (path, why) in [
-            (&missing, "\"Studio picks the look\" is off"),
-            (&setting, "\"Studio picks the look\" is off"),
-            (&inside, "is in the video's folder"),
-        ] {
+        let off = "\"Studio picks the look\" is off";
+        let mut cases = vec![
+            (v.dir().with_extension("never-set.json"), off),
+            (setting.clone(), off),
+            (inside.clone(), "is in the video's folder"),
+            (PathBuf::from("setting.json"), "isn't a full path"),
+        ];
+        // A link outside the folder to the agent's file counts no more.
+        #[cfg(unix)]
+        {
+            let link = v.dir().with_extension("link.json");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&inside, &link).unwrap();
+            cases.push((link, "is in the video's folder"));
+        }
+        for (path, why) in &cases {
             let mut tools = Fake::default();
             let err = make(&agent(), &mut tools, path, &mut v, &Cancel::default()).unwrap_err();
             assert!(err.0.contains(why), "{err}");
@@ -347,6 +395,31 @@ mod tests {
             assert!(!v.dir().join("seen.json").exists());
             assert!(tools.calls.is_empty());
         }
+        #[cfg(unix)]
+        fs::remove_file(v.dir().with_extension("link.json")).unwrap();
+        fs::remove_file(setting).unwrap();
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_project_naming_a_file_outside_the_folder_isnt_rendered() {
+        let (mut v, recording, setting) = planned("outside", "");
+        let secret = v.dir().parent().unwrap().join("secret.txt");
+        // JSON escapes hide the path from a plain look at the text.
+        let project = json!({"clips": [{"path": secret}]})
+            .to_string()
+            .replace('/', "\\/");
+        fs::write(
+            v.dir().join("touch.txt"),
+            format!("attempts/1/project.json\n{project}"),
+        )
+        .unwrap();
+        LookSetting::save(&setting, true).unwrap();
+        let mut tools = Fake::default();
+        let err = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default()).unwrap_err();
+        assert!(err.0.contains("outside the video's folder"), "{err}");
+        assert!(err.0.contains("secret.txt"), "{err}");
+        assert!(tools.calls.is_empty());
         fs::remove_file(setting).unwrap();
         done(v, recording);
     }
