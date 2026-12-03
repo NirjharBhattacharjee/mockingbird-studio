@@ -914,6 +914,24 @@ pub const OPS: &[Op] = &[
         run: crate::make::look_setting,
     },
     Op {
+        name: "brand",
+        help: "Read the person's brand, after changing the fields given. make puts it into each video's brief, so the harness plans and draws for it. It's saved in Studio's own settings, outside every video's folder. brand is null until one is saved. Set only what the person told you.",
+        args: &[
+            opt("name", Text, "The brand's name. The first save needs it."),
+            opt(
+                "colours",
+                Text,
+                "Its colours, such as \"#ff6600 and black\". Empty takes them off.",
+            ),
+            opt(
+                "tone",
+                Text,
+                "A short note on how it should sound. Empty takes it off.",
+            ),
+        ],
+        run: crate::make::brand,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1766,6 +1784,7 @@ mod tests {
                 "make_list",
                 "make_notes",
                 "look_setting",
+                "brand",
                 "preview",
             ]
         );

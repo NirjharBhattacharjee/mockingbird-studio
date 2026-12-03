@@ -42,6 +42,10 @@ fn poll(name: &str) -> Result<Value, String> {
     })
 }
 
+fn saved() -> Value {
+    json!({"brand": {"name": "Fixture Co", "colours": "teal", "tone": "plain"}})
+}
+
 fn started() -> Value {
     json!({"job": {"id": "j9", "kind": "make", "state": "queued"}, "folder": "/home/videos/j9"})
 }
@@ -162,6 +166,72 @@ fn a_refusal_shows_under_the_form_as_a_sentence() {
     );
 }
 
+static BRANDED: Mutex<Option<Value>> = Mutex::new(None);
+
+fn unbranded(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "look_setting" => Ok(json!({"studio_picks": true})),
+        "brand" if args.get("name").is_some() => {
+            *BRANDED.lock().unwrap() = Some(args.clone());
+            Ok(saved())
+        }
+        "brand" => Ok(json!({"brand": null})),
+        "make" => panic!("make sent with the brand typed and not saved"),
+        _ => poll(name),
+    }
+}
+
+fn type_into(h: &mut Harness<App>, label: &str, text: &str) {
+    let field = h.get_by_label(label);
+    field.focus();
+    field.type_text(text);
+    h.run_steps(2);
+}
+
+#[test]
+fn the_brand_is_asked_once_then_shown_with_edit() {
+    let mut h = open(unbranded, 1.0);
+    until(&mut h, "the brand's form", |h| shows(h, "Brand name"));
+    fill(&mut h);
+    type_into(&mut h, "Brand name", "Fixture Co");
+    // Typed, not saved: Make waits.
+    h.get_by_label("Make").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label("Save brand").click_accesskit();
+    until(&mut h, "the brand saved", |h| shows(h, "Edit"));
+    assert_eq!(
+        *BRANDED.lock().unwrap(),
+        Some(json!({"name": "Fixture Co", "colours": "", "tone": ""}))
+    );
+    assert!(shows(&h, "Fixture Co") && !shows(&h, "Brand name"));
+    h.get_by_label("Edit").click_accesskit();
+    h.run_steps(2);
+    assert_eq!(
+        h.get_by_label("Tone, if any").value().as_deref(),
+        Some("plain")
+    );
+    h.get_by_label("Keep as it was").click_accesskit();
+    h.run_steps(2);
+    assert!(shows(&h, "Edit") && !shows(&h, "Brand name"));
+}
+
+fn brand_unread(name: &str, _: &Value) -> Result<Value, String> {
+    match name {
+        "look_setting" => Ok(json!({"studio_picks": true})),
+        "brand" => Err("brand.json is not valid".into()),
+        _ => poll(name),
+    }
+}
+
+#[test]
+fn a_brand_that_cant_be_read_says_why() {
+    let mut h = open(brand_unread, 1.0);
+    until(&mut h, "the error", |h| {
+        shows(h, "Couldn't read your brand: brand.json is not valid.")
+    });
+    h.get_by_label("Read it again");
+}
+
 #[test]
 fn the_sidebar_has_new_video() {
     let (_, icon, name) = PAGES.iter().find(|p| p.0 == Page::NewVideo).unwrap();
@@ -171,6 +241,17 @@ fn the_sidebar_has_new_video() {
     h.get_by_label(&format!("{icon}  {name}")).click();
     h.run_steps(2);
     assert_eq!(h.state().page, Page::NewVideo);
+}
+
+#[cfg(feature = "snapshots")]
+fn brand_loading(name: &str, _: &Value) -> Result<Value, String> {
+    if name == "brand" {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+    match name {
+        "look_setting" => Ok(json!({"studio_picks": true})),
+        _ => poll(name),
+    }
 }
 
 /// The page's states for the PR, at 2x, into `target/snapshots/`. Not run
@@ -211,4 +292,18 @@ fn snapshots_new_video() {
     h.get_by_label("Make").click_accesskit();
     until(&mut h, "the job started", |h| shows(h, "Making your video"));
     snap(&mut h, "done");
+    let mut h = open(unbranded, 2.0);
+    until(&mut h, "the brand's form", |h| shows(h, "Brand name"));
+    snap(&mut h, "brand-empty");
+    type_into(&mut h, "Brand name", "Fixture Co");
+    h.get_by_label("Save brand").click_accesskit();
+    until(&mut h, "the brand saved", |h| shows(h, "Edit"));
+    snap(&mut h, "brand-saved");
+    let mut h = open(brand_unread, 2.0);
+    until(&mut h, "the error", |h| shows(h, "Read it again"));
+    h.state_mut().toasts.clear();
+    snap(&mut h, "brand-error");
+    let mut h = open(brand_loading, 2.0);
+    h.run_steps(2);
+    snap(&mut h, "brand-loading");
 }

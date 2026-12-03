@@ -1,7 +1,7 @@
 //! New video (DECEMBER.md C2) and Making (C3). New video: one line, a
-//! recording, a length and a layout, then Make. Making: the step the job is
+//! recording, a length, a layout and the brand ([`super::brand`]), then Make. Making: the step the job is
 //! on, the frames its try has drawn, the time so far, and Cancel. It calls
-//! `look_setting`, `make`, `jobs`, `make_status` and `job_cancel`, as the
+//! `look_setting`, `brand`, `make`, `jobs`, `make_status` and `job_cancel`, as the
 //! MCP tools do; the job keeps going after the window closes, and the page
 //! finds a running one again when it opens. A made video opens in Watch
 //! ([`super::watch`]); Home opens any video here with [`follow`]. Once the
@@ -14,12 +14,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Button, ColorImage, Image, RichText, TextEdit, TextureHandle, TextureOptions, Ui, vec2,
+    Button, ColorImage, Image, RichText, ScrollArea, TextEdit, TextureHandle, TextureOptions, Ui,
+    vec2,
 };
 use serde_json::{Value, json};
 
 use super::Page as Go;
 use super::backend::{self, Page, page};
+use super::brand::BrandCard;
 use super::theme;
 use super::timeline::{self, Playhead, clock};
 use super::watch::Watch;
@@ -56,6 +58,8 @@ pub struct NewVideo {
     recording: String,
     length: usize,
     layout: usize,
+    /// The saved brand and its form (C7).
+    brand: BrandCard,
     /// "Studio picks the look", once `look_setting` answers.
     look: Option<bool>,
     /// `look_setting` couldn't be read: why.
@@ -106,6 +110,7 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
     }
     if backend::opened(&mut state.seen, ui.ctx()) {
         backend.load("look_setting", json!({}), "look", true);
+        backend.load("brand", json!({}), "brand", true);
         if state.job.is_none() {
             backend.load("jobs", json!({}), "jobs", true);
         }
@@ -170,6 +175,9 @@ impl NewVideo {
                 self.fixing = true;
             }
             return self.watch.take(to, result);
+        }
+        if matches!(to, "brand" | "brand_save") {
+            return self.brand.take(to, result);
         }
         if matches!(to, "make" | "look_on") {
             self.sending = false;
@@ -258,6 +266,15 @@ impl NewVideo {
         if self.job.is_some() {
             return self.making(ui, send);
         }
+        // With the brand asked, the form can be taller than the window.
+        ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| self.form(ui, send));
+        None
+    }
+
+    /// New video's form.
+    fn form(&mut self, ui: &mut Ui, send: &mut dyn FnMut(&str, Value, &'static str)) {
         ui.heading("New video");
         ui.label(
             RichText::new(
@@ -314,6 +331,8 @@ impl NewVideo {
             choose(ui, "Layout", &LAYOUTS, &mut self.layout);
         });
         ui.add_space(theme::GAP);
+        self.brand.ui(ui, send);
+        ui.add_space(theme::GAP);
         let look_off = self.look == Some(false);
         if let Some(why) = &self.look_failed {
             let why = format!("Couldn't read the look setting: {why}");
@@ -351,7 +370,9 @@ impl NewVideo {
             ui.add_space(8.0);
         }
         ui.horizontal(|ui| {
-            let ready = !self.line.trim().is_empty() && !self.recording.trim().is_empty();
+            let unsaved = self.brand.unsaved();
+            let ready =
+                !self.line.trim().is_empty() && !self.recording.trim().is_empty() && !unsaved;
             let label = if self.sending { "Starting…" } else { "Make" };
             let mut make = ui.add_enabled(
                 ready && !look_off && !self.sending,
@@ -360,6 +381,8 @@ impl NewVideo {
             if !self.sending {
                 make = make.on_disabled_hover_text(if look_off {
                     "Let Studio pick the look first"
+                } else if unsaved {
+                    "Save your brand first, or clear what you typed"
                 } else {
                     "Say what it should be and give a recording first"
                 });
@@ -379,7 +402,6 @@ impl NewVideo {
                 send("make", args, "make");
             }
         });
-        None
     }
 
     /// The followed make: its step, frames and time so far while it runs,
@@ -491,6 +513,7 @@ impl NewVideo {
                 timeline::stop();
                 *self = Self {
                     look: self.look,
+                    brand: std::mem::take(&mut self.brand),
                     seen: self.seen,
                     ..Default::default()
                 };

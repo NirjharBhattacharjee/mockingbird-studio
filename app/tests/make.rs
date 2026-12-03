@@ -137,9 +137,39 @@ fn the_look_switch_is_the_persons_and_make_waits_for_it() {
 }
 
 #[test]
+fn the_brand_is_saved_once_and_changed_field_by_field() {
+    let home = home("brand");
+    assert_eq!(ok(&home, &["brand"]), json!({"brand": null}));
+    let e = err(&home, &["brand", "--tone", "plain"]);
+    assert!(e.contains("needs a name"), "{e}");
+    let long = "x".repeat(501);
+    let e = err(&home, &["brand", "--name", &long]);
+    assert!(e.contains("at most 500"), "{e}");
+    assert!(!home.join("brand.json").exists());
+
+    ok(
+        &home,
+        &["brand", "--name", " Fixture Co ", "--colours", "teal"],
+    );
+    let mut c = Client::start(&home);
+    let (v, _) = c.call("brand", json!({"tone": "plain", "colours": ""}));
+    assert_eq!(v["brand"], json!({"name": "Fixture Co", "tone": "plain"}));
+    assert_eq!(ok(&home, &["brand"]), v);
+
+    // A file that can't be read is said, and no video is made without it.
+    fs::write(home.join("brand.json"), "not json").unwrap();
+    assert!(err(&home, &["brand"]).contains("brand.json is not valid"));
+    ok(&home, &["look-setting", "--on", "yes"]);
+    let e = err(&home, &["make", &rec(&home), "Why the build broke"]);
+    assert!(e.contains("brand.json is not valid"), "{e}");
+    assert!(!home.join("jobs").exists());
+}
+
+#[test]
 fn a_make_runs_as_a_job_and_cancels() {
     let home = home("cancel");
     ok(&home, &["look-setting", "--on", "yes"]);
+    ok(&home, &["brand", "--name", "Fixture Co", "--tone", "plain"]);
     let v = ok(
         &home,
         &[
@@ -162,6 +192,10 @@ fn a_make_runs_as_a_job_and_cancels() {
     let brief: Value =
         serde_json::from_slice(&fs::read(folder.join("brief.json")).unwrap()).unwrap();
     assert_eq!(brief["layout"], "9:16");
+    assert_eq!(
+        brief["brand"],
+        json!({"name": "Fixture Co", "tone": "plain"})
+    );
     assert_eq!(brief["length"], json!({"min_s": 20.0, "max_s": 40.0}));
     let asked = s["recent"]
         .as_array()

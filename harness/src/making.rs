@@ -24,7 +24,7 @@ use crate::mix::{Tools, rendered};
 use crate::picture::Plan;
 use crate::review::Judged;
 use crate::sound::SoundMap;
-use crate::story::Brief;
+use crate::story::{Brief, brand_data};
 use crate::video::{ATTEMPTS, Error, MIX, Result, State, Video};
 use crate::write_atomic;
 
@@ -127,7 +127,8 @@ impl LookSetting {
 pub const STEP: Step = Step {
     task: "You make the picture of one video whose sound is already made and checked, as a \
 mockingbird project. The data has the brief (`line`, what the person wants the video to be; \
-`recording`, the full path of their recording; `layout`, its shape), `shots`, the planned \
+`recording`, the full path of their recording; `layout`, its shape), maybe `brand`, the \
+person's brand (`name`, `colours`, `tone`), whose colours and tone the graphics follow, `shots`, the planned \
 shots in seconds of the finished video, each with what's on screen, when it's done and the time \
 of the sound it lands on, and `project`, the path of the mockingbird project to build. Build it \
 with mockingbird's edit tool: clips from the recording, motion graphics, captions, texts and \
@@ -207,6 +208,10 @@ pub fn make(
     ];
     if !redo.is_empty() {
         data.push(("redo", again.as_str()));
+    }
+    let brand = brief.brand.as_ref().map(brand_data);
+    if let Some(brand) = &brand {
+        data.push(("brand", brand.as_str()));
     }
     let inputs = [brief.recording.as_path()];
     if run(agent, video, &STEP, &data, &inputs, cancel)? == Outcome::Cancelled {

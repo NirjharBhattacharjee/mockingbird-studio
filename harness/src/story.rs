@@ -29,6 +29,22 @@ pub struct Brief {
     pub length: Length,
     /// Its shape, such as "16:9" or "9:16, face above the screen".
     pub layout: String,
+    /// The person's brand, as they saved it when they asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<Brand>,
+}
+
+/// Who the videos are for: asked once and used in every brief.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brand {
+    pub name: String,
+    /// In the person's words, such as "#ff6600 and black".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub colours: String,
+    /// A short note on how it should sound.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tone: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +129,11 @@ pub struct Decision {
 const MAX_BEATS: usize = 50;
 const MAX_WORDS: usize = 200;
 const MAX_TEXT: usize = 2000;
+
+/// The brand as a step's agent gets it.
+pub(crate) fn brand_data(b: &Brand) -> String {
+    serde_json::to_string(b).expect("a brand always serialises")
+}
 
 /// Reads an agent's reply: one JSON object, alone or in a code fence.
 pub(crate) fn from_reply<T: DeserializeOwned>(reply: &str) -> std::result::Result<T, String> {
@@ -232,7 +253,8 @@ pub const STEP: Step = Step {
     task: "You plan the story of one video, before any picture or sound is made. \
 The brief is in the data: `line` is what the person making the video wants it to be, \
 `recording` is the full path of their recording, `length` is how long the finished video \
-may last, and `layout` is its shape. Transcribe the recording with mockingbird's transcribe \
+may last, and `layout` is its shape. When the data has `brand`, it's the person's brand, \
+its `name` and maybe `colours` and a note on `tone`: plan for it. Transcribe the recording with mockingbird's transcribe \
 tool, then again with `words: true` over each stretch you keep, for its exact times (its guide \
 tool explains the others). Choose the beats the video tells, in the order it \
 tells them, and for each beat the recorded words it keeps, by their times in the recording. \
@@ -272,12 +294,16 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
     }
     let length = format!("{} to {} seconds", brief.length.min_s, brief.length.max_s);
     let recording = brief.recording.display().to_string();
-    let data = [
+    let brand = brief.brand.as_ref().map(brand_data);
+    let mut data = vec![
         ("line", brief.line.as_str()),
         ("recording", recording.as_str()),
         ("length", length.as_str()),
         ("layout", brief.layout.as_str()),
     ];
+    if let Some(brand) = &brand {
+        data.push(("brand", brand.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
@@ -367,7 +393,9 @@ mod tests {
     fn a_story_is_planned_checked_written_and_the_video_moves_to_sound() {
         let input = scratch("ok");
         let reply = format!("```json\n{}\n```", story(20.0));
-        let mut v = queued("ok", brief(&input), &reply);
+        let mut asked = brief(&input);
+        asked["brand"] = json!({"name": "Fixture Co", "tone": "plain"});
+        let mut v = queued("ok", asked, &reply);
         let planned = plan(&agent(), &mut v, &Cancel::default()).unwrap().unwrap();
         assert_eq!(serde_json::to_value(&planned).unwrap(), story(20.0));
         let written: Value =
@@ -395,6 +423,7 @@ mod tests {
         let prompt = seen["prompt"].as_str().unwrap();
         assert!(prompt.starts_with(STEP.task));
         assert!(prompt.contains(r#""line":"Why the build broke, in a minute.""#));
+        assert!(prompt.contains(r#""brand":"{\"name\":\"Fixture Co\",\"tone\":\"plain\"}""#));
         let args: Vec<&str> = seen["args"]
             .as_array()
             .unwrap()

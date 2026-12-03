@@ -285,6 +285,12 @@ its folder, and links to Activity. With "Studio picks the look" off, the
 page says so and offers to switch it on (`look_setting`). A refusal shows
 under the form as a sentence.
 
+The first time, the page also asks for the brand inline: a name, and
+colours and a note on tone if wanted. `brand` saves it in Studio's own
+`brand.json`, and `make` puts it into each video's brief. After that the
+page shows it with Edit. While something typed there isn't saved, Make
+waits.
+
 ### Watch
 
 Once a make is ready, the page plays it in the shared player, with its
