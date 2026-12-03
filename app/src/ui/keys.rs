@@ -56,7 +56,9 @@ fn wanted(stream: Result<(), String>, live: &Value) -> Result<Vec<(&'static str,
     if let Some(e) = live["error"].as_str() {
         return Err(e.into());
     }
+    // A key core left off (`keys_off`) has no text, and isn't registered.
     KEYS.iter()
+        .filter(|(m, _)| live["keys"][m].as_str().is_some_and(|t| !t.is_empty()))
         .map(|(m, _)| {
             let text = live["keys"][m].as_str().unwrap_or_default();
             live::key(text).map_err(|e| format!("[live] keys \"{m}\" = {text:?}: {e}"))?;
@@ -214,5 +216,18 @@ mod tests {
         assert_eq!(wanted(Err(why.clone()), &keys()), Err(why));
         let refused = json!({"keys": {"1": "Alt+1"}, "error": "[live] keys \"1\": no"});
         assert!(wanted(Ok(()), &refused).is_err());
+    }
+
+    /// A key core left off isn't registered; the others are.
+    #[test]
+    fn a_key_left_off_isnt_registered() {
+        let mut live = keys();
+        live["keys"]["poll"] = json!("");
+        live["keys"]["1"] = json!("Control+Alt+P");
+        let on = wanted(Ok(()), &live).unwrap();
+        assert_eq!(
+            on.iter().map(|k| k.0).collect::<Vec<_>>(),
+            ["1", "3", "5", "next", "card"]
+        );
     }
 }

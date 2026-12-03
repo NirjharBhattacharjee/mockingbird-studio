@@ -239,6 +239,7 @@ impl State {
             self.warning = None;
         }
         self.view = v;
+        self.polls_seen();
     }
 
     /// Plan or Set up. The plan is saved on the way, as leaving its fields
@@ -540,12 +541,13 @@ pub fn tick(ctx: &Context) {
     });
 }
 
-/// What the `poll` key does: ends the open poll, or starts the next
-/// planned one, as Live's button does. Nothing when no stream is live.
+/// What the `poll` key does: ends the open poll, or starts the current
+/// section's planned one, or one planned for any time. Nothing when no
+/// stream is live.
 pub fn poll_key(ctx: &Context) {
     with(ctx, |s, b| {
         if s.live() {
-            s.poll_press(b);
+            s.poll_press(b, true);
         }
     });
 }

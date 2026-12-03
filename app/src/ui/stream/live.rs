@@ -160,6 +160,12 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         (true, None) => RichText::new("Clip keys off").color(theme::DIM),
     };
     ui.add(Label::new(line).wrap());
+    let left_off = settings::with(ui.ctx(), |s, _| {
+        s.live["keys_off"].as_str().map(String::from)
+    });
+    if let Some(why) = left_off {
+        ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
+    }
     if let Some(e) = failed {
         ui.add(Label::new(RichText::new(e).color(theme::WARN)).wrap());
     }

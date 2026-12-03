@@ -7,6 +7,8 @@ use eframe::egui::{Button, Label, RichText, Sense, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
 
 use super::super::backend::Backend;
+use super::super::keys;
+use super::super::settings::chip;
 use super::super::theme;
 use super::{State, live, now, secs};
 
@@ -168,6 +170,7 @@ impl State {
                 }
                 if v["project"] == self.view["project"] {
                     self.view["polls"] = v["polls"].clone();
+                    self.polls_seen();
                 }
             }
             Err(e) => self.polls.error = Some(format!("Polls not saved: {e}")),
@@ -196,38 +199,63 @@ impl State {
                     },
                     None => self.view["polls"] = json!([poll]),
                 }
+                self.polls_seen();
             }
             Err(e) => self.polls.failed = Some(format!("The poll didn't change: {e}")),
         }
     }
 
-    /// What Start or End, or the `poll` key, sends now: `poll_end` while a
-    /// poll is open, else `poll_start` with the next planned poll, the
-    /// one under the section under way first.
-    pub(super) fn poll_action(&self) -> Option<(&'static str, Value)> {
+    /// Keeps the drafts in step with the view's polls. One that has opened
+    /// is a result and leaves them, so `poll_set` isn't sent it again.
+    /// With nothing typed or on its way, they're the view's: a poll opened
+    /// or planned elsewhere, such as by the agent, shows here.
+    pub(super) fn polls_seen(&mut self) {
+        let opened: Vec<u64> = self.view["polls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| !p["opened"].is_null())
+            .filter_map(|p| p["id"].as_u64())
+            .collect();
+        let p = &mut self.polls;
+        p.drafts
+            .retain(|d| d.id.is_none_or(|id| !opened.contains(&id)));
+        let quiet = !p.dirty && !p.saving && !p.resave && p.refused.is_none();
+        if quiet && p.drafts.iter().all(|d| d.id.is_some()) {
+            p.drafts = Polls::of(&self.view).drafts;
+        }
+    }
+
+    /// What Start or End, or the `poll` key (`key`), sends now: `poll_end`
+    /// while a poll is open, else `poll_start` with the next planned poll.
+    /// Start takes the one under the section under way first, then any
+    /// other. The key takes only that one, or one planned for any time:
+    /// pressed blind, it never opens a later section's poll.
+    pub(super) fn poll_action(&self, key: bool) -> Option<(&'static str, Value)> {
         let polls = self.view["polls"].as_array()?;
         if polls.iter().any(is_open) {
             return Some(("poll_end", json!({"project": self.project()})));
         }
         let now = live::section(self).map(|s| s["id"].clone());
         let mut planned = polls.iter().filter(|p| p["opened"].is_null());
-        let next = planned
-            .clone()
-            .find(|p| {
-                now.as_ref()
-                    .is_some_and(|n| n.is_number() && p["section"] == *n)
-            })
-            .or_else(|| planned.next())?;
+        let current = planned.clone().find(|p| {
+            now.as_ref()
+                .is_some_and(|n| n.is_number() && p["section"] == *n)
+        });
+        let next = match key {
+            true => current.or_else(|| planned.find(|p| p["section"].is_null())),
+            false => current.or_else(|| planned.next()),
+        }?;
         let args = json!({"project": self.project(), "id": next["id"]});
         Some(("poll_start", args))
     }
 
     /// Sends [`Self::poll_action`], one at a time.
-    pub(super) fn poll_press(&mut self, b: &Backend) {
+    pub(super) fn poll_press(&mut self, b: &Backend, key: bool) {
         if self.polls.busy {
             return;
         }
-        if let Some((op, args)) = self.poll_action() {
+        if let Some((op, args)) = self.poll_action(key) {
             self.polls.busy = true;
             self.polls.failed = None;
             b.send(op, args, "poll_op");
@@ -392,7 +420,7 @@ pub(super) fn panel(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
         return;
     }
     let open = polls.iter().find(|p| is_open(p)).cloned();
-    let action = s.poll_action();
+    let action = s.poll_action(false);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Poll").text_style(theme::section()));
         match (&open, &action) {
@@ -442,9 +470,17 @@ pub(super) fn panel(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
         } else {
             "Start poll"
         };
+        let key = keys::with(ui.ctx(), |k| {
+            k.on.iter()
+                .find(|(m, _)| *m == "poll")
+                .map(|(_, t)| chip(t))
+        });
         ui.horizontal(|ui| {
             if ui.add_enabled(!s.polls.busy, Button::new(word)).clicked() {
-                s.poll_press(b);
+                s.poll_press(b, false);
+            }
+            if let Some(k) = key {
+                ui.label(RichText::new(format!("({k})")).color(theme::DIM));
             }
             if s.polls.busy {
                 ui.spinner();
@@ -518,6 +554,66 @@ mod tests {
             options: options.iter().map(|o| o.to_string()).collect(),
             ..Draft::default()
         }
+    }
+
+    fn poll(id: u64, section: Option<u64>) -> Value {
+        json!({"id": id, "question": format!("Poll {id}"), "options": ["A", "B"],
+            "section": section})
+    }
+
+    fn sent(s: &State) -> Vec<Value> {
+        let a = s.polls.args(&s.view["project"]).unwrap();
+        a["polls"].as_array().unwrap().clone()
+    }
+
+    /// A started poll leaves the drafts, so the next save doesn't send it
+    /// (poll_set refuses a poll that has run), and what's being typed in
+    /// another stays.
+    #[test]
+    fn a_started_poll_leaves_the_drafts_and_the_next_save_goes_through() {
+        let mut s = State {
+            view: json!({"project": "/s", "polls": [poll(1, Some(1)), poll(2, Some(2))]}),
+            ..State::default()
+        };
+        s.polls_seen();
+        assert_eq!(sent(&s).len(), 2);
+        // Typing in poll 2 while poll 1 is started on Live.
+        s.polls.drafts[1].question = "Tea or coffee?".into();
+        s.polls.dirty = true;
+        let mut opened = poll(1, Some(1));
+        opened["opened"] = json!("2026-12-05T14:21:00Z");
+        s.poll_moved(Ok(json!({"project": "/s", "poll": opened})));
+        let polls = sent(&s);
+        assert_eq!(polls.len(), 1, "{polls:?}");
+        assert_eq!(polls[0]["id"], 2);
+        assert_eq!(polls[0]["question"], "Tea or coffee?");
+
+        // Opened elsewhere (the agent, over MCP): gone once the view says.
+        s.polls.dirty = false;
+        s.view["polls"][1]["opened"] = json!("2026-12-05T14:30:00Z");
+        s.polls_seen();
+        assert!(sent(&s).is_empty());
+        // A poll planned elsewhere shows, with nothing typed.
+        s.view["polls"] = json!([poll(3, None)]);
+        s.polls_seen();
+        assert_eq!(sent(&s)[0]["id"], 3);
+    }
+
+    /// The key starts the current section's poll, or one for any time,
+    /// never a later section's; Start does.
+    #[test]
+    fn the_key_never_starts_a_later_sections_poll() {
+        let mut s = State {
+            view: json!({"project": "/s", "section": {"id": 1}, "polls": [poll(2, Some(2))]}),
+            ..State::default()
+        };
+        assert!(s.poll_action(true).is_none());
+        assert_eq!(s.poll_action(false).unwrap().1["id"], 2);
+        s.view["polls"] = json!([poll(2, Some(2)), poll(3, None)]);
+        assert_eq!(s.poll_action(true).unwrap().1["id"], 3);
+        s.view["polls"] = json!([poll(2, Some(2)), poll(3, None), poll(4, Some(1))]);
+        assert_eq!(s.poll_action(true).unwrap().1["id"], 4);
+        assert_eq!(s.poll_action(false).unwrap().1["id"], 4);
     }
 
     #[test]

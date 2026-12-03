@@ -263,6 +263,43 @@ fn a_config_with_only_the_three_mark_keys_gets_the_card_keys_default() {
     assert_eq!(v["keys"]["poll"], "Control+Alt+P");
 }
 
+/// A config from before the poll key whose own key is ⌃⌥P: the poll key is
+/// left off and said, and every other key still works and can be changed.
+#[test]
+fn a_key_already_on_the_poll_keys_default_leaves_only_the_poll_key_off() {
+    let _one = setup();
+    fs::write(
+        config(),
+        "projects = []\n\n[live]\nkeys = { \"1\" = \"Control+Alt+P\" }\n",
+    )
+    .unwrap();
+    let v = run("live_settings", json!({})).unwrap();
+    assert!(v["error"].is_null(), "{v}");
+    assert_eq!(v["keys"]["1"], "Control+Alt+P");
+    assert_eq!(v["keys"]["3"], "Control+Alt+3");
+    assert_eq!(v["keys"]["poll"], "");
+    let off = v["keys_off"].as_str().unwrap();
+    assert!(
+        off.contains("poll key is off") && off.contains("\"1\""),
+        "{off}"
+    );
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"3\": \"Control+Alt+4\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["3"], "Control+Alt+4", "{v}");
+    assert!(v["error"].is_null(), "{v}");
+    // Given a key of its own, it's back.
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"poll\": \"Control+Alt+O\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["poll"], "Control+Alt+O", "{v}");
+    assert!(v["keys_off"].is_null(), "{v}");
+}
+
 #[test]
 fn a_refused_key_already_there_doesnt_block_saving_another() {
     let _one = setup();
