@@ -2,6 +2,7 @@
 //! Linux and Windows.
 
 pub mod agent;
+pub mod story;
 pub mod video;
 
 use std::fs::{self, File};

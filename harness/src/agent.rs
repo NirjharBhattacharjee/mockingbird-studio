@@ -33,9 +33,9 @@ use serde_json::{Value, json};
 
 use crate::video::{Error, Result, State, Video};
 
-/// The built-in tools the agent gets. `--restricted` keeps them inside the
-/// video's folder.
-const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
+/// The built-in tools a step may give the agent. `--restricted` keeps them
+/// inside the video's folder.
+pub const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
 /// Denied by name as well, in case a CLI's restricted mode lets one through.
 const DENIED: [&str; 5] = ["Bash", "PowerShell", "WebFetch", "WebSearch", "Agent"];
 const MOCKINGBIRD: &str = "mockingbird";
@@ -70,14 +70,42 @@ pub struct Agent {
     pub limit: Duration,
 }
 
+/// One step's task, and the tools it gives the agent.
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    /// Studio's own words. Nothing read from the material goes here.
+    pub task: &'static str,
+    /// Built-in tools, from [`FILE_TOOLS`].
+    pub files: &'static [&'static str],
+    /// mockingbird's tools, by their own names, such as `transcribe`.
+    pub mockingbird: &'static [&'static str],
+}
+
+impl Step {
+    fn allows(&self, tool: &str) -> bool {
+        self.files.contains(&tool)
+            || tool
+                .strip_prefix(MOCKINGBIRD_TOOLS)
+                .is_some_and(|t| self.mockingbird.contains(&t))
+    }
+}
+
 /// Every flag Studio gives the agent CLI, in one place. Checked against
 /// `claude --help` 2.1.335.
-pub fn flags(agent: &Agent) -> Vec<String> {
+pub fn flags(agent: &Agent, step: &Step) -> Vec<String> {
+    assert!(
+        step.files.iter().all(|t| FILE_TOOLS.contains(t)),
+        "a step gives only file tools"
+    );
     let program = agent.mockingbird.first().map_or("", String::as_str);
     let args = agent.mockingbird.get(1..).unwrap_or(&[]);
     let mcp = json!({"mcpServers": {MOCKINGBIRD: {"command": program, "args": args}}});
-    let mut allowed = FILE_TOOLS.to_vec();
-    allowed.push("mcp__mockingbird");
+    let mut allowed: Vec<String> = step.files.iter().map(|t| t.to_string()).collect();
+    allowed.extend(
+        step.mockingbird
+            .iter()
+            .map(|t| format!("{MOCKINGBIRD_TOOLS}{t}")),
+    );
     [
         "-p",
         "--output-format",
@@ -85,7 +113,7 @@ pub fn flags(agent: &Agent) -> Vec<String> {
         "--verbose",
         "--restricted",
         "--tools",
-        &FILE_TOOLS.join(","),
+        &step.files.join(","),
         "--disallowedTools",
         &DENIED.join(","),
         "--allowedTools",
@@ -146,7 +174,8 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// Runs the agent on the video's current step and waits for it. Its
+/// Runs the agent on the video's current step and waits for it. The agent
+/// may call only the step's tools: a call to any other stops the run. Its
 /// progress and usage are logged; the video's state is the caller's to
 /// change. An error is a sentence saying what to do.
 ///
@@ -156,7 +185,7 @@ pub enum Outcome {
 pub fn run(
     agent: &Agent,
     video: &mut Video,
-    task: &'static str,
+    task: &Step,
     data: &[(&str, &str)],
     inputs: &[&Path],
     cancel: &Cancel,
@@ -196,7 +225,7 @@ pub fn run(
     }
     let mut cmd = Command::new(name);
     cmd.args(&agent.command[1..])
-        .args(flags(agent))
+        .args(flags(agent, task))
         .current_dir(&base)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -221,7 +250,7 @@ pub fn run(
         })
     })?;
     let mut stdin = child.stdin.take().expect("piped");
-    let input = prompt(task, data);
+    let input = prompt(task.task, data);
     // Fed on the side, so an agent that writes before it reads can't stall us.
     // Dropping it closes stdin: nothing more will come. This thread and the
     // two readers below aren't joined: each ends when its pipe closes, which
@@ -245,7 +274,7 @@ pub fn run(
     let mut stopped = loop {
         match lines.recv_timeout(TICK) {
             Ok(line) => {
-                if let Err(e) = seen.line(&line, step, agent, video) {
+                if let Err(e) = seen.line(&line, step, task, agent, video) {
                     break Some(Stop::Refused(e));
                 }
             }
@@ -267,7 +296,7 @@ pub fn run(
     // Its last lines, such as the result, may still be on their way. Each wait
     // is bounded: on Windows a grandchild the stop missed may hold stdout.
     while let Ok(line) = lines.recv_timeout(Duration::from_secs(1)) {
-        if let Err(e) = seen.line(&line, step, agent, video)
+        if let Err(e) = seen.line(&line, step, task, agent, video)
             && stopped.is_none()
         {
             stopped = Some(Stop::Refused(e));
@@ -307,7 +336,14 @@ struct Seen {
 impl Seen {
     /// Logs one line of the agent's stream-json. Errors on anything that
     /// must stop the run. Lines that aren't JSON are skipped.
-    fn line(&mut self, line: &[u8], step: State, agent: &Agent, video: &mut Video) -> Result<()> {
+    fn line(
+        &mut self,
+        line: &[u8],
+        step: State,
+        task: &Step,
+        agent: &Agent,
+        video: &mut Video,
+    ) -> Result<()> {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return Ok(());
         };
@@ -318,7 +354,7 @@ impl Seen {
                 let mut odd: Vec<&str> = tools
                     .iter()
                     .map(|t| t.as_str().unwrap_or("?"))
-                    .filter(|t| !FILE_TOOLS.contains(t) && !t.starts_with(MOCKINGBIRD_TOOLS))
+                    .filter(|t| !task.files.contains(t) && !t.starts_with(MOCKINGBIRD_TOOLS))
                     .collect();
                 let servers = v["mcp_servers"].as_array().unwrap_or(&none);
                 for s in servers {
@@ -392,6 +428,11 @@ impl Seen {
                                 return Err(Error(format!(
                                     "The agent gave {name} the path {}, outside the video's folder, so the run was stopped. Run the step again.",
                                     cut(path)
+                                )));
+                            }
+                            if !task.allows(name) {
+                                return Err(Error(format!(
+                                    "The agent called {name}, which the {step} step doesn't give it, so the run was stopped. Run the step again."
                                 )));
                             }
                             video.progress(step, &format!("uses {name}"))?;
@@ -779,13 +820,18 @@ fn stop(child: &mut Child) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::video::{Event, LOG, read_log};
     use std::fs;
     use std::path::Path;
 
     const TASK: &str = "Write story.json from the transcript.";
+    const STEP: Step = Step {
+        task: TASK,
+        files: &FILE_TOOLS,
+        mockingbird: &["frames", "render", "transcribe"],
+    };
 
     fn this_test_binary(mode: &str) -> Vec<String> {
         vec![
@@ -800,7 +846,7 @@ mod tests {
     /// The fake agent CLI is this test binary again, running only
     /// [`fake_agent`], which acts out `mode`. Studio's flags come after `--`,
     /// where the test harness takes them as names of tests to run.
-    fn fake(mode: &str, limit: Duration) -> Agent {
+    pub(crate) fn fake(mode: &str, limit: Duration) -> Agent {
         let mut command = this_test_binary(mode);
         command.push("--".into());
         Agent {
@@ -884,6 +930,26 @@ mod tests {
                      "input": {"ops": [{"op": "set", "look": {"skipped": true}}]}}]}}));
                 forever();
             }
+            "denied" => {
+                init(&good);
+                say(json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "mcp__mockingbird__music", "input": {}}]}}));
+                forever();
+            }
+            // Replies with reply.txt from the video's folder, as a step's
+            // agent would with its result.
+            "reply" => {
+                // A CLI that honours --tools.
+                let files = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
+                let mut tools: Vec<&str> = files.split(',').collect();
+                tools.push("mcp__mockingbird__transcribe");
+                init(&tools);
+                say(json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "mcp__mockingbird__transcribe", "input": {}}]}}));
+                let reply = fs::read_to_string("reply.txt").unwrap();
+                say(json!({"type": "result", "is_error": false, "result": reply,
+                    "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}));
+            }
             "silent" => say(json!({"type": "assistant", "message": {"content": []}})),
             "fail" => {
                 eprintln!("Not logged in. Run claude login.");
@@ -928,7 +994,7 @@ mod tests {
         let out = run(
             &fake(mode, Duration::from_secs(60)),
             &mut v,
-            TASK,
+            &STEP,
             &[],
             &[],
             &Cancel::default(),
@@ -943,7 +1009,7 @@ mod tests {
         let mcp =
             json!({"mcpServers": {"mockingbird": {"command": "mockingbird", "args": ["mcp"]}}});
         assert_eq!(
-            flags(&agent),
+            flags(&agent, &STEP),
             [
                 "-p",
                 "--output-format",
@@ -955,7 +1021,7 @@ mod tests {
                 "--disallowedTools",
                 "Bash,PowerShell,WebFetch,WebSearch,Agent",
                 "--allowedTools",
-                "Read,Write,Edit,Glob,Grep,mcp__mockingbird",
+                "Read,Write,Edit,Glob,Grep,mcp__mockingbird__frames,mcp__mockingbird__render,mcp__mockingbird__transcribe",
                 "--permission-mode",
                 "dontAsk",
                 "--permission-prompts",
@@ -974,7 +1040,7 @@ mod tests {
         let mut v = video("ok");
         let agent = fake("ok", Duration::from_secs(60));
         let data = [("transcript", "hello")];
-        let out = run(&agent, &mut v, TASK, &data, &[], &Cancel::default()).unwrap();
+        let out = run(&agent, &mut v, &STEP, &data, &[], &Cancel::default()).unwrap();
         assert_eq!(out, Outcome::Done("story.json written".into()));
 
         // The fake wrote seen.json in its working directory: the video's.
@@ -987,7 +1053,7 @@ mod tests {
             .map(|a| a.as_str().unwrap())
             .collect();
         let after = args.iter().position(|a| *a == "--").unwrap() + 1;
-        let flags = flags(&agent);
+        let flags = flags(&agent, &STEP);
         assert_eq!(
             args[after..],
             flags.iter().map(String::as_str).collect::<Vec<_>>()
@@ -1039,7 +1105,7 @@ mod tests {
             run(
                 &call(name, input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &inputs,
                 &Cancel::default(),
@@ -1103,7 +1169,7 @@ mod tests {
             let err = run(
                 &fake("ok", Duration::from_secs(60)),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1123,7 +1189,7 @@ mod tests {
             let err = run(
                 &fake("ok", Duration::from_secs(60)),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1144,7 +1210,7 @@ mod tests {
             let err = run(
                 &call(name, input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1174,7 +1240,7 @@ mod tests {
             let err = run(
                 &call("Write", input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1189,7 +1255,7 @@ mod tests {
             let err = run(
                 &call("Write", input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1220,7 +1286,7 @@ mod tests {
                 run(
                     &call("Write", input),
                     &mut v,
-                    TASK,
+                    &STEP,
                     &[],
                     &[],
                     &Cancel::default()
@@ -1237,7 +1303,7 @@ mod tests {
             let err = run(
                 &call("Edit", input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default(),
@@ -1253,7 +1319,7 @@ mod tests {
             run(
                 &call("Edit", input),
                 &mut v,
-                TASK,
+                &STEP,
                 &[],
                 &[],
                 &Cancel::default()
@@ -1271,7 +1337,7 @@ mod tests {
         let err = run(
             &call("Edit", input),
             &mut v,
-            TASK,
+            &STEP,
             &[],
             &[],
             &Cancel::default(),
@@ -1366,7 +1432,7 @@ mod tests {
         let cancel = Cancel::default();
         let c = cancel.clone();
         let agent = fake("hang", Duration::from_secs(600));
-        let runner = thread::spawn(move || run(&agent, &mut v, TASK, &[], &[], &c));
+        let runner = thread::spawn(move || run(&agent, &mut v, &STEP, &[], &[], &c));
         grandchild_dies(&dir, || {
             cancel.cancel();
             assert_eq!(runner.join().unwrap(), Ok(Outcome::Cancelled));
@@ -1379,7 +1445,8 @@ mod tests {
         let mut v = video("late");
         let dir = v.dir().to_path_buf();
         let agent = fake("hang", Duration::from_secs(5));
-        let runner = thread::spawn(move || run(&agent, &mut v, TASK, &[], &[], &Cancel::default()));
+        let runner =
+            thread::spawn(move || run(&agent, &mut v, &STEP, &[], &[], &Cancel::default()));
         grandchild_dies(&dir, || {
             let err = runner.join().unwrap().unwrap_err();
             assert_eq!(
@@ -1405,6 +1472,27 @@ mod tests {
             "{err}"
         );
         assert_eq!(go("silent").unwrap_err(), unchecked());
+        assert_eq!(
+            go("denied").unwrap_err().0,
+            "The agent called mcp__mockingbird__music, which the story step doesn't give it, so the run was stopped. Run the step again."
+        );
+        // A built-in tool the step doesn't give is refused when it's offered.
+        let mut v = video("files");
+        let read_only = Step {
+            files: &["Read", "Glob"],
+            ..STEP
+        };
+        let err = run(
+            &fake("ok", Duration::from_secs(60)),
+            &mut v,
+            &read_only,
+            &[],
+            &[],
+            &Cancel::default(),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("(Write, Edit, Grep)"), "{err}");
+        fs::remove_dir_all(v.dir()).unwrap();
 
         let err = go("fail").unwrap_err().0;
         assert!(
@@ -1432,14 +1520,14 @@ mod tests {
         let mut v = video("missing");
         let mut agent = fake("ok", Duration::from_secs(1));
         agent.command = vec!["studio-no-such-agent-cli".into()];
-        let err = run(&agent, &mut v, TASK, &[], &[], &Cancel::default()).unwrap_err();
+        let err = run(&agent, &mut v, &STEP, &[], &[], &Cancel::default()).unwrap_err();
         assert!(
             err.0
                 .starts_with("Couldn't find the agent CLI `studio-no-such-agent-cli`"),
             "{err}"
         );
         agent.command.clear();
-        assert!(run(&agent, &mut v, TASK, &[], &[], &Cancel::default()).is_err());
+        assert!(run(&agent, &mut v, &STEP, &[], &[], &Cancel::default()).is_err());
         fs::remove_dir_all(v.dir()).unwrap();
     }
 }
