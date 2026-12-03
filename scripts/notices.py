@@ -138,6 +138,8 @@ def main(out):
         "mockingbird studio is licensed under AGPL-3.0-only (the file LICENSE).",
         "It's built from the crates and fonts below, each under its own licence.",
         "The binary also links the Rust standard library (MIT OR Apache-2.0).",
+        "A crate with no licence file gets the standard text, with its Cargo authors",
+        "after 'copyright'. That field isn't a copyright notice the crate gave.",
         "", rule, "Fonts built into the app (from epaint_default_fonts)", rule, "",
     ]
     for font, (licence, owner) in FONTS.items():
