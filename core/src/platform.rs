@@ -397,7 +397,8 @@ pub(crate) fn platform_remove(a: &Args, via: Via) -> Result<Value> {
 }
 
 /// `platform_key_set`: the key goes into the Keychain. The reply says only
-/// that it's there. A live stream's output that failed is tried again.
+/// that it's there. A live stream's output that failed is tried again, and
+/// one that's reconnecting uses it on its next try.
 pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
     not_over_mcp(via, "platform_key_set")?;
     let name = a.text("name");

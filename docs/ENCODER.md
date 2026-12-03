@@ -531,10 +531,13 @@ and video messages, and the acknowledgements a server expects.
   `failed` output that says why. A key refused on the very first try is
   `failed` too, and isn't tried again until `platform_key_set` sets its
   key: the `key` command, `{"platform": "youtube"}`, has a live encoder read
-  that failed platform's URL and key again. It brings back only an output
-  the `record` command named, whose platform is still on. After any other try, or in an
-  encoder started again mid-stream (`"restarted": true`), a refusal is a
-  drop like any other: the server may still hold the session before. Each output's status line also has `dropped_frames`, and
+  that platform's URL and key again if its output is `failed` or
+  `reconnecting`. A failed one starts again; a reconnecting one uses them
+  on its next try. Both only for an output the `record` command named,
+  whose platform is still on. After any other try, or in an encoder
+  started again mid-stream (`"restarted": true`), a refusal is a drop like
+  any other: the server may still hold the session before. Each output's
+  status line also has `dropped_frames`, and
   `dropped` is their share of the video frames it was given. Frames before
   its first keyframe aren't counted.
 - A connection whose server stops sending, though it acknowledged before,

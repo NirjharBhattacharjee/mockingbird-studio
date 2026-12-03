@@ -123,9 +123,11 @@ While live, the line at the top says how each platform is:
 | `failed` | Nothing more is tried. Usually the platform refused the key, or there's none |
 
 For a failed platform, paste a new key under the line and press **Save key**.
-Studio tries it again at once. It does that only for a platform this stream
-was started with and that's still on. A stream started with Record only goes
-nowhere, whatever key you paste.
+Studio tries it again at once. If a platform changes your key while it's
+reconnecting, save the new one under **Settings**, **Platforms**, or with
+`platform-key-set`: Studio uses it on the next try. It does both only for a
+platform this stream was started with and that's still on. A stream started
+with Record only goes nowhere, whatever key you paste.
 
 **End stream** closes every platform and finishes the recording:
 

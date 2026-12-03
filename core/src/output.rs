@@ -97,6 +97,8 @@ struct Queue {
     /// What a new connection is sent first: the metadata and the
     /// sequence headers.
     head: Vec<Packet>,
+    /// The URL and key the next try takes, set since the last one.
+    next: Option<(String, String)>,
     /// Closing: what's queued is sent until then.
     stop: Option<Instant>,
 }
@@ -252,7 +254,7 @@ impl Shared {
     }
 }
 
-fn run(t: Target, s: Arc<Shared>) {
+fn run(mut t: Target, s: Arc<Shared>) {
     let (mut tries, mut again) = (0, false);
     loop {
         s.set(
@@ -263,6 +265,9 @@ fn run(t: Target, s: Arc<Shared>) {
             },
             None,
         );
+        if let Some((url, key)) = lock(&s.queue).next.take() {
+            (t.url, t.key) = (url, key);
+        }
         let error = match Publisher::connect(&t.platform, &t.url, &t.key) {
             // A refusal on the first try is a bad key. After that, or after
             // an encoder that died, the server may still hold a session: a
@@ -364,6 +369,18 @@ impl Output {
     /// Whether it has failed and sends nothing more.
     pub fn ended(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Whether it lost its connection, or couldn't make one, and is
+    /// trying again.
+    pub fn reconnecting(&self) -> bool {
+        lock(&self.shared.state).state == "reconnecting"
+    }
+
+    /// Has an output that's still trying take `t`'s URL and key from its
+    /// next try on. Its layout stays.
+    pub fn retarget(&self, t: Target) {
+        lock(&self.shared.queue).next = Some((t.url, t.key));
     }
 
     /// Queues a packet; never waits on the connection.
@@ -514,7 +531,7 @@ pub fn open(names: &[String], layouts: &[&str], restarted: bool) -> Vec<Output> 
         .collect()
 }
 
-/// A failed output's target, read again after its key was set: refused as
+/// An output's target, read again after its key was set: refused as
 /// `open` would be, for a platform that's off now.
 pub fn again(name: &str, layouts: &[String]) -> Result<Target> {
     let said = |e: String| format!("{name}: {e}");

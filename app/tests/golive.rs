@@ -682,3 +682,40 @@ fn a_second_key_set_during_a_try_isnt_lost() {
     assert_eq!(of(&conns, "key-A3-SECRET").len(), 1);
     h.end();
 }
+
+/// Issue #229: a key set while an output is reconnecting is used on its
+/// next try. One turned off since goes on with the key it had.
+#[test]
+fn a_key_set_while_reconnecting_is_used_on_the_next_try() {
+    // Both keys are taken once, then refused: after the encoder that
+    // replaces a dead one, that's a reconnect, tried again and again.
+    let (url, conns) = ingest(|key, before| Rules {
+        refuse: (key == A || key == B) && before > 0,
+        ..Rules::default()
+    });
+    let h = Home::new("rekey", &url);
+    h.start(&[]).unwrap();
+    h.live(&["a", "b"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    h.start(&[]).unwrap();
+    wait_for("both reconnecting", || {
+        let e = h.encoder();
+        ["a", "b"]
+            .iter()
+            .all(|n| output(&e, n)["state"] == "reconnecting")
+    });
+    h.cli(&["platform-set", "--name", "b", "--on", "no"])
+        .unwrap();
+    h.key("b", "key-B2-SECRET");
+    h.key("a", "key-A2-SECRET");
+    h.live(&["a"]);
+    assert_eq!(of(&conns, "key-A2-SECRET").len(), 1);
+    let tried = of(&conns, B).len();
+    wait_for("b's next try", || of(&conns, B).len() > tried);
+    assert!(of(&conns, "key-B2-SECRET").is_empty());
+    assert_eq!(output(&h.encoder(), "b")["state"], "reconnecting");
+    h.end();
+    let log = fs::read_to_string(h.root.join("encoder/log.txt")).unwrap();
+    assert!(!log.contains("SECRET"), "{log}");
+}
