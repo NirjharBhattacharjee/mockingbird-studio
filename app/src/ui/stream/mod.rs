@@ -6,6 +6,7 @@
 mod after;
 pub mod live;
 mod plan;
+mod poll;
 mod setup;
 
 use std::collections::HashMap;
@@ -41,6 +42,8 @@ pub struct State {
     items: Vec<plan::Item>,
     /// An item changed since the last save.
     dirty: bool,
+    /// The polls planned, as typed, and Live's Start and End.
+    polls: poll::Polls,
     title: String,
     /// Why Go live was refused, said by the button.
     start_error: Option<String>,
@@ -204,6 +207,7 @@ impl State {
     fn show(&mut self, mut v: Value) {
         if v["project"] != self.view["project"] {
             self.items = plan::items(&v);
+            self.polls = poll::Polls::of(&v);
             self.labels.clear();
             self.status = Value::Null;
             self.chat.clear();
@@ -235,6 +239,7 @@ impl State {
             self.warning = None;
         }
         self.view = v;
+        self.polls_seen();
     }
 
     /// Plan or Set up. The plan is saved on the way, as leaving its fields
@@ -276,6 +281,11 @@ impl State {
 
     /// Takes a reply. A refusal is already a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>, b: &Backend) {
+        match to {
+            "polls" => return self.polls_saved(result, b),
+            "poll_op" => return self.poll_moved(result),
+            _ => {}
+        }
         match to {
             "poll" => self.polling = false,
             "plan" | "plan_start" => self.saving = false,
@@ -527,6 +537,17 @@ pub fn tick(ctx: &Context) {
                 json!({"project": s.project(), "id": sec["id"]}),
                 "tick",
             );
+        }
+    });
+}
+
+/// What the `poll` key does: ends the open poll, or starts the current
+/// section's planned one, or one planned for any time. Nothing when no
+/// stream is live.
+pub fn poll_key(ctx: &Context) {
+    with(ctx, |s, b| {
+        if s.live() {
+            s.poll_press(b, true);
         }
     });
 }

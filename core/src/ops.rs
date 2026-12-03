@@ -715,7 +715,7 @@ pub const OPS: &[Op] = &[
             opt(
                 "keys",
                 Text,
-                "JSON from 1, 3 or 5 minutes, next (tick the current section) or card (hide or show the plan card) to key, such as {\"1\": \"Control+Alt+1\", \"next\": \"Command+Shift+Right\"}. Each needs Control or Command, and no two are the same. An empty key goes back to its default.",
+                "JSON from 1, 3 or 5 minutes, next (tick the current section) card (hide or show the plan card) or poll (open the next planned poll, or close the open one) to key, such as {\"1\": \"Control+Alt+1\", \"next\": \"Command+Shift+Right\"}. Each needs Control or Command, and no two are the same. An empty key goes back to its default.",
             ),
             opt(
                 "pad_seconds",

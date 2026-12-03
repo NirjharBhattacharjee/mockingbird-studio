@@ -705,11 +705,26 @@ fn studio(name: &str, args: &Value) -> Result<Value, String> {
     Ok(v)
 }
 
+/// Poll 1 of [`studio`]'s encoder, planned and opened with the real
+/// operations, so the panel counts it.
+fn poll_open(dir: &Path) {
+    let polls =
+        json!([{"question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"]}]);
+    ops::dispatch(
+        "poll_set",
+        &json!({"project": dir, "polls": polls}),
+        Via::Mcp,
+    )
+    .unwrap();
+    ops::dispatch("poll_start", &json!({"project": dir, "id": 1}), Via::Mcp).unwrap();
+}
+
 #[test]
 fn studio_health_line_tabs_chat_and_next() {
     let _one = setup();
     let dir = planned(json!([{"title": "Q&A", "minutes": 20}, {"title": "Tease next week"}]));
     ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    poll_open(&dir);
     two_messages(&dir);
     let mut h = open(studio);
     until(&mut h, "the outputs", |h| {
@@ -726,6 +741,10 @@ fn studio_health_line_tabs_chat_and_next() {
     assert!(h.query_by_label("OBS recording").is_none());
     h.get_by_label("Horizontal · what YouTube and X get");
     h.get_by_label("What next?");
+    // The encoder's count of the open poll.
+    h.get_by_label("2 Chat replay");
+    h.get_by_label("30");
+    h.get_by_label("End poll");
     // The counts on the tabs.
     h.get_by_label("Chat 2");
     h.get_by_label("Marks 0");
@@ -1026,6 +1045,15 @@ fn snapshots_stream() {
         {"title": "দর্শকদের প্রশ্ন: স্ক্রিপ্ট আর ক্ষমতা", "minutes": 20},
         {"title": "Tease next week", "minutes": 5},
     ]));
+    let v = ops::dispatch("stream_status", &json!({"project": project}), Via::Mcp).unwrap();
+    let polls = json!([{"question": "What next?", "options": ["Shorts", "Chat replay", "Thumbnails"],
+        "section": v["plan"][1]["id"], "seconds": 60}]);
+    ops::dispatch(
+        "poll_set",
+        &json!({"project": project, "polls": polls}),
+        Via::Mcp,
+    )
+    .unwrap();
     // Clicks are off at 2x, so Set up is reached at 1x.
     let mut h = open(obs_live);
     until(&mut h, "the plan", |h| {
@@ -1069,6 +1097,7 @@ fn snapshots_stream() {
     ]));
     run("stream_start", json!({"project": project}));
     run("mark", json!({"minutes": 3}));
+    poll_open(&project);
     two_messages(&project);
     let mut h = open_at(studio, 2.0);
     stream::with(&h.ctx, |s, _| s.tab = Tab::Chat);
@@ -1317,4 +1346,120 @@ fn obs_off_and_setup_not_done_an_ended_stream_still_shows() {
         h.query_by_label_contains("Your clips are").is_some()
     });
     assert!(h.query_by_label(WELCOME).is_none());
+}
+
+/// The ops the window sent, by name, for the poll tests.
+static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn counting(name: &str, args: &Value) -> Result<Value, String> {
+    if name.starts_with("poll_") {
+        SENT.lock().unwrap().push(name.into());
+    }
+    obs_check_up(name, args)
+}
+
+/// The plan's poll editor: a poll under a section is saved with poll_set,
+/// and one with a single option isn't, and says why.
+#[test]
+fn a_poll_under_a_section_is_saved_and_one_option_is_refused() {
+    let _one = setup();
+    let dir = planned(json!([{"title": "Q&A", "minutes": 20}]));
+    let mut h = open(obs_check_up);
+    until(&mut h, "the section saved", |h| {
+        h.query_by_label("+ poll").is_some() && stream::with(&h.ctx, |s, _| s.view.is_object())
+    });
+    press(&mut h, "+ poll");
+    type_in(&mut h, "▣ Poll", "What next?");
+    type_in(&mut h, "Option 1", "Shorts");
+    // Left with one option: refused here, nothing written.
+    type_in(&mut h, "open for", "60");
+    until(&mut h, "the refusal", |h| {
+        h.query_by_label_contains("a poll needs at least two options")
+            .is_some()
+    });
+    let file = dir.join("project.toml");
+    assert!(!fs::read_to_string(&file).unwrap().contains("[[poll]]"));
+    type_in(&mut h, "Option 2", "Chat replay");
+    type_in(&mut h, "Option 1", "");
+    until(&mut h, "the poll in project.toml", |_| {
+        fs::read_to_string(&file).unwrap().contains("[[poll]]")
+    });
+    assert!(h.query_by_label_contains("at least two options").is_none());
+    let v = ops::dispatch("stream_status", &json!({"project": dir}), Via::Mcp).unwrap();
+    let poll = &v["polls"][0];
+    assert_eq!(poll["question"], "What next?", "{v}");
+    assert_eq!(poll["options"], json!(["Shorts", "Chat replay"]));
+    assert_eq!(poll["seconds"], 60);
+    assert_eq!(poll["section"], v["plan"][0]["id"]);
+}
+
+/// Live's Start and End, and the `poll` key, call poll_start and poll_end.
+#[test]
+fn start_end_and_the_poll_key_call_the_operations() {
+    let _one = setup();
+    SENT.lock().unwrap().clear();
+    let dir = planned(json!([{"title": "Q&A"}]));
+    let polls = json!([
+        {"question": "What next?", "options": ["Shorts", "Chat replay"], "seconds": 60},
+        {"question": "Tea or coffee?", "options": ["Tea", "Coffee"]},
+    ]);
+    ops::dispatch(
+        "poll_set",
+        &json!({"project": dir, "polls": polls}),
+        Via::Mcp,
+    )
+    .unwrap();
+    ops::dispatch("stream_start", &json!({"project": dir}), Via::Mcp).unwrap();
+    let mut h = open(counting);
+    until(&mut h, "the keys on", keys_on);
+    assert!(keys::with(&h.ctx, |k| k
+        .on
+        .iter()
+        .any(|(m, t)| *m == "poll" && t == "Control+Alt+P")));
+    h.get_by_label("Next: What next?");
+    press(&mut h, "Start poll");
+    until(&mut h, "the poll open", |h| {
+        h.query_by_label("End poll").is_some()
+    });
+    h.get_by_label("Votes are counted when it ends.");
+    press(&mut h, "End poll");
+    until(&mut h, "the result", |h| {
+        h.query_by_label("Last poll: What next?").is_some()
+    });
+    // The key opens the next one and closes it.
+    keys::pressed(&h.ctx, "poll");
+    until(&mut h, "the second open", |h| {
+        h.query_by_label("Tea or coffee?").is_some()
+    });
+    keys::pressed(&h.ctx, "poll");
+    until(&mut h, "the second closed", |h| {
+        h.query_by_label("Last poll: Tea or coffee?").is_some()
+    });
+    assert_eq!(
+        *SENT.lock().unwrap(),
+        ["poll_start", "poll_end", "poll_start", "poll_end"]
+    );
+    let toml = fs::read_to_string(dir.join("project.toml")).unwrap();
+    assert_eq!(toml.matches("closed = ").count(), 2, "{toml}");
+    fs::remove_file(home().join("live")).unwrap();
+}
+
+/// After the stream, each poll that ran with its count.
+#[test]
+fn after_the_stream_each_polls_result() {
+    let _one = setup();
+    let dir = ended_stream();
+    let file = dir.join("project.toml");
+    let poll = "\n[[poll]]\nid = 1\nquestion = \"What next?\"\noptions = [\"Shorts\", \"Chat replay\"]\nopened = \"2026-12-05T14:21:00Z\"\nclosed = \"2026-12-05T14:22:00Z\"\nvotes = [12, 30]\n";
+    let mut toml = fs::read_to_string(&file).unwrap();
+    toml.push_str(poll);
+    fs::write(&file, toml).unwrap();
+    scene(json!({}), json!([]));
+    let mut h = open(after);
+    until(&mut h, "the result", |h| {
+        h.query_by_label("42 votes").is_some()
+    });
+    h.get_by_label("What next?");
+    h.get_by_label("2 Chat replay");
+    snap(&mut h, "stream-after-polls");
 }

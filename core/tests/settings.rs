@@ -63,7 +63,7 @@ fn live_settings_round_trips_and_keeps_the_rest() {
     assert_eq!(
         v["keys"],
         json!({"1": "Command+Shift+1", "3": "Control+Alt+3", "5": "Control+Alt+9",
-            "next": "Control+Alt+Right", "card": "Control+Alt+0"})
+            "next": "Control+Alt+Right", "card": "Control+Alt+0", "poll": "Control+Alt+P"})
     );
     assert_eq!(v["pad_seconds"], 4.5);
     assert_eq!(v["language"], "bn");
@@ -260,6 +260,44 @@ fn a_config_with_only_the_three_mark_keys_gets_the_card_keys_default() {
     assert_eq!(v["keys"]["1"], "Command+Shift+1");
     assert_eq!(v["keys"]["next"], "Control+Alt+Right");
     assert_eq!(v["keys"]["card"], "Control+Alt+0");
+    assert_eq!(v["keys"]["poll"], "Control+Alt+P");
+}
+
+/// A config from before the poll key whose own key is ⌃⌥P: the poll key is
+/// left off and said, and every other key still works and can be changed.
+#[test]
+fn a_key_already_on_the_poll_keys_default_leaves_only_the_poll_key_off() {
+    let _one = setup();
+    fs::write(
+        config(),
+        "projects = []\n\n[live]\nkeys = { \"1\" = \"Control+Alt+P\" }\n",
+    )
+    .unwrap();
+    let v = run("live_settings", json!({})).unwrap();
+    assert!(v["error"].is_null(), "{v}");
+    assert_eq!(v["keys"]["1"], "Control+Alt+P");
+    assert_eq!(v["keys"]["3"], "Control+Alt+3");
+    assert_eq!(v["keys"]["poll"], "");
+    let off = v["keys_off"].as_str().unwrap();
+    assert!(
+        off.contains("poll key is off") && off.contains("\"1\""),
+        "{off}"
+    );
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"3\": \"Control+Alt+4\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["3"], "Control+Alt+4", "{v}");
+    assert!(v["error"].is_null(), "{v}");
+    // Given a key of its own, it's back.
+    let v = run(
+        "live_settings",
+        json!({"keys": "{\"poll\": \"Control+Alt+O\"}"}),
+    )
+    .unwrap();
+    assert_eq!(v["keys"]["poll"], "Control+Alt+O", "{v}");
+    assert!(v["keys_off"].is_null(), "{v}");
 }
 
 #[test]

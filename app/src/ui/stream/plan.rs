@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::super::backend::Backend;
 use super::super::settings;
 use super::super::theme;
-use super::State;
+use super::{State, poll};
 
 /// The most points a section holds, and the longest point: core's limits.
 const POINTS: usize = 8;
@@ -191,6 +191,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
     let mut selected: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
     let mut full: Option<usize> = ui.data(|d| d.get_temp(full_id)).flatten();
     let (mut save, mut moved, mut gone) = (false, None, None);
+    let mut polls_save = false;
     let n = s.items.len();
     let starts = starts(&s.items);
     for (i, item) in s.items.iter_mut().enumerate() {
@@ -289,6 +290,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                     s.dirty = true;
                     save = true;
                 }
+                polls_save |= poll::plan(&mut s.polls, item.id, ui);
                 ui.horizontal(|ui| {
                     ui.add_space(64.0);
                     let titled = !item.title.trim().is_empty();
@@ -306,6 +308,7 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
                             full = Some(i);
                         }
                     }
+                    poll::add(&mut s.polls, item.id, ui);
                     if full == Some(i) {
                         ui.label(
                             RichText::new(format!(
@@ -330,7 +333,8 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         save = true;
     }
     if let Some(i) = gone {
-        s.items.remove(i);
+        let item = s.items.remove(i);
+        s.drop_polls_of(item.id, b);
         if i < selected {
             selected -= 1;
         }
@@ -338,6 +342,10 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context) {
         s.dirty = true;
         save = true;
     }
+    if polls_save {
+        s.save_polls(b);
+    }
+    poll::plan_rest(s, b, ui);
     if ui.button("+ Add a section").clicked() {
         s.items.push(Item::default());
         selected = s.items.len() - 1;

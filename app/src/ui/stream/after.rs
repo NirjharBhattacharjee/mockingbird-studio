@@ -184,6 +184,8 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
             }
         });
     }
+    super::poll::results(s, ui);
+    ui.add_space(8.0);
     if past("cuts") {
         let n = step("cuts")["output"].as_array().map_or(0, Vec::len);
         ui.horizontal(|ui| {
