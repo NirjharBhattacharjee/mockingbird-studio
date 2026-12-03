@@ -7,6 +7,7 @@ mod ingest;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -344,4 +345,88 @@ layout = "vertical"
     );
     let last: Vec<_> = outs.into_iter().map(Output::close).collect();
     assert_eq!(last[0]["state"], "failed", "{}", last[0]);
+}
+
+/// Issue #240: an output waiting to try again takes a new key at once, and
+/// a refusal of it is a bad key, though one of the key before wasn't.
+#[test]
+fn a_new_key_is_tried_at_once_and_refused_it_fails() {
+    let (url, conns) = ingest(|key, _| Rules {
+        refuse: key != "key-GOOD-SECRET",
+        ..Rules::default()
+    });
+    // Started again mid-stream, so the old key's refusals are tried again.
+    let waiting = || {
+        let o = Output::start(Target {
+            restarted: true,
+            ..target(&url, "youtube", A)
+        });
+        // Three tries in, the next is 4 seconds off.
+        let seen = of(&conns, A).len();
+        wait_for("three refusals", || of(&conns, A).len() == seen + 3);
+        thread::sleep(Duration::from_millis(500));
+        o
+    };
+    let within = |o: &Output, state: &str| {
+        let began = Instant::now();
+        wait_for(state, || o.view()["state"] == state);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(2), "{state} took {took:?}");
+    };
+
+    // The same key set again is tried at once, and is still no bad key.
+    let o = waiting();
+    let seen = of(&conns, A).len();
+    assert!(o.retarget(target(&url, "youtube", A)).is_none());
+    wait_for("the try", || of(&conns, A).len() > seen);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(o.view()["state"], "reconnecting");
+
+    assert!(o.retarget(target(&url, "youtube", B)).is_none());
+    within(&o, "failed");
+    let error = o.view()["error"].to_string();
+    assert!(error.contains("refused the stream key"), "{error}");
+    assert!(!error.contains("SECRET"), "{error}");
+    assert_eq!(of(&conns, B).len(), 1);
+    // Given up, it hands the next one back.
+    assert!(o.retarget(target(&url, "youtube", A)).is_some());
+    o.close();
+
+    let o = waiting();
+    assert!(
+        o.retarget(target(&url, "youtube", "key-GOOD-SECRET"))
+            .is_none()
+    );
+    within(&o, "live");
+    o.close();
+}
+
+/// A key set while the new one before it is being tried isn't lost when
+/// that one is refused.
+#[test]
+fn a_key_set_during_a_try_that_is_refused_is_tried_next() {
+    static TRYING: AtomicBool = AtomicBool::new(false);
+    let (url, _conns) = ingest(|key, _| {
+        if key == B {
+            TRYING.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(1));
+        }
+        Rules {
+            refuse: key != "key-GOOD-SECRET",
+            ..Rules::default()
+        }
+    });
+    let o = Output::start(Target {
+        restarted: true,
+        ..target(&url, "youtube", A)
+    });
+    wait_for("reconnecting", || o.reconnecting());
+    assert!(o.retarget(target(&url, "youtube", B)).is_none());
+    wait_for("the try", || TRYING.load(Ordering::Relaxed));
+    assert!(
+        o.retarget(target(&url, "youtube", "key-GOOD-SECRET"))
+            .is_none()
+    );
+    wait_for("live", || o.view()["state"] == "live");
+    o.close();
 }

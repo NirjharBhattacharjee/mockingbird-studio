@@ -11,7 +11,8 @@
 //! The `record` command's `platforms` are sent to as well, each on its own
 //! connection (core's output.rs), and YouTube's chat is read while the
 //! output that reads it is connected. While live, the `key` command
-//! (`{"platform": …}`) has that platform's output try again, if it failed.
+//! (`{"platform": …}`) has that platform's output try again, if it failed
+//! or is reconnecting.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -518,15 +519,21 @@ fn serve() -> Result<bool, String> {
                 let Some(o) = outputs.iter_mut().find(|o| o.platform == name) else {
                     continue;
                 };
-                if !o.ended() {
-                    // Still trying. One turned off since, or with no key,
-                    // goes on as it was.
-                    match t {
-                        Ok(t) => o.retarget(t),
-                        Err(e) => eprintln!("encoder: {e}"),
+                // An output still trying takes it itself. So does one that has
+                // connected since the read began: it keeps the newest key for
+                // when that connection drops.
+                let t = match t {
+                    Ok(t) => match o.retarget(t) {
+                        Some(t) => Ok(t),
+                        None => continue,
+                    },
+                    // One turned off since, or with no key, goes on as it was.
+                    Err(e) if !o.ended() => {
+                        eprintln!("encoder: {e}");
+                        continue;
                     }
-                    continue;
-                }
+                    Err(e) => Err(e),
+                };
                 *o = match t {
                     Ok(t) => {
                         // It's sent somewhere now.

@@ -506,8 +506,8 @@ pub(crate) fn late_live(folder: &Path, platforms: &[String]) -> Option<Value> {
 }
 
 /// For `platform_key_set`: a live encoder tries the platform again, if its
-/// output has failed. The key isn't in the command: the encoder reads it
-/// from the Keychain.
+/// output has failed or is reconnecting. The key isn't in the command: the
+/// encoder reads it from the Keychain.
 pub(crate) fn key_set(platform: &str) -> Result<()> {
     match status()["state"].as_str() {
         Some("live") => command_with("key", json!({ "platform": platform })),
