@@ -287,6 +287,12 @@ impl State {
     }
 }
 
+/// Whether the configured encoder is OBS. The encoder's status can't say:
+/// Studio's hasn't arrived yet in the first second of a stream.
+fn obs(ui: &Ui) -> bool {
+    settings::with(ui.ctx(), |st, _| st.live["encoder"] != "studio")
+}
+
 fn is_open(p: &Value) -> bool {
     p["opened"].is_string() && p["closed"].is_null()
 }
@@ -392,8 +398,7 @@ pub(super) fn plan(polls: &mut Polls, section: Option<u64>, ui: &mut Ui) -> bool
 /// Polls planned for any time, which no section holds, and why the last
 /// save was refused.
 pub(super) fn plan_rest(s: &mut State, b: &Backend, ui: &mut Ui) {
-    let obs = settings::with(ui.ctx(), |st, _| st.live["encoder"] != "studio");
-    if obs && !s.polls.drafts.is_empty() {
+    if obs(ui) && !s.polls.drafts.is_empty() {
         ui.label(RichText::new(OBS).color(theme::DIM));
     }
     if s.polls.drafts.iter().any(|d| d.section.is_none()) {
@@ -439,7 +444,7 @@ pub(super) fn panel(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
         return;
     }
     // Only Studio's encoder opens and closes a poll by itself.
-    if !enc.is_object() {
+    if obs(ui) {
         ui.label(RichText::new(OBS).color(theme::DIM));
     }
     let open = polls.iter().find(|p| is_open(p)).cloned();
@@ -569,6 +574,8 @@ pub(super) fn results(s: &State, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
 
     fn draft(options: &[&str]) -> Draft {
         Draft {
@@ -642,6 +649,25 @@ mod tests {
         s.view["polls"] = json!([poll(2, Some(2)), poll(3, None), poll(4, Some(1))]);
         assert_eq!(s.poll_action(true).unwrap().1["id"], 4);
         assert_eq!(s.poll_action(false).unwrap().1["id"], 4);
+    }
+
+    #[test]
+    fn the_obs_line_follows_the_configured_encoder_not_its_status() {
+        for (encoder, shown) in [("studio", false), ("obs", true)] {
+            let mut s = State {
+                view: json!({"project": "/s", "polls": [{"closed": "2026-12-05T14:22:00Z"}]}),
+                ..State::default()
+            };
+            let h = Harness::new_ui(move |ui| {
+                // theme::apply's style takes from the next frame.
+                let section = eframe::egui::FontId::proportional(15.0);
+                ui.style_mut().text_styles.insert(theme::section(), section);
+                settings::with(ui.ctx(), |st, _| st.live = json!({"encoder": encoder}));
+                let b = Backend::new(ui.ctx().clone(), |_, _| Ok(Value::Null));
+                panel(&mut s, &b, &Value::Null, ui);
+            });
+            assert_eq!(h.query_by_label(OBS).is_some(), shown, "{encoder}");
+        }
     }
 
     #[test]
