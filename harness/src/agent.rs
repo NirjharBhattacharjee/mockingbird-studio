@@ -371,6 +371,23 @@ impl Seen {
                                     "The agent tried to write {file}, which the agent CLI reads as instructions, so the run was stopped. Run the step again."
                                 )));
                             }
+                            let page = input["file_path"].as_str().is_some_and(|f| {
+                                Path::new(f).extension().is_some_and(|e| {
+                                    PAGES.iter().any(|p| e.eq_ignore_ascii_case(p))
+                                })
+                            });
+                            if page
+                                && let Some(path) = ["content", "new_string"]
+                                    .iter()
+                                    .filter_map(|k| input[*k].as_str())
+                                    .flat_map(page_paths)
+                                    .find(|p| self.outside(p))
+                            {
+                                return Err(Error(format!(
+                                    "The agent wrote a page that loads {}, outside the video's folder, so the run was stopped. Run the step again.",
+                                    cut(&path)
+                                )));
+                            }
                             if name.starts_with(MOCKINGBIRD_TOOLS)
                                 && let Some(path) =
                                     strings(input).into_iter().find(|s| self.outside(s))
@@ -411,6 +428,10 @@ impl Seen {
     /// Whether `s` names a path outside the video's folder that isn't one of
     /// the inputs. Text that doesn't look like a path is let through: a path
     /// without a separator can only be a name in the folder.
+    ///
+    /// A path inside a longer string, JSON inside a string, a `file://` URL
+    /// and `~` aren't read as paths here: mockingbird's tools take none of
+    /// them today. Pages are scanned separately, by [`page_paths`].
     fn outside(&self, s: &str) -> bool {
         let path = Path::new(s);
         if !(path.is_absolute() || s.contains(['/', '\\']) || s.contains("..")) {
@@ -441,6 +462,41 @@ fn resolve(path: &Path) -> Option<PathBuf> {
         }
         at = at.parent()?;
     }
+}
+
+/// Files mockingbird's Chrome loads as pages, scripts or styles. It runs with
+/// file access, so a page the agent writes can read any file.
+const PAGES: [&str; 6] = ["html", "htm", "js", "mjs", "ts", "css"];
+
+/// The paths a page may load: each quoted string and `url(...)` holding a
+/// `/` or `..`, or starting with `file:`, which is taken off.
+// ponytail: a heuristic. A path built by joining strings slips past; the
+// real fix is in mockingbird's Chrome (NirjharBhattacharjee/mockingbird#312).
+fn page_paths(text: &str) -> Vec<String> {
+    let mut found = vec![];
+    let mut keep = |t: &str| {
+        let t = t.trim();
+        let file = t
+            .strip_prefix("file://")
+            .or_else(|| t.strip_prefix("file:"));
+        if file.is_some() || t.contains('/') || t.contains("..") {
+            found.push(file.unwrap_or(t).to_string());
+        }
+    };
+    let mut rest = text;
+    while let Some(i) = rest.find(['"', '\'', '`']) {
+        let quote = &rest[i..i + 1];
+        let after = &rest[i + 1..];
+        let Some(end) = after.find(quote) else { break };
+        keep(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    for part in text.split("url(").skip(1) {
+        if let Some(end) = part.find(')') {
+            keep(part[..end].trim_matches(['"', '\'', ' ']));
+        }
+    }
+    found
 }
 
 /// Every string in a tool call's input.
@@ -476,14 +532,14 @@ fn instructions_in(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Variables of the environment the agent isn't given: those of a Claude
-/// Code session Studio itself may run in, except what signing in needs, and
-/// mockingbird's, which Studio doesn't set.
+/// Variables of the environment the agent isn't given: those that mark a
+/// Claude Code session Studio itself may run in, and mockingbird's, which
+/// Studio doesn't set. Sign-in and provider settings pass.
 fn dropped(key: &str) -> bool {
-    let sign_in = key == "CLAUDE_CODE_OAUTH_TOKEN" || key.starts_with("CLAUDE_CODE_USE_");
-    key == "CLAUDECODE"
-        || (key.starts_with("CLAUDE_CODE_") && !sign_in)
-        || key.starts_with("MOCKINGBIRD_")
+    matches!(
+        key,
+        "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SSE_PORT"
+    ) || key.starts_with("MOCKINGBIRD_")
 }
 
 fn unchecked() -> Error {
@@ -498,15 +554,19 @@ fn unchecked() -> Error {
 /// false alarm only stops a run.
 fn sets_look(v: &Value) -> bool {
     let text = strings(v).into_iter().any(|s| {
-        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let bare: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+            .collect();
         [
-            "\"approved\":true",
-            "\"skipped\":true",
+            "approved:true",
+            "skipped:true",
             "approved=true",
             "skipped=true",
         ]
         .iter()
-        .any(|p| s.contains(p))
+        .any(|p| bare.contains(p))
+            || serde_json::from_str::<Value>(s).is_ok_and(|v| set_in(&v))
     });
     text || set_in(v)
 }
@@ -1039,6 +1099,65 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_loads_a_file_outside_the_folder_stops_the_run() {
+        let mut v = video("page");
+        for content in [
+            "<script>fetch('../../x').then(r => r.text())</script>",
+            "<img src=\"file:///etc/hosts\">",
+            "body { background: url(../../../secret.png) }",
+        ] {
+            let input = json!({"file_path": "motion/page.html", "content": content});
+            let err = run(
+                &call("Write", input),
+                &mut v,
+                TASK,
+                &[],
+                &[],
+                &Cancel::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.0.starts_with("The agent wrote a page that loads "),
+                "{content}: {err}"
+            );
+        }
+        for (file, content) in [
+            (
+                "motion/page.html",
+                "<script type=module>import {kit} from \"KIT\"; import x from './x.js'; // don't</script>",
+            ),
+            ("notes.txt", "fetch('../../x')"),
+        ] {
+            let input = json!({"file_path": file, "content": content});
+            assert_eq!(
+                run(
+                    &call("Write", input),
+                    &mut v,
+                    TASK,
+                    &[],
+                    &[],
+                    &Cancel::default()
+                ),
+                Ok(Outcome::Done("done".into())),
+                "{content}"
+            );
+        }
+        let input = json!({"file_path": "look.ts", "old_string": "a", "new_string": "const s = `file:///etc/passwd`"});
+        assert!(
+            run(
+                &call("Edit", input),
+                &mut v,
+                TASK,
+                &[],
+                &[],
+                &Cancel::default()
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(v.dir()).unwrap();
+    }
+
+    #[test]
     fn a_plain_edit_that_approves_a_look_stops_the_run() {
         let mut v = video("approve");
         let input = json!({"file_path": "project.json",
@@ -1065,7 +1184,7 @@ mod tests {
         for key in [
             "CLAUDECODE",
             "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_SIMPLE",
+            "CLAUDE_CODE_SSE_PORT",
             "MOCKINGBIRD_HOME",
         ] {
             assert!(dropped(key), "{key}");
@@ -1073,6 +1192,7 @@ mod tests {
         for key in [
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
             "ANTHROPIC_API_KEY",
             "HOME",
             "PATH",
@@ -1107,6 +1227,10 @@ mod tests {
         ));
         assert!(!sets_look(&json!({"text": "the look was approved"})));
         assert!(sets_look(&json!({"content": "[look]\napproved = true"})));
+        assert!(sets_look(
+            &json!({"content": "[look]\n\"approved\" = true"})
+        ));
+        assert!(sets_look(&json!({"new_string": "'skipped': true"})));
         assert!(sets_look(&json!({"new_string": "\"skipped\" :\ttrue"})));
     }
 
