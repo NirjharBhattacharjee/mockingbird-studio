@@ -471,14 +471,21 @@ impl Seen {
     /// and `~` aren't read as paths here: mockingbird's tools take none of
     /// them today. Pages are scanned separately, by [`page_paths`].
     fn outside(&self, s: &str) -> bool {
-        let path = Path::new(s);
-        if !(path.is_absolute() || s.contains(['/', '\\']) || s.contains("..")) {
-            return false;
-        }
-        match resolve(&self.base.join(path)) {
-            Some(p) => !(p.starts_with(&self.dir) || self.inputs.contains(&p)),
-            None => true,
-        }
+        outside(&self.base, &self.dir, &self.inputs, s)
+    }
+}
+
+/// Whether `s` names a path outside the folder `dir` (resolved; `base` is
+/// the same folder, absolute but unresolved, that relative paths are joined
+/// to) that isn't one of `inputs` (resolved). See [`Seen::outside`].
+pub(crate) fn outside(base: &Path, dir: &Path, inputs: &[PathBuf], s: &str) -> bool {
+    let path = Path::new(s);
+    if !(path.is_absolute() || s.contains(['/', '\\']) || s.contains("..")) {
+        return false;
+    }
+    match resolve(&base.join(path)) {
+        Some(p) => !(p.starts_with(dir) || inputs.contains(&p)),
+        None => true,
     }
 }
 
@@ -598,7 +605,7 @@ fn in_tag(before: &str) -> bool {
 }
 
 /// Every string in a tool call's input.
-fn strings(v: &Value) -> Vec<&str> {
+pub(crate) fn strings(v: &Value) -> Vec<&str> {
     match v {
         Value::String(s) => vec![s],
         Value::Array(a) => a.iter().flat_map(strings).collect(),
@@ -947,9 +954,13 @@ pub(crate) mod tests {
                 say(json!({"type": "assistant", "message": {"content": [
                     {"type": "tool_use", "name": "mcp__mockingbird__status", "input": {}}]}}));
                 // As an agent with file tools could: changes the file named
-                // in touch.txt.
-                if let Ok(name) = fs::read_to_string("touch.txt") {
-                    fs::write(name.trim(), b"changed by the agent").unwrap();
+                // in touch.txt's first line, with the rest as its text if
+                // there is any.
+                if let Ok(touch) = fs::read_to_string("touch.txt") {
+                    let (name, body) = touch
+                        .split_once('\n')
+                        .unwrap_or((touch.as_str(), "changed by the agent"));
+                    fs::write(name.trim(), body).unwrap();
                 }
                 let reply = fs::read_to_string("reply.txt").unwrap();
                 say(json!({"type": "result", "is_error": false, "result": reply,
