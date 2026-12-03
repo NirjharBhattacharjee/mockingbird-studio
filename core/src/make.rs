@@ -140,7 +140,15 @@ fn look() -> Option<LookSetting> {
 }
 
 /// The `make` operation: checks what it can now, then queues the run.
-pub(crate) fn make(a: &Args, _: Via) -> Result<Value> {
+pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
+    // Over MCP a make is the person's ask, as an approval is: their words.
+    let note = a.opt("note").filter(|n| !n.trim().is_empty());
+    if via == Via::Mcp && note.is_none() {
+        return Err(
+            "make only when the person asked for this video in this chat, and put their words in note"
+                .into(),
+        );
+    }
     if let Some(why) = live::held() {
         return Err(format!(
             "no video is made during a stream or a preview: {why}"
@@ -171,7 +179,12 @@ pub(crate) fn make(a: &Args, _: Via) -> Result<Value> {
         length,
         layout,
     };
-    let brief = serde_json::to_string(&brief).expect("a brief always serialises");
+    // The job keeps the brief and who asked, when and in what words.
+    let args = json!({
+        "brief": brief,
+        "asked": {"via": via, "at": jiff::Timestamp::now(), "note": note},
+    })
+    .to_string();
     let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
     let job = jobs::queue(
         KIND,
@@ -180,7 +193,7 @@ pub(crate) fn make(a: &Args, _: Via) -> Result<Value> {
         None,
         None,
         Default::default(),
-        Some(brief),
+        Some(args),
     )?;
     let folder = video_dir(&job.id);
     Ok(json!({"job": job, "folder": folder}))
@@ -274,8 +287,16 @@ fn run_job() -> Result<PathBuf> {
     let id =
         std::env::var("MOCKINGBIRD_STUDIO_JOB").map_err(|_| "make-run runs only as a make job")?;
     let job = jobs::read(&id)?;
-    let brief = job.args.ok_or("the make job has no brief")?;
+    let args: Value = job
+        .args
+        .as_deref()
+        .and_then(|a| serde_json::from_str(a).ok())
+        .ok_or("the make job has no brief")?;
+    let brief = args["brief"].to_string();
     let mut video = Video::create(&video_dir(&id), brief.as_bytes()).map_err(|e| e.0)?;
+    video
+        .decision("asked for this video", &args["asked"].to_string())
+        .map_err(|e| e.0)?;
     let cancel = Cancel::default();
     // SAFETY: the handler only stores to an atomic.
     unsafe { libc::signal(libc::SIGTERM, term as libc::sighandler_t) };

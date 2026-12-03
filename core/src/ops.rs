@@ -847,7 +847,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "make",
-        help: "Make one video from one recording and one line: Studio's harness plans its story, makes and checks its sound, plans and makes its picture over that sound with the agent CLI in [make] agent in config.toml (or [scan] command's program), then measures and reviews it, making again what fails, at most twice a piece. Runs as a make job that keeps going after the chat or window that started it; make_status follows it and job_cancel stops it. Refused while a stream is live or a preview runs, and while \"Studio picks the look\" is off (look_setting). Needs [make] plugin, mockingbird's plugin folder; [make] minutes limits each agent step (30 unless set) and [make] ffmpeg names ffmpeg.",
+        help: "Make one video from one recording and one line: Studio's harness plans its story, makes and checks its sound, plans and makes its picture over that sound with the agent CLI in [make] agent in config.toml (or [scan] command's program), then measures and reviews it, making again what fails, at most twice a piece. Runs as a make job that keeps going after the chat or window that started it; make_status follows it and job_cancel stops it. Refused while a stream is live or a preview runs, and while \"Studio picks the look\" is off (look_setting). Needs [make] plugin, mockingbird's plugin folder; [make] minutes limits each agent step (30 unless set) and [make] ffmpeg names ffmpeg. Several makes can run at once, each in its own folder. Over MCP, make only when the person asked for this video in this chat, with their words in note; who asked, when and their words are kept in the job and the video's log.jsonl.",
         args: &[
             pos("recording", "The recording, a file's path."),
             pos("line", "One line saying what the video should be."),
@@ -860,6 +860,11 @@ pub const OPS: &[Op] = &[
                 "layout",
                 Text,
                 "Its shape first, such as 16:9 or \"9:16, face above the screen\". 16:9 unless set.",
+            ),
+            opt(
+                "note",
+                Text,
+                "The person's words asking for this video. Needed over MCP.",
             ),
         ],
         run: crate::make::make,

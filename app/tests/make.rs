@@ -122,6 +122,18 @@ fn the_look_switch_is_the_persons_and_make_waits_for_it() {
     }
     let e = err(&home, &["make", "/nowhere.mov", line]);
     assert!(e.contains("isn't a file"), "{e}");
+    for blank in ["", "   "] {
+        let e = err(&home, &["make", &rec(&home), blank]);
+        assert!(e.contains("needs line"), "{e}");
+    }
+
+    // Over MCP a make is the person's ask: their words, or no job.
+    let r = c.request(
+        "tools/call",
+        json!({"name": "make", "arguments": {"recording": rec(&home), "line": line}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(!home.join("jobs").exists());
 }
 
 #[test]
@@ -151,6 +163,18 @@ fn a_make_runs_as_a_job_and_cancels() {
         serde_json::from_slice(&fs::read(folder.join("brief.json")).unwrap()).unwrap();
     assert_eq!(brief["layout"], "9:16");
     assert_eq!(brief["length"], json!({"min_s": 20.0, "max_s": 40.0}));
+    let asked = s["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["what"] == "asked for this video");
+    assert!(
+        asked.unwrap()["why"]
+            .as_str()
+            .unwrap()
+            .contains("\"via\":\"cli\""),
+        "{s}"
+    );
 
     // A stream doesn't start while it runs.
     let d = home.join("s");
