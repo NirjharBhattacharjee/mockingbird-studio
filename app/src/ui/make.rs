@@ -112,8 +112,10 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
             let first = state.status.is_none();
             backend.load("make_status", json!({"id": id}), "status", first);
         }
-        // The next read, and the clock.
-        ui.ctx().request_repaint_after(POLL);
+        // The next read, and the clock. Nothing to read while it's failed.
+        if state.status_failed.is_none() {
+            ui.ctx().request_repaint_after(POLL);
+        }
     }
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);
     state.ui(ui, &mut send)
@@ -506,13 +508,17 @@ impl NewVideo {
             );
             return;
         }
+        // Only the pictures still listed keep their textures.
+        self.frames.retain(|p, _| paths.contains(p));
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             for path in paths {
-                // ponytail: read on the UI thread, a dozen small pictures at
-                // most, once each; move to the backend if they grow large.
+                // ponytail: read on the UI thread, a dozen pictures at most,
+                // once each; move to the backend if decoding shows.
                 let tex = self.frames.entry(path.clone()).or_insert_with(|| {
-                    let img = image::open(&path).ok()?.to_rgba8();
+                    // Shrunk once: a 1080p frame is drawn 160 points wide.
+                    let side = (FRAME_WIDTH * 2.0) as u32;
+                    let img = image::open(&path).ok()?.thumbnail(side, side).to_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
                     let pixels = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
                     Some(ctx.load_texture(
