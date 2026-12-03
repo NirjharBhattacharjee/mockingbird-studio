@@ -360,7 +360,9 @@ fn a_posted_upload_step_shows_its_link() {
     let mut h = open();
     project(&mut h, "Posted video");
     until(&mut h, "the steps", |h| shows(h, "Upload"));
-    h.get_by_label("Upload").click();
+    // The last step sits below the fold of a 780-point window, where a
+    // pointer can't reach it.
+    h.get_by_label("Upload").click_accesskit();
     until(&mut h, "the link", |h| shows(h, "https://youtu.be/abc123"));
     assert!(shows(&h, "Copy link"));
     assert!(shows(&h, "Posted to main as private"));

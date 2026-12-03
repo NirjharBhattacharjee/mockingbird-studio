@@ -119,7 +119,7 @@ impl Playhead {
     pub fn show(&self, ui: &mut Ui, size: egui::Vec2) {
         Frame::new()
             .fill(theme::PANEL)
-            .corner_radius(8)
+            .corner_radius(theme::RADIUS)
             .show(ui, |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);

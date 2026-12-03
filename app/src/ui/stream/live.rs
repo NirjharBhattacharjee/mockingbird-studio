@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Align, Button, Color32, ComboBox, Frame, Image, Label, Layout, RichText, ScrollArea, Sense,
-    TextEdit, TextStyle, TextureHandle, Ui, WidgetInfo, WidgetType, vec2,
+    Align, Button, Color32, ComboBox, Image, Label, Layout, RichText, ScrollArea, Sense, TextEdit,
+    TextStyle, TextureHandle, Ui, WidgetInfo, WidgetType, vec2,
 };
 use serde_json::{Value, json};
 
@@ -771,14 +771,10 @@ fn agent(s: &State, ui: &mut Ui) {
         ui.label(RichText::new("Nothing yet.").color(theme::DIM));
     }
     for x in list.iter().rev() {
-        Frame::new()
-            .fill(theme::RAISED)
-            .corner_radius(8)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(x["text"].as_str().unwrap_or_default());
-            });
+        theme::inset().inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(x["text"].as_str().unwrap_or_default());
+        });
     }
 }
 

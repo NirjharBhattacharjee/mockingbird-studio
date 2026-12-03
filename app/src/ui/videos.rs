@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Align, Button, ColorImage, Context, Frame, Id, Layout, Modal, RichText, ScrollArea, TextEdit,
+    Align, Button, ColorImage, Context, Id, Layout, Modal, RichText, ScrollArea, TextEdit,
     TextureHandle, TextureOptions, Ui, vec2,
 };
 use serde_json::{Value, json};
@@ -292,49 +292,44 @@ impl Videos {
     fn card(&mut self, ui: &mut Ui, p: &Value) {
         let folder = text(&p["project"]);
         let title = p["title"].as_str().unwrap_or(&folder).to_string();
-        Frame::new()
-            .fill(theme::PANEL)
-            .stroke((1.0, theme::BORDER))
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let open = Button::new(RichText::new(&title).text_style(theme::section()))
-                            .frame(false);
-                        if ui.add(open).clicked() {
-                            self.open_project(Some(folder.clone()));
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let open = Button::new(RichText::new(&title).text_style(theme::section()))
+                        .frame(false);
+                    if ui.add(open).clicked() {
+                        self.open_project(Some(folder.clone()));
+                    }
+                    let steps = p["steps"].as_array().cloned().unwrap_or_default();
+                    let waiting = steps.iter().find(|s| s["state"] == "review");
+                    let working = steps.iter().find(|s| s["claim"].is_object());
+                    let doing = match (waiting, working) {
+                        (Some(s), _) => format!("{} is waiting for you", name(&text(&s["id"]))),
+                        (None, Some(s)) => {
+                            format!("Your agent is working on {}", name(&text(&s["id"])))
                         }
-                        let steps = p["steps"].as_array().cloned().unwrap_or_default();
-                        let waiting = steps.iter().find(|s| s["state"] == "review");
-                        let working = steps.iter().find(|s| s["claim"].is_object());
-                        let doing = match (waiting, working) {
-                            (Some(s), _) => format!("{} is waiting for you", name(&text(&s["id"]))),
-                            (None, Some(s)) => {
-                                format!("Your agent is working on {}", name(&text(&s["id"])))
-                            }
-                            (None, None) => "Nothing waiting for you".into(),
-                        };
-                        let mut line = vec![text(&p["workflow"]), doing];
-                        line.extend(ago(&p["changed"]).map(|t| format!("changed {t}")));
-                        line.retain(|l| !l.is_empty());
-                        match p["error"].as_str() {
-                            Some(e) => ui.label(RichText::new(e).color(theme::WARN)),
-                            None => ui.label(RichText::new(line.join(" · ")).color(theme::DIM)),
-                        };
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button("Remove")
-                            .on_hover_text(format!("Take {title} off the list"))
-                            .clicked()
-                        {
-                            self.remove = Some((folder.clone(), title.clone()));
-                        }
-                    });
+                        (None, None) => "Nothing waiting for you".into(),
+                    };
+                    let mut line = vec![text(&p["workflow"]), doing];
+                    line.extend(ago(&p["changed"]).map(|t| format!("changed {t}")));
+                    line.retain(|l| !l.is_empty());
+                    match p["error"].as_str() {
+                        Some(e) => ui.label(RichText::new(e).color(theme::WARN)),
+                        None => ui.label(RichText::new(line.join(" · ")).color(theme::DIM)),
+                    };
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button("Remove")
+                        .on_hover_text(format!("Take {title} off the list"))
+                        .clicked()
+                    {
+                        self.remove = Some((folder.clone(), title.clone()));
+                    }
                 });
             });
+        });
     }
 
     fn add_sheet(&mut self, ctx: &Context, send: &mut dyn FnMut(&str, Value)) {
@@ -839,10 +834,7 @@ impl Videos {
     ) {
         let path = text(&output["path"]);
         let full = Path::new(project).join(&path);
-        let box_frame = Frame::new()
-            .fill(theme::PANEL)
-            .corner_radius(8)
-            .inner_margin(12);
+        let box_frame = theme::card().inner_margin(12);
         if step == "description" && path == "description/sheet.toml" {
             let got = self
                 .desc

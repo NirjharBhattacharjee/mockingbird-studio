@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, Context, Frame, Id, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui};
+use eframe::egui::{Button, Context, Id, Modal, RichText, ScrollArea, TextEdit, Ui};
 use serde_json::{Value, json};
 use studio_core::scan::Scan;
 
@@ -165,86 +165,80 @@ impl Ideas {
     }
 
     fn card(&mut self, ui: &mut Ui, id: &str, name: &str) {
-        Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(8)
-            .inner_margin(16)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(name).text_style(theme::section()));
-                for (_, e) in self.errors.iter().filter(|e| e.0 == id) {
-                    ui.label(RichText::new(e).color(theme::WARN));
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(name).text_style(theme::section()));
+            for (_, e) in self.errors.iter().filter(|e| e.0 == id) {
+                ui.label(RichText::new(e).color(theme::WARN));
+            }
+            let Some(s) = self.scans.iter().find(|s| s.niche == id) else {
+                ui.label(RichText::new("Not scanned yet. Press Scan now.").color(theme::DIM));
+                return;
+            };
+            let by = match s.shortlist_by.as_deref() {
+                Some("command") => " · shortlist by your command",
+                Some("agent") => " · shortlist by your agent",
+                _ => "",
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Scanned {} ago · {} new items{by}",
+                    super::activity::since(s.at.as_second()),
+                    s.items.len()
+                ))
+                .color(theme::DIM),
+            );
+            for f in &s.feeds {
+                if let Some(e) = &f.error {
+                    ui.label(RichText::new(format!("{}: {e}", f.url)).color(theme::WARN));
                 }
-                let Some(s) = self.scans.iter().find(|s| s.niche == id) else {
-                    ui.label(RichText::new("Not scanned yet. Press Scan now.").color(theme::DIM));
-                    return;
-                };
-                let by = match s.shortlist_by.as_deref() {
-                    Some("command") => " · shortlist by your command",
-                    Some("agent") => " · shortlist by your agent",
-                    _ => "",
-                };
+            }
+            if let Some(e) = &s.error {
                 ui.label(
-                    RichText::new(format!(
-                        "Scanned {} ago · {} new items{by}",
-                        super::activity::since(s.at.as_second()),
-                        s.items.len()
-                    ))
-                    .color(theme::DIM),
+                    RichText::new(format!("The shortlist command failed: {e}")).color(theme::WARN),
                 );
-                for f in &s.feeds {
-                    if let Some(e) = &f.error {
-                        ui.label(RichText::new(format!("{}: {e}", f.url)).color(theme::WARN));
-                    }
+            }
+            if s.topics.is_empty() {
+                let why = if s.items.is_empty() {
+                    "Nothing new in the feeds."
+                } else {
+                    "No shortlist yet. Ask your agent to rank these items."
+                };
+                ui.label(RichText::new(why).color(theme::DIM));
+            }
+            for t in &s.topics {
+                ui.separator();
+                ui.label(RichText::new(&t.title).text_style(theme::section()));
+                if !t.why.is_empty() {
+                    ui.label(&t.why);
                 }
-                if let Some(e) = &s.error {
+                for link in &t.items {
+                    // Plain text: nothing from a feed becomes a link.
+                    let item = s.items.iter().find(|i| i.link == *link);
+                    let from = item.map_or(link.as_str(), |i| i.title.as_str());
+                    ui.label(RichText::new(format!("From: {from} · {link}")).color(theme::DIM));
+                }
+                if let Some(p) = &t.project {
                     ui.label(
-                        RichText::new(format!("The shortlist command failed: {e}"))
-                            .color(theme::WARN),
+                        RichText::new(format!("Made into a video: {}", p.display()))
+                            .color(theme::READY),
                     );
+                } else if ui
+                    .button("Make a video…")
+                    .on_hover_text(format!("Make a video from {}", t.title))
+                    .clicked()
+                {
+                    self.pick = Some(Pick {
+                        niche: id.into(),
+                        day: s.day.to_string(),
+                        topic: t.id.clone(),
+                        title: t.title.clone(),
+                        dir: self.suggest(&t.title, &t.id).display().to_string(),
+                        sending: false,
+                    });
                 }
-                if s.topics.is_empty() {
-                    let why = if s.items.is_empty() {
-                        "Nothing new in the feeds."
-                    } else {
-                        "No shortlist yet. Ask your agent to rank these items."
-                    };
-                    ui.label(RichText::new(why).color(theme::DIM));
-                }
-                for t in &s.topics {
-                    ui.separator();
-                    ui.label(RichText::new(&t.title).text_style(theme::section()));
-                    if !t.why.is_empty() {
-                        ui.label(&t.why);
-                    }
-                    for link in &t.items {
-                        // Plain text: nothing from a feed becomes a link.
-                        let item = s.items.iter().find(|i| i.link == *link);
-                        let from = item.map_or(link.as_str(), |i| i.title.as_str());
-                        ui.label(RichText::new(format!("From: {from} · {link}")).color(theme::DIM));
-                    }
-                    if let Some(p) = &t.project {
-                        ui.label(
-                            RichText::new(format!("Made into a video: {}", p.display()))
-                                .color(theme::READY),
-                        );
-                    } else if ui
-                        .button("Make a video…")
-                        .on_hover_text(format!("Make a video from {}", t.title))
-                        .clicked()
-                    {
-                        self.pick = Some(Pick {
-                            niche: id.into(),
-                            day: s.day.to_string(),
-                            topic: t.id.clone(),
-                            title: t.title.clone(),
-                            dir: self.suggest(&t.title, &t.id).display().to_string(),
-                            sending: false,
-                        });
-                    }
-                }
-            });
+            }
+        });
     }
 
     /// A folder named after the topic, next to the newest project, or in

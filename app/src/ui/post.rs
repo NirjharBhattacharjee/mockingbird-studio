@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Button, ColorImage, Frame, RichText, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, vec2,
+    Button, ColorImage, RichText, TextEdit, TextureHandle, TextureOptions, Ui, vec2,
 };
 use serde_json::{Value, json};
 
@@ -429,10 +429,8 @@ impl Post {
             (file, i.pointer.latest_pos())
         });
         let mut file = None;
-        let zone = Frame::new()
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(8)
-            .inner_margin(12)
+        let zone = theme::card()
+            .fill(eframe::egui::Color32::TRANSPARENT)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {

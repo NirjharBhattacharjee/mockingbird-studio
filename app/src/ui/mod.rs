@@ -120,7 +120,7 @@ impl App {
         );
         self.sidebar(ctx);
         CentralPanel::default()
-            .frame(Frame::new().fill(theme::APP).inner_margin(24))
+            .frame(Frame::new().fill(theme::APP).inner_margin(theme::GAP))
             .show(ctx, |ui| {
                 let go = match self.page {
                     Page::Stream if welcome::shown(ctx) => welcome::show(ui, self.open_file),
@@ -233,7 +233,7 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(theme::PANEL)
-                    .inner_margin(16)
+                    .inner_margin(18)
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ctx, |ui| {
@@ -241,14 +241,14 @@ impl App {
                     ui.label(RichText::new("●").color(theme::ACCENT));
                     ui.label(RichText::new("mockingbird").text_style(theme::section()));
                 });
-                ui.add_space(16.0);
+                ui.add_space(theme::GAP);
                 if let Some(secs) = stream::live_for(ctx) {
                     let text = RichText::new(format!("● LIVE {}", stream::hms(secs)))
                         .color(theme::TEXT)
                         .strong();
                     let pill = Button::new(text)
                         .fill(theme::LIVE)
-                        .min_size(egui::vec2(ui.available_width(), 32.0));
+                        .min_size(egui::vec2(ui.available_width(), 36.0));
                     if ui.add(pill).on_hover_text("Back to the stream").clicked() {
                         self.go(Page::Stream);
                     }
@@ -294,9 +294,9 @@ impl App {
             _ => 0,
         };
         let mut button = Button::selectable(self.page == page, format!("{icon}  {name}"))
-            .min_size(egui::vec2(ui.available_width(), 32.0));
+            .min_size(egui::vec2(ui.available_width(), 36.0));
         if count > 0 {
-            button = button.right_text(RichText::new(count.to_string()).color(theme::ACCENT));
+            button = button.right_text(RichText::new(count.to_string()).color(theme::ACCENT_TEXT));
         }
         if ui.add(button).clicked() {
             self.go(page);
@@ -322,11 +322,8 @@ impl App {
             .anchor(Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .show(ctx, |ui| {
                 for (i, (text, _)) in self.toasts.iter().enumerate() {
-                    Frame::new()
-                        .fill(theme::RAISED)
+                    theme::inset()
                         .stroke(Stroke::new(1.0, theme::LIVE))
-                        .corner_radius(8)
-                        .inner_margin(12)
                         .show(ui, |ui| {
                             ui.set_max_width(360.0);
                             let label = Label::new(text.as_str()).sense(Sense::click());
