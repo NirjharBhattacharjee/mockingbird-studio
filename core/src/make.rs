@@ -355,6 +355,23 @@ struct Fix {
     via: Via,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// The make job that fixes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
+}
+
+impl Fix {
+    /// Its job, if it can be read.
+    fn job(&self) -> Option<Job> {
+        jobs::read(self.job.as_deref()?).ok()
+    }
+
+    /// Whether it still holds its notes: not once its job failed or was
+    /// cancelled, so they can be fixed again.
+    fn holds(&self) -> bool {
+        self.job()
+            .is_none_or(|j| !matches!(j.state, JobState::Failed | JobState::Cancelled))
+    }
 }
 
 /// The `make_notes` operation: lists a made video's notes, after adding
@@ -381,7 +398,7 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
     };
     let asks = [a.has("text"), a.has("remove"), fix];
     match asks.iter().filter(|x| **x).count() {
-        0 => return Ok(with_id(json!(read()?), &id)),
+        0 => return Ok(answer(&read()?, &id)),
         1 => {}
         _ => return Err("one change at a time: text, remove or fix".into()),
     }
@@ -419,7 +436,8 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
     std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     store::locked(&path, || {
         let mut n = read()?;
-        let handed = |n: &Notes, id: u64| n.fixes.iter().any(|f| f.notes.contains(&id));
+        let handed =
+            |n: &Notes, id: u64| n.fixes.iter().any(|f| f.holds() && f.notes.contains(&id));
         if fix {
             let open: Vec<u64> = n
                 .notes
@@ -435,6 +453,7 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                 at: Timestamp::now(),
                 via,
                 note: words.clone(),
+                job: None,
             };
             n.fixes.push(fix);
             store::write_json(&path, &n)?;
@@ -467,7 +486,11 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                 });
             return match queued {
                 Ok(job) => {
-                    let mut v = with_id(json!(n), &id);
+                    if let Some(f) = n.fixes.last_mut() {
+                        f.job = Some(job.id.clone());
+                    }
+                    store::write_json(&path, &n)?;
+                    let mut v = answer(&n, &id);
                     v["job"] = json!(job);
                     Ok(v)
                 }
@@ -506,14 +529,26 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
             n.notes.push(note);
         }
         store::write_json(&path, &n)?;
-        Ok(with_id(json!(n), &id))
+        Ok(answer(&n, &id))
     })
 }
 
-/// `make_notes`'s answer with the video's id, so a reply can't be taken
-/// for another video's.
-fn with_id(mut v: Value, id: &str) -> Value {
+/// `make_notes`'s answer: the notes, each fix with its job's state and
+/// error, and the video's id, so a reply can't be taken for another
+/// video's.
+fn answer(n: &Notes, id: &str) -> Value {
+    let mut v = json!(n);
     v["id"] = json!(id);
+    for (f, out) in n
+        .fixes
+        .iter()
+        .zip(v["fixes"].as_array_mut().into_iter().flatten())
+    {
+        if let Some(j) = f.job() {
+            out["job_state"] = json!(j.state);
+            out["error"] = json!(j.error);
+        }
+    }
     v
 }
 

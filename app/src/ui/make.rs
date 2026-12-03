@@ -82,6 +82,8 @@ pub struct NewVideo {
     frames: HashMap<PathBuf, Option<TextureHandle>>,
     /// The made video and its notes (C4).
     watch: Watch,
+    /// Fix notes started a job this page follows.
+    fixing: bool,
     /// The mix, once it passed its checks (C4a).
     mix: Playhead,
 }
@@ -165,6 +167,7 @@ impl NewVideo {
                 self.status = None;
                 self.status_failed = None;
                 self.asked = None;
+                self.fixing = true;
             }
             return self.watch.take(to, result);
         }
@@ -213,6 +216,11 @@ impl NewVideo {
                     Ok(v) => {
                         self.status = Some(v);
                         self.status_failed = None;
+                        // A fix ended: its notes' state changed.
+                        if self.fixing && self.phase() != Phase::Running {
+                            self.fixing = false;
+                            self.watch.reload();
+                        }
                     }
                     Err(e) => self.status_failed = Some(e),
                 }

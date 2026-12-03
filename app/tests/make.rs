@@ -377,7 +377,7 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     let args: Value = serde_json::from_str(job["args"].as_str().unwrap()).unwrap();
     assert_eq!(args["fix"], json!({"video": "a1", "n": 0}));
     assert_eq!(args["asked"]["note"], "fix the music note");
-    // make_status on the video follows it. This a1 has no plan, so the fix
+    // make_status on the video follows it. This a1 has no brief, so the fix
     // fails before changing anything, and the video stays made.
     let s = wait(&home, "a1", |s| s["job"]["state"] == "failed");
     assert_eq!((&s["id"], &s["job"]["id"]), (&json!("a1"), &job["id"]));
@@ -388,18 +388,34 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     assert!(!list.contains(&format!("\"id\":\"{fix_id}\"")), "{list}");
     let e = err(&home, &["make-notes", "--id", fix_id]);
     assert!(e.contains("isn't a made video"), "{e}");
+    // It failed, so its note is open again, with the job's reason.
+    let n = ok(&home, &["make-notes", "--id", "a1"]);
+    assert_eq!(n["fixes"][0]["job_state"], "failed");
+    let why = n["fixes"][0]["error"].as_str().unwrap();
+    assert!(why.contains("make: the brief"), "{why}");
+    let again = ok(&home, &["make-notes", "--id", "a1", "--fix", "yes"]);
+    assert_eq!(again["fixes"][1]["notes"], json!([1]));
+    let again = again["job"]["id"].clone();
+    wait(&home, "a1", |s| {
+        s["job"]["id"] == again && s["job"]["state"] == "failed"
+    });
+
+    // Kept in Studio's own home, outside the video's folder the agent
+    // writes, each fix with its job.
+    let file = home.join("notes").join("a1.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["notes"], v["notes"]);
+    assert_eq!(
+        (&saved["fixes"][0]["job"], &saved["fixes"][1]["job"]),
+        (&job["id"], &again)
+    );
+    // A fix whose job didn't fail holds its notes.
+    saved["fixes"][1]["job"] = json!("a1");
+    fs::write(&file, saved.to_string()).unwrap();
     let e = err(&home, &["make-notes", "--id", "a1", "--remove", "1"]);
     assert!(e.contains("handed over"), "{e}");
     let e = err(&home, &["make-notes", "--id", "a1", "--fix", "yes"]);
     assert!(e.contains("no notes to fix"), "{e}");
-
-    // Kept in Studio's own home, outside the video's folder the agent writes.
-    let saved: Value =
-        serde_json::from_slice(&fs::read(home.join("notes").join("a1.json")).unwrap()).unwrap();
-    assert_eq!(
-        (&saved["notes"], &saved["fixes"]),
-        (&v["notes"], &v["fixes"])
-    );
     assert!(
         !home
             .join("videos/a1")

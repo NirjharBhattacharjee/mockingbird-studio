@@ -72,6 +72,9 @@ pub struct Limits {
     /// The most the loudness or true peak of a stretch outside the notes may
     /// move in a fix, in dB. Provisional, measure on real videos.
     pub same_sound: f64,
+    /// The most a fix may change the video's length, in seconds: about
+    /// three frames.
+    pub same_seconds: f64,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -89,6 +92,7 @@ pub const LIMITS: Limits = Limits {
     blank_seconds: 0.0,
     same_picture: 98.0,
     same_sound: 0.5,
+    same_seconds: 0.1,
 };
 
 /// One check's result: whether it passed, what was measured and the limit
@@ -625,9 +629,12 @@ pub fn script_numbers(script: &str, transcript: &str, brief: &str) -> Outcome {
     )
 }
 
-/// Whether each stretch of `after` looks and sounds as it did in `before`:
-/// the frames by SSIM, the sound by its loudness and true peak. A fix
-/// changes only the noted moments; these are the rest.
+/// Whether `after` lasts as long as `before`, and each stretch of it looks
+/// and sounds as it did: the frames by SSIM, the sound by its loudness and
+/// true peak. A fix changes only the noted moments; these are the rest.
+// ponytail: the sound is integrated over each whole stretch, so a short
+// change inside a long one may not move it; measure per shot if real fixes
+// slip through.
 pub fn unchanged(
     m: &mut dyn Meter,
     before: &Path,
@@ -635,7 +642,20 @@ pub fn unchanged(
     stretches: &[(f64, f64)],
     l: &Limits,
 ) -> Vec<Outcome> {
-    let mut out = vec![];
+    // A shorter after would compare its last frame, repeated, and pass.
+    let mut out = vec![match (m.picture(before), m.picture(after)) {
+        (Ok(a), Ok(b)) => {
+            let moved = (a.seconds - b.seconds).abs();
+            Outcome::new(
+                "unchanged length",
+                moved <= l.same_seconds,
+                moved,
+                l.same_seconds,
+                format!("{:.2} s against {:.2} s before", b.seconds, a.seconds),
+            )
+        }
+        (Err(e), _) | (_, Err(e)) => Outcome::unmeasured("unchanged length", e),
+    }];
     for &(from, to) in stretches {
         let at = format!("from {from:.2} to {to:.2} s");
         out.push(match m.alike(before, after, from, to) {
@@ -1066,10 +1086,14 @@ mod tests {
             &LIMITS,
         );
         let names: Vec<&str> = all.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["unchanged picture", "unchanged sound"]);
+        assert_eq!(
+            names,
+            ["unchanged length", "unchanged picture", "unchanged sound"]
+        );
+        assert!(all[0].passed, "{all:?}");
         // This fake can't compare frames, so the picture fails unmeasured.
-        assert!(!all[0].passed && all[0].measured.is_none(), "{all:?}");
-        assert!(all[1].passed && all[1].measured == Some(0.0), "{all:?}");
+        assert!(!all[1].passed && all[1].measured.is_none(), "{all:?}");
+        assert!(all[2].passed && all[2].measured == Some(0.0), "{all:?}");
     }
 
     #[test]

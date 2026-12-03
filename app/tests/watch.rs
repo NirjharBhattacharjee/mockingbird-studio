@@ -141,7 +141,7 @@ fn a_note_is_pinned_from_the_keyboard_then_handed_over() {
 
     h.get_by_label("Fix notes").click();
     until(&mut h, "the hand-off", |h| {
-        h.query_all_by_label_contains("Only the noted moments were made again")
+        h.query_all_by_label_contains("Handed over")
             .next()
             .is_some()
     });
@@ -171,7 +171,9 @@ fn fixing(name: &str, args: &Value) -> Result<Value, String> {
                 "text": "Music too loud", "created": "2026-12-04T10:03:00Z", "round": 1,
                 "state": "open"}], "fixes": []});
             if args["fix"] == "yes" || stage > 0 {
-                v["fixes"] = json!([{"notes": [1], "at": "2026-12-04T10:05:00Z", "via": "window"}]);
+                let state = if stage == 2 { "done" } else { "running" };
+                v["fixes"] = json!([{"notes": [1], "at": "2026-12-04T10:05:00Z", "via": "window",
+                    "job": "f5", "job_state": state}]);
             }
             if args["fix"] == "yes" {
                 *STAGE.lock().unwrap() = 1;
@@ -213,6 +215,30 @@ fn fix_notes_follows_the_fix_then_shows_the_video_made_again() {
                 .next()
                 .is_some()
     });
+}
+
+fn gave_back(name: &str, _: &Value) -> Result<Value, String> {
+    match name {
+        "make_notes" => Ok(json!({"id": "w6", "notes": [{"id": 1, "step": "picture",
+            "at": 3.0, "text": "Circle it", "created": "2026-12-04T10:03:00Z", "round": 1,
+            "state": "open"}], "fixes": [{"notes": [1], "at": "2026-12-04T10:05:00Z",
+            "via": "window", "job": "f6", "job_state": "failed",
+            "error": "make: the agent ran past its 30 minutes"}]})),
+        _ => base("w6", name),
+    }
+}
+
+#[test]
+fn a_fix_that_failed_says_why_and_gives_its_notes_back() {
+    let mut h = open(gave_back, 1.0);
+    until(&mut h, "the reason", |h| {
+        shows(
+            h,
+            "The fix didn't go through: the agent ran past its 30 minutes. The video is as it was, and its notes are open again.",
+        )
+    });
+    assert!(!h.get_by_label("Fix notes").accesskit_node().is_disabled());
+    h.get_by_label("Remove");
 }
 
 fn unreadable(name: &str, _: &Value) -> Result<Value, String> {
