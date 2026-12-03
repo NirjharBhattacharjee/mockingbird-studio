@@ -614,7 +614,7 @@ fn steps(s: &mut State, b: &Backend, ui: &mut Ui) {
             }
             let colour = match i.cmp(&at) {
                 std::cmp::Ordering::Less => theme::DIM,
-                std::cmp::Ordering::Equal => theme::ACCENT,
+                std::cmp::Ordering::Equal => theme::ACCENT_TEXT,
                 std::cmp::Ordering::Greater => theme::FAINT,
             };
             let text = RichText::new(*name).color(colour);

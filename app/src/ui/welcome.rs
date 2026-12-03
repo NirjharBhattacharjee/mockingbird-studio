@@ -180,7 +180,10 @@ fn checklist(
                 .collect();
             match s.live["error"].as_str() {
                 Some(e) => info(ui, RichText::new(e).color(theme::WARN)),
-                None => info(ui, RichText::new(chips.join("  ")).color(theme::ACCENT)),
+                None => info(
+                    ui,
+                    RichText::new(chips.join("  ")).color(theme::ACCENT_TEXT),
+                ),
             };
             if ui.button("Change keys").clicked() {
                 go = Some("settings");

@@ -29,7 +29,7 @@ enum Mark {
 fn mark(ui: &mut Ui, m: Mark, text: &str) {
     let (glyph, colour) = match m {
         Mark::Done => ("✓", theme::READY),
-        Mark::Doing => ("●", theme::ACCENT),
+        Mark::Doing => ("●", theme::ACCENT_TEXT),
         Mark::Failed => ("×", theme::LIVE),
         Mark::Waiting => ("○", theme::DIM),
     };

@@ -370,7 +370,7 @@ fn stream(s: &mut State, b: &Backend, ui: &mut Ui) {
         for (i, (_, label)) in KEYS.iter().enumerate() {
             ui.horizontal(|ui| {
                 field(ui, label, &mut f.keys[i], 200.0);
-                ui.label(RichText::new(chip(&f.keys[i])).color(theme::ACCENT));
+                ui.label(RichText::new(chip(&f.keys[i])).color(theme::ACCENT_TEXT));
             });
         }
         ui.label(
