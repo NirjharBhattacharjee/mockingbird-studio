@@ -20,7 +20,7 @@ use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
 use studio_harness::redo::{self, Makers};
 use studio_harness::story::{Brief, Length};
-use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, State, Video, read_log};
+use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
 
 use crate::jobs;
 use crate::live;
@@ -219,7 +219,7 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
     let folder = video_dir(&id);
     // No log yet: not started.
     let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
-    let (state, fix, tries) = replay(&entries);
+    let (state, fix, tries, mix) = replay(&entries);
     let made = (state == Some(State::Ready))
         .then(|| folder.join(ATTEMPTS).join(tries.to_string()).join(VIDEO));
     let recent: Vec<_> = entries.iter().rev().take(10).rev().collect();
@@ -235,6 +235,7 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
         "fix": fix,
         "tries": tries,
         "frames": frames,
+        "mix": mix.then(|| folder.join(MIX)),
         "video": made,
         "recent": recent,
         "log": jobs::log_tail(&id),
@@ -259,7 +260,7 @@ pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
         .map(|job| {
             let folder = video_dir(&job.id);
             let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
-            let (state, fix, tries) = replay(&entries);
+            let (state, fix, tries, _) = replay(&entries);
             let attempt = folder.join(ATTEMPTS).join(tries.to_string());
             let line = job
                 .args
@@ -281,17 +282,32 @@ pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
     Ok(json!({"videos": videos}))
 }
 
-/// The video's step, what to do when it failed, and its last try.
-fn replay(entries: &[Entry]) -> (Option<State>, Option<String>, u32) {
-    let (mut state, mut fix, mut tries) = (None, None, 0);
+/// The video's step, what to do when it failed, its last try, and whether
+/// the mix passed its checks since the sound step last started, as
+/// [`Video`] keeps it.
+// ponytail: trusts the logged pass and doesn't hash the mix again on each
+// read; the harness itself refuses a mix changed after its pass.
+fn replay(entries: &[Entry]) -> (Option<State>, Option<String>, u32, bool) {
+    let (mut state, mut fix, mut tries, mut mix) = (None, None, 0, false);
     for e in entries {
         match &e.event {
-            Event::State { to, fix: f } => (state, fix) = (Some(*to), f.clone()),
+            Event::State { to, fix: f } => {
+                if *to == State::Sound {
+                    mix = false;
+                }
+                (state, fix) = (Some(*to), f.clone());
+            }
             Event::Try { n } => tries = *n,
+            Event::Check {
+                what,
+                passed,
+                stamp,
+                ..
+            } if what == MIX => mix = *passed && stamp.is_some(),
             _ => {}
         }
     }
-    (state, fix, tries)
+    (state, fix, tries, mix)
 }
 
 /// [`notes_file`]: the notes, oldest first, and each Fix notes.
@@ -342,7 +358,7 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
         _ => return Err("one change at a time: text, remove or fix".into()),
     }
     let (entries, _) = read_log(&video_dir(&id).join(LOG)).unwrap_or_default();
-    let (state, _, tries) = replay(&entries);
+    let (state, _, tries, _) = replay(&entries);
     if state != Some(State::Ready) {
         let state = state.map_or("not started".into(), |s| s.to_string());
         return Err(format!(
@@ -677,5 +693,32 @@ mod tests {
         for bad in ["", "x", "60-30", "0-5", "inf"] {
             assert!(length(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_mix_shows_once_passed_until_the_sound_starts_again() {
+        let e = |event| Entry { at_ms: 0, event };
+        let to = |to| e(Event::State { to, fix: None });
+        let check = |what: &str, passed, stamp: Option<&str>| {
+            e(Event::Check {
+                what: what.into(),
+                passed,
+                stamp: stamp.map(str::to_string),
+                results: vec![],
+            })
+        };
+        let mix = |log: &[Entry]| replay(log).3;
+        let mut log = vec![to(State::Sound)];
+        assert!(!mix(&log), "nothing checked yet");
+        log.push(check(MIX, false, None));
+        assert!(!mix(&log), "failed");
+        log.push(check(MIX, true, None));
+        assert!(!mix(&log), "a pass needs its stamp");
+        log.push(check(MIX, true, Some("s")));
+        log.push(check("sound.json", false, None));
+        log.push(to(State::Making));
+        assert!(mix(&log), "passed, and another file's check doesn't count");
+        log.push(to(State::Sound));
+        assert!(!mix(&log), "a new sound step drops it");
     }
 }

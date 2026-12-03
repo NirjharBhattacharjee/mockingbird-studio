@@ -4,7 +4,10 @@
 //! `look_setting`, `make`, `jobs`, `make_status` and `job_cancel`, as the
 //! MCP tools do; the job keeps going after the window closes, and the page
 //! finds a running one again when it opens. A made video opens in Watch
-//! ([`super::watch`]); Home opens any video here with [`follow`].
+//! ([`super::watch`]); Home opens any video here with [`follow`]. Once the
+//! mix passes its checks (C4a), Making plays it with the shared player while
+//! the picture is made; the job runs in its own process, so playing never
+//! holds it up.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,7 +21,7 @@ use serde_json::{Value, json};
 use super::Page as Go;
 use super::backend::{self, Page, page};
 use super::theme;
-use super::timeline::{self, clock};
+use super::timeline::{self, Playhead, clock};
 use super::watch::Watch;
 
 /// `(label, the make op's length)`.
@@ -79,6 +82,8 @@ pub struct NewVideo {
     frames: HashMap<PathBuf, Option<TextureHandle>>,
     /// The made video and its notes (C4).
     watch: Watch,
+    /// The mix, once it passed its checks (C4a).
+    mix: Playhead,
 }
 
 /// Where a followed make is.
@@ -120,6 +125,10 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
             ui.ctx().request_repaint_after(POLL);
         }
     }
+    // A job that ended takes its mix's player with it: no Pause shows then.
+    if state.phase() != Phase::Running && state.mix.path().is_some() {
+        state.drop_mix();
+    }
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);
     state.ui(ui, &mut send)
 }
@@ -128,6 +137,8 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
 pub fn follow(ctx: &eframe::egui::Context, id: &str) {
     let page = page::<NewVideo>(ctx);
     let mut page = page.lock().unwrap();
+    // Nothing of the video followed before plays on.
+    timeline::stop();
     // Answers and refusals about the video followed before, still on their
     // way, aren't this one's: they go to the old channel.
     page.backend = page.backend.fresh();
@@ -422,6 +433,8 @@ impl NewVideo {
         });
         ui.add_space(theme::GAP);
         if phase == Phase::Running {
+            self.sound(ui, &s);
+            ui.add_space(theme::GAP);
             self.frames(ui, &s);
             ui.add_space(theme::GAP);
         }
@@ -507,6 +520,48 @@ impl NewVideo {
         });
         if let Some(doing) = doing {
             ui.label(RichText::new(doing).color(theme::DIM));
+        }
+    }
+
+    /// Stops the mix and forgets it, so a new mix starts at 0:00.
+    fn drop_mix(&mut self) {
+        timeline::stop();
+        timeline::forget();
+        self.mix = Playhead::default();
+    }
+
+    /// The mix, to play while the picture is made, once it passed its
+    /// checks. A new sound step takes it away, and stops it.
+    fn sound(&mut self, ui: &mut Ui, s: &Value) {
+        ui.label(RichText::new("The sound").text_style(theme::section()));
+        ui.add_space(8.0);
+        let Some(path) = s["mix"].as_str().map(std::path::Path::new) else {
+            if self.mix.path().is_some() {
+                self.drop_mix();
+            }
+            ui.label(RichText::new("It plays here once it passes its checks.").color(theme::DIM));
+            return;
+        };
+        self.mix.load(path);
+        if let Some(why) = &self.mix.error {
+            let why = format!("Couldn't play the mix: {why}");
+            ui.label(RichText::new(sentence(&why)).color(theme::LIVE));
+            return;
+        }
+        let length = self.mix.duration().unwrap_or(0.0);
+        ui.horizontal(|ui| {
+            self.mix.controls(ui, length);
+            if length == 0.0 {
+                ui.spinner();
+            }
+        });
+        let now = self.mix.now();
+        if let Some(t) = timeline::strip(ui, length, &[], &[], now) {
+            self.mix.seek(t);
+        }
+        // The clock moves while it plays; the poll alone redraws once a second.
+        if self.mix.playing() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
     }
 
