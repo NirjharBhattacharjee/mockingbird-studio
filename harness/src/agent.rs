@@ -1334,6 +1334,7 @@ pub(crate) mod tests {
                 &Cancel::default(),
             )
         };
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut stops = vec![
             ("Write", json!({"file_path": "log.jsonl", "content": ""})),
             ("Write", json!({"file_path": "LOG.JSONL", "content": ""})),
