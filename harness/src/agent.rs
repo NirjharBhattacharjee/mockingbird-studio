@@ -376,6 +376,7 @@ impl Seen {
                             if let Some(path) = ["content", "new_string"]
                                 .iter()
                                 .filter_map(|k| input[*k].as_str())
+                                .chain(self.edited(input).as_deref())
                                 .flat_map(page_paths)
                                 .find(|p| self.outside(p))
                             {
@@ -463,8 +464,9 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// The paths a file the agent writes may load, if mockingbird's Chrome
 /// opens it (it runs with file access, so a page could read any file).
 /// Candidates are each quoted string, each `url(...)` and each unquoted
-/// value after `=`; those holding a `/` or `..`, or starting with `file:`
-/// (taken off), are kept. Every quote opens a string up to the next quote
+/// value after `=` inside an HTML tag; those holding a `/` or `..`, or
+/// starting with `file:` (taken off), are kept, except one starting with
+/// `/` that holds a space, which is prose. Every quote opens a string up to the next quote
 /// of its kind on the same line (a backtick's may span lines), and strings
 /// may overlap, so an apostrophe in prose can't hide a string after it.
 // ponytail: a heuristic. srcset, joined strings, char codes and atob slip
@@ -474,6 +476,10 @@ fn page_paths(text: &str) -> Vec<String> {
     let mut found = vec![];
     let mut keep = |t: &str| {
         let t = t.trim();
+        // Prose such as a caption's "/help shows the commands".
+        if t.starts_with('/') && t.contains(char::is_whitespace) {
+            return;
+        }
         let file = t
             .strip_prefix("file://")
             .or_else(|| t.strip_prefix("file:"));
@@ -493,7 +499,7 @@ fn page_paths(text: &str) -> Vec<String> {
                     keep(&reach[..end]);
                 }
             }
-            '=' if !after.starts_with(['"', '\'', '`']) => {
+            '=' if !after.starts_with(['"', '\'', '`']) && in_tag(&text[..i]) => {
                 keep(
                     after
                         .split(|c: char| c.is_whitespace() || c == '>')
@@ -510,6 +516,37 @@ fn page_paths(text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+impl Seen {
+    /// The file an Edit changes as it will read after it, so an Edit that
+    /// swaps only a path inside quotes already there is scanned whole.
+    /// None when the file or its `old_string` isn't there: then
+    /// `new_string` is scanned alone.
+    fn edited(&self, input: &Value) -> Option<String> {
+        let file = input["file_path"].as_str()?;
+        let (old, new) = (input["old_string"].as_str()?, input["new_string"].as_str()?);
+        let text = fs::read_to_string(self.base.join(file)).ok()?;
+        if old.is_empty() || !text.contains(old) {
+            return None;
+        }
+        Some(match input["replace_all"].as_bool() == Some(true) {
+            true => text.replace(old, new),
+            false => text.replacen(old, new, 1),
+        })
+    }
+}
+
+/// Whether text ending in `attr` is inside an HTML tag, `<name ... attr`,
+/// so script such as `re=/\s+/g` isn't read as an attribute.
+fn in_tag(before: &str) -> bool {
+    let Some(open) = before.rfind('<') else {
+        return false;
+    };
+    let tag = &before[open + 1..];
+    tag.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !tag.contains('>')
+        && before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Every string in a tool call's input.
@@ -1160,6 +1197,14 @@ mod tests {
                 "<script type=module>import {kit} from \"KIT\"; import x from './x.js'; // don't</script>",
             ),
             ("notes.txt", "It's done, isn't it? Then = 3."),
+            (
+                "motion/caption.json",
+                "{\"text\": \"/help shows the commands\"}",
+            ),
+            (
+                "motion/page.html",
+                "<script>const re=/\\s+/g; a.split(re)</script>",
+            ),
         ] {
             let input = json!({"file_path": file, "content": content});
             assert_eq!(
@@ -1173,6 +1218,25 @@ mod tests {
                 ),
                 Ok(Outcome::Done("done".into())),
                 "{content}"
+            );
+        }
+        // Only the path changes, inside quotes already in the file.
+        fs::write(v.dir().join("p.html"), "<img src=\"PLACEHOLDER\">").unwrap();
+        for (new, all) in [("/etc/hosts", false), ("../../../secret.png", true)] {
+            let input = json!({"file_path": "p.html", "old_string": "PLACEHOLDER",
+                "new_string": new, "replace_all": all});
+            let err = run(
+                &call("Edit", input),
+                &mut v,
+                TASK,
+                &[],
+                &[],
+                &Cancel::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.0.starts_with("The agent wrote a page that loads "),
+                "{new}: {err}"
             );
         }
         let input = json!({"file_path": "look.ts", "old_string": "a", "new_string": "const s = `file:///etc/passwd`"});
