@@ -143,8 +143,10 @@ pub fn video(s: &CMSampleBuffer, base: f64) -> Option<Packet> {
 /// AAC packet `k` of the sound as an audio packet, or None if it starts
 /// before `base`: an RTMP timestamp can't be negative.
 // FLV: a tag's timestamp is when its data applies, so a packet's is when its
-// decoded sound starts, the encoder's priming left out. Up to 21 ms of sound
-// is lost at `base`.
+// decoded sound starts, the encoder's priming left out. A packet that starts
+// before `base` isn't sent, and the first one sent has no predecessor to
+// decode against, so up to about 43 ms of sound after `base` can be missing or
+// faded in (by reading, not measured).
 pub fn audio(k: u64, raw: &[u8], base: f64) -> Option<Packet> {
     let time = ms(packet_start(k) as f64 / RATE as f64, base)?;
     Some(Packet::new(flv::AUDIO, time, flv::aac_frame(raw), false))

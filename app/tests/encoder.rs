@@ -1458,15 +1458,27 @@ fn the_sent_sound_and_picture_stay_together() {
         "record",
         json!({"folder": folder, "platforms": ["youtube"]}),
     );
-    wait_for("the recording", secs as u64 + 20, || {
-        status(&home)["recording"]["seconds"]
-            .as_f64()
-            .unwrap_or(0.0)
-            >= secs
+    wait_for("the output live", 15, || {
+        status(&home)["outputs"][0]["state"] == "live"
     });
+    let mut s = Value::Null;
+    wait_for("the recording", secs as u64 + 20, || {
+        s = status(&home);
+        let r = &s["recording"];
+        r["seconds"].as_f64().unwrap_or(0.0) >= secs || !r["stopped"].is_null()
+    });
+    assert!(s["recording"]["stopped"].is_null(), "{s}");
+    // A frame left out, or a reconnect, and the file isn't the stream.
+    assert_eq!(s["outputs"][0]["state"], "live", "{s}");
+    assert_eq!(s["outputs"][0]["dropped_frames"], 0, "{s}");
     command(&home, "stop", json!({}));
     wait_for("the encoder to stop", 30, || lock_free(&home));
-    assert!(ingest.0.wait().unwrap().success(), "ffmpeg ended badly");
+    let mut ended = None;
+    wait_for("ffmpeg to end", 30, || {
+        ended = ingest.0.try_wait().unwrap();
+        ended.is_some()
+    });
+    assert!(ended.unwrap().success(), "ffmpeg ended badly");
     assert_in_step(&file, secs);
     fs::remove_dir_all(&home).unwrap();
 }
