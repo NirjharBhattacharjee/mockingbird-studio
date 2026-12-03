@@ -368,7 +368,8 @@ mod tests {
         assert!(events.contains(&Event::Check {
             what: STORY.into(),
             passed: true,
-            stamp: None
+            stamp: None,
+            results: vec![]
         }));
 
         // The agent got the brief as data, and only the story's tools.

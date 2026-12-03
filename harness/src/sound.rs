@@ -530,7 +530,8 @@ mod tests {
         assert!(events.contains(&Event::Check {
             what: SOUND.into(),
             passed: true,
-            stamp: None
+            stamp: None,
+            results: vec![]
         }));
         assert!(events.contains(&Event::Decision {
             what: "lofi at 84".into(),
