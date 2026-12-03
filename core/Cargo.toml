@@ -26,6 +26,7 @@ global-hotkey = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 unicode-normalization = "0.1.26"
+studio-harness = { path = "../harness" }
 # What can be captured, and whether macOS lets Studio (sources.rs).
 objc2 = "0.6"
 block2 = "0.6"

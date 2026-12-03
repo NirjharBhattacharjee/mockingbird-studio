@@ -516,7 +516,7 @@ pub(crate) mod tests {
         path
     }
 
-    fn story() -> Value {
+    pub(crate) fn story() -> Value {
         json!({
             "title": "The build that broke",
             "beats": [

@@ -40,18 +40,38 @@ pub struct LookSetting {
     pub studio_picks: bool,
     /// Milliseconds since 1970, UTC.
     pub at_ms: u64,
+    /// Where the user switched it: the window, the command line or their
+    /// MCP client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The user's words, when they switched it through their MCP client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl LookSetting {
     /// Saves the user's choice at `path`, in Studio's own settings, with the
     /// time.
     pub fn save(path: &Path, studio_picks: bool) -> Result<LookSetting> {
+        LookSetting::save_by(path, studio_picks, None, None)
+    }
+
+    /// [`LookSetting::save`], recording where the user switched it and
+    /// their words, as an approval is.
+    pub fn save_by(
+        path: &Path,
+        studio_picks: bool,
+        via: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<LookSetting> {
         let at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let setting = LookSetting {
             studio_picks,
             at_ms,
+            via: via.map(str::to_string),
+            note: note.map(str::to_string),
         };
         let json = serde_json::to_vec_pretty(&setting).expect("a setting always serialises");
         write_atomic(path, &json).map_err(|e| {

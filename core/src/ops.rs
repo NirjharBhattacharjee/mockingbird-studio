@@ -42,6 +42,8 @@ pub struct Arg {
     pub name: &'static str,
     pub kind: ArgKind,
     pub required: bool,
+    /// On the command line, given by place rather than by `--name`.
+    pub positional: bool,
     pub help: &'static str,
 }
 
@@ -57,7 +59,15 @@ const fn req(name: &'static str, kind: ArgKind, help: &'static str) -> Arg {
         name,
         kind,
         required: true,
+        positional: false,
         help,
+    }
+}
+
+const fn pos(name: &'static str, help: &'static str) -> Arg {
+    Arg {
+        positional: true,
+        ..req(name, Text, help)
     }
 }
 
@@ -66,6 +76,7 @@ const fn opt(name: &'static str, kind: ArgKind, help: &'static str) -> Arg {
         name,
         kind,
         required: false,
+        positional: false,
         help,
     }
 }
@@ -538,7 +549,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "stream_start",
-        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job or a render job on the command backend is running. Other running jobs keep going; running lists them. With [live] encoder = obs, asks OBS to record if it isn't; obs says when OBS didn't answer. With studio, refused when go_live_check has a problem; starts Studio's encoder, or takes over its preview, and has it record into the project's folder; encoder is its status. It sends to the platforms that are on: platforms names fewer of them, record_only none. Over MCP it always records only and never goes on air. record_only in the reply says why nothing is sent; warnings has go_live_check's, such as a platform with no stream key, which shows as failed while the others go live, and goes on air if its key is set while live; with no key for any, the start is refused. On OBS, platforms and record_only change nothing. On a stream live on Studio's encoder whose encoder has stopped, starts it again (restarted is true), sending to the platforms it was started with, or as platforms and record_only say (over MCP, refused if the stream was on air: the user starts it again from the window or the CLI), and recording into the next file, recording-2.mov and on; recordings lists each file with the clock time it starts and ends, and prep cuts each marker from the file that holds it.",
+        help: "Start a stream: a project with a cuts step, such as one made with the live workflow. Writes [live] and ~/.mockingbird-studio/live, which holds every job until stream_end. Refused while another stream is live, or while a youtube job, a render job on the command backend or a make job is running. Other running jobs keep going; running lists them. With [live] encoder = obs, asks OBS to record if it isn't; obs says when OBS didn't answer. With studio, refused when go_live_check has a problem; starts Studio's encoder, or takes over its preview, and has it record into the project's folder; encoder is its status. It sends to the platforms that are on: platforms names fewer of them, record_only none. Over MCP it always records only and never goes on air. record_only in the reply says why nothing is sent; warnings has go_live_check's, such as a platform with no stream key, which shows as failed while the others go live, and goes on air if its key is set while live; with no key for any, the start is refused. On OBS, platforms and record_only change nothing. On a stream live on Studio's encoder whose encoder has stopped, starts it again (restarted is true), sending to the platforms it was started with, or as platforms and record_only say (over MCP, refused if the stream was on air: the user starts it again from the window or the CLI), and recording into the next file, recording-2.mov and on; recordings lists each file with the clock time it starts and ends, and prep cuts each marker from the file that holds it.",
         args: &[
             PROJECT,
             opt(
@@ -835,8 +846,51 @@ pub const OPS: &[Op] = &[
         run: sources::permission_ask,
     },
     Op {
+        name: "make",
+        help: "Make one video from one recording and one line: Studio's harness plans its story, makes and checks its sound, plans and makes its picture over that sound with the agent CLI in [make] agent in config.toml (or [scan] command's program), then measures and reviews it, making again what fails, at most twice a piece. Runs as a make job that keeps going after the chat or window that started it; make_status follows it and job_cancel stops it. Refused while a stream is live or a preview runs, and while \"Studio picks the look\" is off (look_setting). Needs [make] plugin, mockingbird's plugin folder; [make] minutes limits each agent step (30 unless set) and [make] ffmpeg names ffmpeg. Several makes can run at once, each in its own folder. Over MCP, make only when the person asked for this video in this chat, with their words in note; who asked, when and their words are kept in the job and the video's log.jsonl.",
+        args: &[
+            pos("recording", "The recording, a file's path."),
+            pos("line", "One line saying what the video should be."),
+            opt(
+                "length",
+                Text,
+                "Seconds, such as 30-60, or 60 for at most a minute. 30-60 unless set.",
+            ),
+            opt(
+                "layout",
+                Text,
+                "Its shape first, such as 16:9 or \"9:16, face above the screen\". 16:9 unless set.",
+            ),
+            opt(
+                "note",
+                Text,
+                "The person's words asking for this video. Needed over MCP.",
+            ),
+        ],
+        run: crate::make::make,
+    },
+    Op {
+        name: "make_status",
+        help: "A make job and its video: the step it's in (state), what to do when it failed (fix), the made video once it's ready (video), the latest steps, decisions and checks from its log.jsonl (recent), and the end of the job's log.",
+        args: &[req("id", Text, "The make job's id.")],
+        run: crate::make::status,
+    },
+    Op {
+        name: "look_setting",
+        help: "Read \"Studio picks the look\", after switching it if on is given. Only with it on does make skip mockingbird's look approval and let the agent pick the look; it's the person's choice, saved with its time, where, and their words, in Studio's own settings outside every video's folder.",
+        args: &[
+            opt("on", Text, "yes or no. Left out: only read it."),
+            opt(
+                "note",
+                Text,
+                "The person's words. Over MCP, switching it on needs them: do it only when the person said yes in this chat.",
+            ),
+        ],
+        run: crate::make::look_setting,
+    },
+    Op {
         name: "preview",
-        help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job or a render job on the command backend is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
+        help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
             "on",
             Text,
@@ -1682,6 +1736,9 @@ mod tests {
                 "go_live_check",
                 "sources",
                 "permission_ask",
+                "make",
+                "make_status",
+                "look_setting",
                 "preview",
             ]
         );

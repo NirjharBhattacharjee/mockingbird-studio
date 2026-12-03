@@ -8,6 +8,7 @@ mod golive;
 pub mod jobs;
 pub(crate) mod keychain;
 pub mod live;
+pub mod make;
 pub mod mcp;
 pub mod mockingbird;
 pub mod niche;

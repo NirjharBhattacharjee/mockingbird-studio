@@ -22,6 +22,7 @@ use crate::mix::{self, TIMES, Tools, said};
 use crate::picture::{self, Plan, Shot, sounds};
 use crate::review::{self, Judged, Verdict};
 use crate::sound::{self, SoundMap};
+use crate::story;
 use crate::video::{ATTEMPTS, Error, Event, LOG, MIX, Result, SOUND, State, VERDICT, Video};
 
 /// The most tries a piece gets.
@@ -216,6 +217,31 @@ pub fn check(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Optio
         }
         video.go(State::Checking)?;
     }
+}
+
+/// A whole video from its queued brief: the story, the sound with its redo,
+/// the shots, the picture, and the checks with their redo. Returns the
+/// passing verdict once the video is ready. `None` if it was cancelled; the
+/// video's state is then the caller's to change, as it is after an error
+/// that didn't fail the video.
+pub fn whole(k: &mut Makers, video: &mut Video, cancel: &Cancel) -> Result<Option<Verdict>> {
+    let state = video.state();
+    if state != State::Queued {
+        return Err(Error(format!(
+            "A video is made whole from its brief: it is in the {state} step. Start it again in a new folder."
+        )));
+    }
+    if story::plan(k.agent, video, cancel)?.is_none() || sound(k, video, cancel, "")?.is_none() {
+        return Ok(None);
+    }
+    video.go(State::Shots)?;
+    if picture::plan(k.agent, video, cancel, &[])?.is_none()
+        || making::make(k.agent, k.tools, k.setting, video, cancel, &[])?.is_none()
+    {
+        return Ok(None);
+    }
+    video.go(State::Checking)?;
+    check(k, video, cancel)
 }
 
 /// A failed shot in a sentence's words.
@@ -691,6 +717,36 @@ mod tests {
                 State::Ready
             ]
         );
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_queued_video_is_made_whole() {
+        let (v, recording) = at_sound("redo-whole", "");
+        // Back to queued: only the brief.
+        let dir = v.dir().to_path_buf();
+        let brief = fs::read(dir.join(crate::video::BRIEF)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let mut v = Video::create(&dir, &brief).unwrap();
+        let turns = [
+            turn(story::STEP.task, crate::sound::tests::story()),
+            turn(sound::STEP.task, map()),
+            turn(picture::STEP.task, shots()),
+            json!({"task": making::STEP.task, "reply": "made it",
+                "write": [format!("{ATTEMPTS}/2/{PROJECT}"), r#"{"clips": []}"#]}),
+            turn(review::STEP.task, verdict(None)),
+        ];
+        let (got, _) = with(&mut v, &turns, vec![], 1080, |k, v| {
+            whole(k, v, &Cancel::default())
+        });
+        got.unwrap().unwrap();
+        assert_eq!((v.state(), v.tries()), (State::Ready, 2));
+        assert!(v.dir().join(ATTEMPTS).join("2").join(VIDEO).is_file());
+        // Only from queued.
+        let (again, _) = with(&mut v, &[], vec![], 1080, |k, v| {
+            whole(k, v, &Cancel::default())
+        });
+        assert!(again.unwrap_err().0.contains("in the ready step"));
         done(v, recording);
     }
 
