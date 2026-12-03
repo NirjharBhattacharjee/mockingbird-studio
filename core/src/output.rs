@@ -4,7 +4,7 @@
 //! platform never holds up the encoder or another platform. A connection
 //! that drops is tried again after 1, 2, 4, 8, then every 15 seconds, and
 //! starts again at a keyframe it asks the encoder for. A stream key
-//! refused on the very first try is the end of that output.
+//! refused on the very first try with it is the end of that output.
 //!
 //! The key is in memory only. Errors come from `rtmp`, which names the
 //! platform and never the key or the address.
@@ -99,6 +99,8 @@ struct Queue {
     head: Vec<Packet>,
     /// The URL and key the next try takes, set since the last one.
     next: Option<(String, String)>,
+    /// The output has given up: it takes no other URL or key.
+    over: bool,
     /// Closing: what's queued is sent until then.
     stop: Option<Instant>,
 }
@@ -173,13 +175,14 @@ impl Shared {
         }
     }
 
-    /// Waits up to `d`; answers whether the output was stopped.
+    /// Waits up to `d`, or until there's a new URL or key to try; answers
+    /// whether the output was stopped.
     fn sleep(&self, d: Duration) -> bool {
         let end = Instant::now() + d;
         let mut q = lock(&self.queue);
-        while q.stop.is_none() {
+        while q.stop.is_none() && q.next.is_none() {
             let Some(left) = end.checked_duration_since(Instant::now()) else {
-                return false;
+                break;
             };
             q = self
                 .ready
@@ -187,7 +190,7 @@ impl Shared {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        true
+        q.stop.is_some()
     }
 
     /// The next thing to send, the head first on a new connection, or
@@ -256,7 +259,18 @@ impl Shared {
 
 fn run(mut t: Target, s: Arc<Shared>) {
     let (mut tries, mut again) = (0, false);
+    // No server can hold a session of ours under this URL and key, so a
+    // refusal means a bad key. Not so after any try with them, or after an
+    // encoder that died: the server may still hold the session of a
+    // connection that dropped, or of a try it took and we gave up on.
+    let mut fresh = !t.restarted;
     loop {
+        let next = lock(&s.queue).next.take();
+        if let Some((url, key)) = next
+            && (url != t.url || key != t.key)
+        {
+            (t.url, t.key, tries, fresh) = (url, key, 0, true);
+        }
         s.set(
             if tries == 0 {
                 "connecting"
@@ -265,19 +279,17 @@ fn run(mut t: Target, s: Arc<Shared>) {
             },
             None,
         );
-        if let Some((url, key)) = lock(&s.queue).next.take() {
-            (t.url, t.key) = (url, key);
-        }
         let error = match Publisher::connect(&t.platform, &t.url, &t.key) {
-            // A refusal on the first try is a bad key. After that, or after
-            // an encoder that died, the server may still hold a session: a
-            // connection that dropped, or a try it took and we gave up on.
-            Err(e)
-                if tries == 0 && !again && !t.restarted && e.contains("refused the stream key") =>
-            {
+            Err(e) if fresh && e.contains("refused the stream key") => {
                 eprintln!("encoder: {e}");
+                let mut q = lock(&s.queue);
+                // One set during this try is tried instead of giving up.
+                if q.next.is_some() {
+                    continue;
+                }
+                q.over = true;
+                q.clear();
                 s.set("failed", Some(e));
-                lock(&s.queue).clear();
                 return;
             }
             Err(e) => e,
@@ -294,6 +306,7 @@ fn run(mut t: Target, s: Arc<Shared>) {
                 }
             }
         };
+        fresh = false;
         eprintln!("encoder: {error}");
         s.set("reconnecting", Some(error));
         let wait = BACKOFF[tries.min(BACKOFF.len() - 1)];
@@ -377,10 +390,18 @@ impl Output {
         lock(&self.shared.state).state == "reconnecting"
     }
 
-    /// Has an output that's still trying take `t`'s URL and key from its
-    /// next try on. Its layout stays.
-    pub fn retarget(&self, t: Target) {
-        lock(&self.shared.queue).next = Some((t.url, t.key));
+    /// Has an output that's still trying take `t`'s URL and key, at once if
+    /// it's waiting to try again; a live one, when its connection drops. Its
+    /// layout stays. `t` comes back from an output that has given up, for a
+    /// new one to take.
+    pub fn retarget(&self, t: Target) -> Option<Target> {
+        let mut q = lock(&self.shared.queue);
+        if q.over || self.ended() {
+            return Some(t);
+        }
+        q.next = Some((t.url, t.key));
+        self.shared.ready.notify_all();
+        None
     }
 
     /// Queues a packet; never waits on the connection.

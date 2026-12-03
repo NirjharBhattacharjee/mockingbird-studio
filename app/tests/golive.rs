@@ -720,6 +720,41 @@ fn a_key_set_while_reconnecting_is_used_on_the_next_try() {
     assert!(!log.contains("SECRET"), "{log}");
 }
 
+/// Issue #240: a new key that's refused while its output is reconnecting
+/// fails it, with the reason. The next one starts it again.
+#[test]
+fn a_new_key_refused_while_reconnecting_fails_the_output() {
+    // A is taken once: after the encoder that replaces a dead one, its
+    // refusals are tried again and again.
+    let (url, conns) = ingest(|key, before| Rules {
+        refuse: (key == A && before > 0) || key == "key-A2-SECRET",
+        ..Rules::default()
+    });
+    let h = Home::new("rekey-refused", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    h.start(&[]).unwrap();
+    wait_for("reconnecting", || {
+        output(&h.encoder(), "a")["state"] == "reconnecting"
+    });
+    h.key("a", "key-A2-SECRET");
+    wait_for("the new key to fail", || {
+        output(&h.encoder(), "a")["state"] == "failed"
+    });
+    let error = output(&h.encoder(), "a")["error"].to_string();
+    assert!(error.contains("refused the stream key"), "{error}");
+    assert_eq!(of(&conns, "key-A2-SECRET").len(), 1);
+    h.key("a", "key-A3-SECRET");
+    h.live(&["a"]);
+    h.end();
+    for f in ["encoder/status.json", "encoder/log.txt", "s/project.toml"] {
+        let text = fs::read_to_string(h.root.join(f)).unwrap();
+        assert!(!text.contains("SECRET"), "{f}");
+    }
+}
+
 /// Issue #225: mid-stream, a key the Keychain can't read doesn't stop the
 /// encoder starting again. Its output fails and says why; the stream records.
 #[test]
@@ -765,6 +800,12 @@ fn an_encoder_live_just_after_the_wait_is_kept() {
                 .any(|e| e.file_name().to_string_lossy().ends_with(name))
         })
     };
+    // In its preview before the restart looks: until it has said so, it's an
+    // encoder still starting, which a restart leaves alone.
+    let preview = json!({
+        "state": "preview", "pid": std::process::id(), "updated": jiff::Timestamp::now(),
+    });
+    fs::write(dir.join("status.json"), preview.to_string()).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|t| {
         t.spawn(|| {

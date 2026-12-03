@@ -533,11 +533,14 @@ and video messages, and the acknowledgements a server expects.
   `failed` too, and isn't tried again until `platform_key_set` sets its
   key: the `key` command, `{"platform": "youtube"}`, has a live encoder read
   that platform's URL and key again if its output is `failed` or
-  `reconnecting`. A failed one starts again; a reconnecting one uses them
-  on its next try. Both only for an output the `record` command named,
-  whose platform is still on. After any other try, or in an encoder
-  started again mid-stream (`"restarted": true`), a refusal is a drop like
-  any other: the server may still hold the session before. Each output's
+  `reconnecting`. A failed one starts again; a reconnecting one tries them
+  at once. Both only for an output the `record` command named, whose
+  platform is still on. Setting a key re-reads the platform's URL too, so
+  it also takes up a URL changed since. A new URL or key starts over: its
+  first try refused is `failed`. After any other try with the same ones,
+  or on the first in an encoder started again mid-stream
+  (`"restarted": true`), a refusal is a drop like any other: the server
+  may still hold the session before. Each output's
   status line also has `dropped_frames`, and
   `dropped` is their share of the video frames it was given. Frames before
   its first keyframe aren't counted.
@@ -743,7 +746,7 @@ arguments can change in the task that builds each one.
 | `platforms` | | Lists the platforms: name, URL, layout, on or off, whether there's a key and when it was set. Never the key. |
 | `platform_set` | name, url?, layout?, on?, chat? | Adds or changes a platform. Refuses a URL that isn't `rtmps://`. |
 | `platform_remove` | name | Removes it and deletes its key. |
-| `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. A live stream's failed output is tried again. The CLI reads the key from stdin. |
+| `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. A live stream's failed or reconnecting output tries it at once. The CLI reads the key from stdin. |
 | `layouts` | | The built-in layouts and the ones in `config.toml`. |
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
 | `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. A platform with no key is a warning: the others go live, and with no key for any of them `stream_start` is refused. |
