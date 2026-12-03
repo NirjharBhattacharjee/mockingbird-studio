@@ -424,6 +424,9 @@ impl Video {
 
     /// The SHA-256 of the mix and of the sound map: any change to either
     /// changes it, whoever made it and whatever its file times say.
+    // ponytail: hashes the whole mix on each check and each move past the
+    // sound step (0.3 s for 120 MB in release). If mixes grow long enough for
+    // that to hurt, use a faster hash; file times can't stand in for it.
     fn mix_stamp(&self) -> Result<String> {
         let mut stamp = String::new();
         for name in [MIX, SOUND] {
@@ -490,7 +493,9 @@ impl Video {
 
 /// Refuses a name that isn't one plain file in the video's folder: no
 /// folder, no `..`, no absolute path, nothing a file system could read as
-/// another name (Windows drops a trailing dot, APFS folds Unicode case).
+/// another name (Windows drops a trailing dot, APFS folds Unicode case). A
+/// Windows device name is refused on every system: writing to it saves nothing.
+/// COM¹ and the like fail the ASCII rule.
 fn plain_name(name: &str) -> Result<()> {
     let plain = !name.is_empty()
         && !name.starts_with('.')
@@ -498,13 +503,26 @@ fn plain_name(name: &str) -> Result<()> {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    if plain {
-        Ok(())
-    } else {
-        Err(Error(format!(
+    if !plain {
+        return Err(Error(format!(
             "{name:?} isn't a plain file name. Name a file in the video's folder with letters, digits, dots, dashes and underscores only."
-        )))
+        )));
     }
+    let stem = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+    {
+        return Err(Error(format!(
+            "{name:?} is a device name on Windows, so nothing would be saved. Choose another file name."
+        )));
+    }
+    Ok(())
 }
 
 /// Reads `log.jsonl`. Returns its entries and the length of the part that
@@ -698,6 +716,32 @@ mod tests {
         assert!(!Path::new(outside).exists());
         v.write(PLAN, b"{}").unwrap();
         v.go(State::Making).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_refuses_windows_device_names() {
+        let dir = folder("devices");
+        let v = Video::create(&dir, b"{}").unwrap();
+        for name in [
+            "CON",
+            "prn",
+            "Aux.json",
+            "nul.tar.gz",
+            "COM1",
+            "com9.txt",
+            "LPT1.wav",
+            "lpt9",
+        ] {
+            let err = v.write(name, b"lost").unwrap_err();
+            assert!(err.0.contains("device name on Windows"), "{name}: {err}");
+        }
+        for name in ["COM\u{b9}", "com\u{b2}.txt", "LPT\u{b3}"] {
+            assert!(v.write(name, b"lost").is_err(), "{name:?} was written");
+        }
+        for name in ["console.json", "com0", "com10", "lpt", "null.txt", "a.con"] {
+            v.write(name, b"kept").unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
