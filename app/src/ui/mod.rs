@@ -8,6 +8,7 @@ pub mod theme;
 mod activity;
 pub mod card;
 mod ideas;
+mod make;
 mod platforms;
 mod post;
 mod review;
@@ -37,6 +38,7 @@ const TOAST: Duration = Duration::from_secs(8);
 pub enum Page {
     Stream,
     Clips,
+    NewVideo,
     Videos,
     Ideas,
     Activity,
@@ -45,9 +47,10 @@ pub enum Page {
 
 /// The sidebar's entries: the page, its icon and its name. The button's
 /// label is `"{icon}  {name}"`, followed by the count when there is one.
-pub const PAGES: [(Page, &str, &str); 6] = [
+pub const PAGES: [(Page, &str, &str); 7] = [
     (Page::Stream, "⏺", "Stream"),
     (Page::Clips, "▣", "Clips"),
+    (Page::NewVideo, "+", "New video"),
     (Page::Videos, "▶", "Videos"),
     (Page::Ideas, "💡", "Ideas"),
     (Page::Activity, "≡", "Activity"),
@@ -129,6 +132,7 @@ impl App {
                         review::show(ui);
                         None
                     }
+                    Page::NewVideo => make::show(ui),
                     Page::Videos => {
                         videos::show(ui);
                         None
@@ -258,7 +262,7 @@ impl App {
                     self.entry(ui, page);
                 }
                 ui.separator();
-                for &(page, _, _) in &PAGES[2..5] {
+                for &(page, _, _) in &PAGES[2..6] {
                     self.entry(ui, page);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

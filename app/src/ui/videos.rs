@@ -276,7 +276,7 @@ impl Videos {
     }
 
     fn buttons(&mut self, ui: &mut Ui) {
-        for (label, new) in [("Add existing folder", false), ("New video", true)] {
+        for (label, new) in [("Add existing folder", false), ("New project folder", true)] {
             if ui.button(label).clicked() {
                 self.add = Some(Add {
                     new,
@@ -338,7 +338,7 @@ impl Videos {
         let modal = Modal::new(Id::new("add a video")).show(ctx, |ui| {
             ui.set_width(480.0);
             let head = if a.new {
-                "New video"
+                "New project folder"
             } else {
                 "Add existing folder"
             };
