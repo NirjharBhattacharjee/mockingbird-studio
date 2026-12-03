@@ -42,6 +42,10 @@ pub struct Judged {
     pub reason: String,
     /// Where in the video it saw it, inside the shot.
     pub at: f64,
+    /// The fault is in the sound, such as music over a word or an effect
+    /// off its moment: the sound goes back to the director.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sound: bool,
 }
 
 /// How far apart two times may be and still be the same.
@@ -142,7 +146,8 @@ shot only if its done_when holds and nothing in it is wrong, such as leftover te
 title over a caption, a misspelt name, the wrong size, a claim the story's words don't make, \
 music over a word, or an effect off its moment. Give each shot's reason as what you saw or \
 measured in it, never only that it looks good, and `at`, the time in the video where you saw \
-it. Change nothing and ask no one anything. Reply with one JSON object and nothing else, one \
+it. Give a failed shot `\"sound\": true` when its fault is in the sound, not the picture. \
+Change nothing and ask no one anything. Reply with one JSON object and nothing else, one \
 entry per shot in the plan's order, in this shape: {\"shots\": [{\"from\": 0.0, \"to\": 5.1, \
 \"passed\": false, \"reason\": \"...\", \"at\": 2.4}]}",
     files: &["Read", "Glob", "Grep"],

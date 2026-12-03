@@ -22,9 +22,10 @@ use serde_json::json;
 use crate::agent::{Agent, Cancel, Outcome, Step, outside, run, strings};
 use crate::mix::{Tools, rendered};
 use crate::picture::Plan;
+use crate::review::Judged;
 use crate::sound::SoundMap;
 use crate::story::Brief;
-use crate::video::{Error, MIX, Result, State, Video};
+use crate::video::{ATTEMPTS, Error, MIX, Result, State, Video};
 use crate::write_atomic;
 
 /// The made video, in its try's folder.
@@ -114,8 +115,10 @@ framing, so that each shot shows its picture from its `from` to its `to`, every 
 its `done_when` says, and the whole lasts as long as the shots. The sound is laid under the \
 picture afterwards: add no music, effects or voice, and change no file outside the project's \
 folder. Pick a look for the graphics yourself that fits the brief; never set the look's \
-`approved` or `skipped`. Don't render: Studio does. Ask no one anything: when unsure, choose. \
-Reply with one short sentence saying what you made.",
+`approved` or `skipped`. Don't render: Studio does. When the data has `redo`, the video was \
+made before and only those shots are made again, for the reasons each gives: `project` already \
+holds the last try's project, so change those shots and leave the rest as they are. Ask no one \
+anything: when unsure, choose. Reply with one short sentence saying what you made.",
     files: &["Read", "Write", "Edit", "Glob", "Grep"],
     mockingbird: &["guide", "status", "frames", "edit", "motion"],
 };
@@ -123,14 +126,17 @@ Reply with one short sentence saying what you made.",
 /// Makes the video in a new try once the shots are planned on a passed mix,
 /// and only with "Studio picks the look" on in the setting at `setting`. The
 /// agent builds the picture; Studio skips the look, renders with `tools` and
-/// lays the mix under it. Returns the made video; the video stays in the
-/// making step, for the checks. `None` if it was cancelled.
+/// lays the mix under it. With shots to `redo`, the try starts from the last
+/// try's project and the agent changes only those. Returns the made video;
+/// the video stays in the making step, for the checks. `None` if it was
+/// cancelled.
 pub fn make(
     agent: &Agent,
     tools: &mut dyn Tools,
     setting: &Path,
     video: &mut Video,
     cancel: &Cancel,
+    redo: &[Judged],
 ) -> Result<Option<PathBuf>> {
     let state = video.state();
     if !matches!(state, State::Shots | State::Making) {
@@ -153,17 +159,35 @@ pub fn make(
     }
     let dir = video.new_try()?;
     let project = dir.join(PROJECT);
+    if !redo.is_empty()
+        && let Some(last) = (1..video.tries())
+            .rev()
+            .map(|n| video.dir().join(ATTEMPTS).join(n.to_string()).join(PROJECT))
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+    {
+        fs::copy(&last, &project).map_err(|e| {
+            Error(format!(
+                "Couldn't copy {} to {}: {e}. Check the disk has room, then make the video again.",
+                last.display(),
+                project.display()
+            ))
+        })?;
+    }
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let shots = serde_json::to_string(&plan.shots).expect("shots always serialise");
     let recording = path(&brief.recording);
     let built = path(&project);
-    let data = [
+    let again = serde_json::to_string(redo).expect("shots always serialise");
+    let mut data = vec![
         ("line", brief.line.as_str()),
         ("recording", recording.as_str()),
         ("layout", brief.layout.as_str()),
         ("shots", shots.as_str()),
         ("project", built.as_str()),
     ];
+    if !redo.is_empty() {
+        data.push(("redo", again.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     if run(agent, video, &STEP, &data, &inputs, cancel)? == Outcome::Cancelled {
         return Ok(None);
@@ -322,9 +346,16 @@ mod tests {
         .unwrap();
         LookSetting::save(&setting, true).unwrap();
         let mut tools = Fake::default();
-        let out = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default())
-            .unwrap()
-            .unwrap();
+        let out = make(
+            &agent(),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(out, v.dir().join("attempts").join("1").join(VIDEO));
         assert_eq!(fs::read(&out).unwrap(), b"mp4 with the mix");
         assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF");
@@ -389,7 +420,8 @@ mod tests {
         }
         for (path, why) in &cases {
             let mut tools = Fake::default();
-            let err = make(&agent(), &mut tools, path, &mut v, &Cancel::default()).unwrap_err();
+            let err =
+                make(&agent(), &mut tools, path, &mut v, &Cancel::default(), &[]).unwrap_err();
             assert!(err.0.contains(why), "{err}");
             // Stopped before making: no try, no agent, no tool.
             assert_eq!((v.state(), v.tries()), (State::Shots, 0));
@@ -417,7 +449,15 @@ mod tests {
         .unwrap();
         LookSetting::save(&setting, true).unwrap();
         let mut tools = Fake::default();
-        let err = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default()).unwrap_err();
+        let err = make(
+            &agent(),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap_err();
         assert!(err.0.contains("outside the video's folder"), "{err}");
         assert!(err.0.contains("secret.txt"), "{err}");
         assert!(tools.calls.is_empty());
@@ -430,14 +470,30 @@ mod tests {
         let (mut v, recording, setting) = planned("changed", MIX);
         LookSetting::save(&setting, true).unwrap();
         let mut tools = Fake::default();
-        let err = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default()).unwrap_err();
+        let err = make(
+            &agent(),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap_err();
         assert!(err.0.contains("changed after the mix passed"), "{err}");
         assert!(tools.calls.is_empty());
 
         // A new try from the making step, whose agent builds no project.
         fs::write(v.dir().join(MIX), b"RIFF").unwrap();
         fs::write(v.dir().join("touch.txt"), "elsewhere.txt").unwrap();
-        let err = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default()).unwrap_err();
+        let err = make(
+            &agent(),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap_err();
         assert!(err.0.contains("the agent built no project"), "{err}");
         assert!(tools.calls.is_empty());
         assert_eq!((v.state(), v.tries()), (State::Making, 2));

@@ -261,7 +261,7 @@ pub(crate) fn rendered(answer: &str, within: &Path) -> Option<PathBuf> {
 
 /// A check's result in a sentence's words: its name, number, limit and
 /// where.
-fn said(o: &Outcome) -> String {
+pub(crate) fn said(o: &Outcome) -> String {
     let number = |v: Option<f64>| v.map_or("not measured".to_string(), |v| format!("{v:.1}"));
     format!(
         "{} {} against {} ({})",
@@ -427,7 +427,7 @@ fn placed_voice(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::checks::{Blank, Picture, Sound, Word};
     use crate::sound::tests::{at_sound, done, map};
@@ -514,12 +514,12 @@ mod tests {
     /// mockingbird and ffmpeg as far as the maker sees them: each writes
     /// the file it's asked for and answers as the real one does.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         calls: Vec<(String, Value)>,
         /// Seconds added to where `edit` says the second clip starts.
         shift: f64,
         /// A tool that fails.
-        fail: Option<&'static str>,
+        pub(crate) fail: Option<&'static str>,
     }
 
     fn clock(t: f64) -> String {

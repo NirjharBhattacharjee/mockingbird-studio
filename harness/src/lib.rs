@@ -6,6 +6,7 @@ pub mod checks;
 pub mod making;
 pub mod mix;
 pub mod picture;
+pub mod redo;
 pub mod review;
 pub mod sound;
 pub mod story;

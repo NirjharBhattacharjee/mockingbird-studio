@@ -425,8 +425,9 @@ electronic, lofi), with its tempo, key, volume under the voice, whether it ducks
 starts and stops, and its energy as [seconds, level] points that show where it builds and \
 drops; each sound effect, only mockingbird's click, impact, pop, riser, shimmer, tick or \
 whoosh, with its time, volume and why; the silences, where nothing plays on purpose; and the \
-hits, the moments a picture must land on. Its guide tool explains the music generators. Make \
-no pictures, frames, sound or music, and ask no one anything: when unsure, choose, and give \
+hits, the moments a picture must land on. Its guide tool explains the music generators. When \
+the data has `redo`, the sound was directed before and failed for the reasons it gives: direct \
+it again so that it passes. Make no pictures, frames, sound or music, and ask no one anything: when unsure, choose, and give \
 the reason in `decisions`. Reply with one JSON object and nothing else, in this shape: \
 {\"length\": 23.0, \"feeling\": [{\"beat\": \"the story beat's name\", \"from\": 0.0, \"to\": \
 5.1, \"feel\": \"...\", \"change\": \"...\"}], \"voice\": [{\"from\": 30.0, \"to\": 34.0, \
@@ -441,11 +442,17 @@ the reason in `decisions`. Reply with one JSON object and nothing else, in this 
 };
 
 /// Directs a video's sound once its story is planned, or again when the
-/// sound goes back to the director. On success `sound.json` is written and
+/// sound goes back to the director, with `why` it failed (empty the first
+/// time). On success `sound.json` is written and
 /// the video stays in the sound step, for the sound maker. `None` if it was
 /// cancelled; the video's state is then the caller's to change, as it is
 /// after an error.
-pub fn direct(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<SoundMap>> {
+pub fn direct(
+    agent: &Agent,
+    video: &mut Video,
+    cancel: &Cancel,
+    why: &str,
+) -> Result<Option<SoundMap>> {
     let state = video.state();
     if state != State::Sound {
         return Err(Error(format!(
@@ -457,13 +464,16 @@ pub fn direct(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Optio
     let length = format!("{} to {} seconds", brief.length.min_s, brief.length.max_s);
     let recording = brief.recording.display().to_string();
     let told = serde_json::to_string(&story).expect("a story always serialises");
-    let data = [
+    let mut data = vec![
         ("line", brief.line.as_str()),
         ("recording", recording.as_str()),
         ("length", length.as_str()),
         ("layout", brief.layout.as_str()),
         ("story", told.as_str()),
     ];
+    if !why.is_empty() {
+        data.push(("redo", why));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
@@ -578,7 +588,7 @@ pub(crate) mod tests {
         let mut sent = map();
         sent.as_object_mut().unwrap().remove("taste");
         let (mut v, recording) = at_sound("ok", &format!("```json\n{sent}\n```"));
-        let directed = direct(&agent(), &mut v, &Cancel::default())
+        let directed = direct(&agent(), &mut v, &Cancel::default(), "")
             .unwrap()
             .unwrap();
         assert_eq!(serde_json::to_value(&directed).unwrap(), map());
@@ -625,7 +635,7 @@ pub(crate) mod tests {
         }
 
         // A bad sound goes back to the director: it can run again.
-        assert!(direct(&agent(), &mut v, &Cancel::default()).is_ok());
+        assert!(direct(&agent(), &mut v, &Cancel::default(), "").is_ok());
         done(v, recording);
     }
 
@@ -750,7 +760,7 @@ pub(crate) mod tests {
         ];
         for (name, reply, why) in cases {
             let (mut v, recording) = at_sound(&format!("bad-{name}"), &reply);
-            let err = direct(&agent(), &mut v, &Cancel::default()).unwrap_err();
+            let err = direct(&agent(), &mut v, &Cancel::default(), "").unwrap_err();
             assert!(
                 err.0.starts_with("The agent's sound map can't be used: "),
                 "{name}: {err}"
@@ -793,13 +803,13 @@ pub(crate) mod tests {
         let (mut v, recording) = at_sound("order", &map().to_string());
         let story_dir = v.dir().to_path_buf();
         let mut early = Video::create(&story_dir.with_extension("early"), b"{}").unwrap();
-        let err = direct(&agent(), &mut early, &Cancel::default()).unwrap_err();
+        let err = direct(&agent(), &mut early, &Cancel::default(), "").unwrap_err();
         assert!(err.0.contains("the video is in the queued step"), "{err}");
         fs::remove_dir_all(early.dir()).unwrap();
 
         let cancel = Cancel::default();
         cancel.cancel();
-        assert_eq!(direct(&agent(), &mut v, &cancel), Ok(None));
+        assert_eq!(direct(&agent(), &mut v, &cancel, ""), Ok(None));
         assert_eq!(v.state(), State::Sound);
         assert!(!v.dir().join(SOUND).exists());
         done(v, recording);

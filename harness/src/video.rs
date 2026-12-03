@@ -421,6 +421,25 @@ impl Video {
         })
     }
 
+    /// Logs the measured checks of one of the folder's files, numbers and
+    /// all, and whether every one passed. The mix passes only through
+    /// [`Video::check_mix`].
+    pub fn measured(&mut self, what: &str, results: &[Outcome]) -> Result<bool> {
+        if what == MIX {
+            return Err(Error(format!(
+                "{MIX} passes only through its measured sound checks. Run them and log their results."
+            )));
+        }
+        let passed = results.iter().all(Outcome::passed);
+        self.log(Event::Check {
+            what: what.into(),
+            passed,
+            stamp: None,
+            results: results.to_vec(),
+        })?;
+        Ok(passed)
+    }
+
     /// Measures the mix with `m` against what `plan` maps, logs each sound
     /// check with its number and limit, and gives them back. The mix passes
     /// only with every one passed, and that pass holds only for the mix and
