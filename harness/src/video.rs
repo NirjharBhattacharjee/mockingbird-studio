@@ -424,9 +424,9 @@ impl Video {
 
     /// The SHA-256 of the mix and of the sound map: any change to either
     /// changes it, whoever made it and whatever its file times say.
-    // ponytail: hashes the whole mix on each check and each move past the
-    // sound step (0.3 s for 120 MB in release). If mixes grow long enough for
-    // that to hurt, use a faster hash; file times can't stand in for it.
+    // ponytail: hashes the whole mix on a passed mix check and each move past
+    // the sound step (0.3 s for 120 MB in release). If mixes grow long enough
+    // for that to hurt, use a faster hash; file times can't stand in for it.
     fn mix_stamp(&self) -> Result<String> {
         let mut stamp = String::new();
         for name in [MIX, SOUND] {
@@ -515,7 +515,7 @@ fn plain_name(name: &str) -> Result<()> {
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || matches!(
             stem.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
         )
     {
         return Err(Error(format!(
@@ -728,6 +728,8 @@ mod tests {
             "prn",
             "Aux.json",
             "nul.tar.gz",
+            "com0",
+            "LPT0.txt",
             "COM1",
             "com9.txt",
             "LPT1.wav",
@@ -739,7 +741,7 @@ mod tests {
         for name in ["COM\u{b9}", "com\u{b2}.txt", "LPT\u{b3}"] {
             assert!(v.write(name, b"lost").is_err(), "{name:?} was written");
         }
-        for name in ["console.json", "com0", "com10", "lpt", "null.txt", "a.con"] {
+        for name in ["console.json", "com10", "lpt", "null.txt", "a.con"] {
             v.write(name, b"kept").unwrap();
         }
         fs::remove_dir_all(&dir).unwrap();
