@@ -125,6 +125,10 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
             ui.ctx().request_repaint_after(POLL);
         }
     }
+    // A job that ended takes its mix's player with it: no Pause shows then.
+    if state.phase() != Phase::Running && state.mix.path().is_some() {
+        state.drop_mix();
+    }
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);
     state.ui(ui, &mut send)
 }
@@ -519,6 +523,13 @@ impl NewVideo {
         }
     }
 
+    /// Stops the mix and forgets it, so a new mix starts at 0:00.
+    fn drop_mix(&mut self) {
+        timeline::stop();
+        timeline::forget();
+        self.mix = Playhead::default();
+    }
+
     /// The mix, to play while the picture is made, once it passed its
     /// checks. A new sound step takes it away, and stops it.
     fn sound(&mut self, ui: &mut Ui, s: &Value) {
@@ -526,8 +537,7 @@ impl NewVideo {
         ui.add_space(8.0);
         let Some(path) = s["mix"].as_str().map(std::path::Path::new) else {
             if self.mix.path().is_some() {
-                timeline::stop();
-                self.mix = Playhead::default();
+                self.drop_mix();
             }
             ui.label(RichText::new("It plays here once it passes its checks.").color(theme::DIM));
             return;

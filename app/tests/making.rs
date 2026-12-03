@@ -274,12 +274,18 @@ fn the_look_check_shows_its_error_with_try_again() {
 }
 
 static MIX_GONE: Mutex<bool> = Mutex::new(false);
+static MIX_FAILED: Mutex<bool> = Mutex::new(false);
 
 /// j1's mix passed, until a new sound step takes it away. There's no file:
 /// headless, no player opens, so nothing is ever played.
 fn mixed(name: &str, _: &Value) -> Result<Value, String> {
     match name {
         "make_status" => {
+            if *MIX_FAILED.lock().unwrap() {
+                let mut s = status("j1", "failed", "failed");
+                s["mix"] = json!("/home/videos/j1/mix.wav");
+                return Ok(s);
+            }
             let mut s = status("j1", "running", "making");
             if !*MIX_GONE.lock().unwrap() {
                 s["mix"] = json!("/home/videos/j1/mix.wav");
@@ -306,6 +312,14 @@ fn the_mix_plays_from_making_once_it_passed() {
     *MIX_GONE.lock().unwrap() = true;
     until(&mut h, "the mix taken away", |h| {
         shows(h, "It plays here once it passes its checks.")
+    });
+    assert!(!shows(&h, "▶ Play"));
+    // A job that ends stops the mix: no Play or Pause is left behind.
+    *MIX_GONE.lock().unwrap() = false;
+    until(&mut h, "the mix again", |h| shows(h, "▶ Play"));
+    *MIX_FAILED.lock().unwrap() = true;
+    until(&mut h, "failed", |h| {
+        shows(h, "Your video couldn't be made")
     });
     assert!(!shows(&h, "▶ Play"));
 }

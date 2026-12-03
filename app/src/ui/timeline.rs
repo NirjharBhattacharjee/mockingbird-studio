@@ -35,6 +35,12 @@ pub fn stop() {
     });
 }
 
+/// Forgets where [`stop`] left the player, so the next file opened starts
+/// at the beginning.
+pub fn forget() {
+    STOPPED.take();
+}
+
 /// Where playback is: the player's clock when there's a player, else where
 /// the last seek put it. Headless tests have no player (AVPlayer needs the
 /// main thread), so a click on the strip still moves the playhead there.
