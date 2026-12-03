@@ -115,7 +115,7 @@ impl Fetch {
     }
 }
 
-/// The New video or Add existing folder sheet.
+/// The New project folder or Add existing folder sheet.
 struct Add {
     new: bool,
     title: String,

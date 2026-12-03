@@ -1,13 +1,23 @@
-//! New video (DECEMBER.md C2): one line, a recording, a length and a
-//! layout, then Make. Calls `look_setting` and `make`, as the MCP tools do;
-//! the made video's job keeps going after the window closes.
+//! New video (DECEMBER.md C2) and Making (C3). New video: one line, a
+//! recording, a length and a layout, then Make. Making: the step the job is
+//! on, the frames its try has drawn, the time so far, and Cancel. It calls
+//! `look_setting`, `make`, `jobs`, `make_status` and `job_cancel`, as the
+//! MCP tools do; the job keeps going after the window closes, and the page
+//! finds a running one again when it opens.
 
-use eframe::egui::{Button, RichText, TextEdit, Ui};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    Button, ColorImage, Image, RichText, TextEdit, TextureHandle, TextureOptions, Ui, vec2,
+};
 use serde_json::{Value, json};
 
 use super::Page as Go;
 use super::backend::{self, Page, page};
 use super::theme;
+use super::timeline::{Playhead, clock};
 
 /// `(label, the make op's length)`.
 pub const LENGTHS: [(&str, &str); 3] = [
@@ -22,6 +32,19 @@ pub const LAYOUTS: [(&str, &str); 3] = [
     ("Square 1:1", "1:1"),
 ];
 
+/// How often a running make's status is read.
+const POLL: Duration = Duration::from_secs(1);
+/// The steps a video goes through, as the harness names them, and as the
+/// window says them: the row's word, and what's happening while it's on.
+const STEPS: [(&str, &str, &str); 5] = [
+    ("story", "Story", "Writing the story"),
+    ("sound", "Sound", "Making the sound"),
+    ("shots", "Shots", "Planning the shots"),
+    ("making", "Picture", "Making the picture"),
+    ("checking", "Checks", "Checking the video"),
+];
+const FRAME_WIDTH: f32 = 160.0;
+
 #[derive(Default)]
 pub struct NewVideo {
     line: String,
@@ -30,13 +53,38 @@ pub struct NewVideo {
     layout: usize,
     /// "Studio picks the look", once `look_setting` answers.
     look: Option<bool>,
+    /// `look_setting` couldn't be read: why.
+    look_failed: Option<String>,
     seen: Option<u64>,
     /// A `make` or `look_setting` on=yes sent and not answered yet.
     sending: bool,
     /// The last refusal, in the op's words.
     refused: Option<String>,
-    /// `make`'s reply: the job and its folder.
-    started: Option<Value>,
+    /// The make job this page follows: the one it started, or one still
+    /// running when the page opened.
+    job: Option<String>,
+    /// `make_status`'s latest answer for `job`.
+    status: Option<Value>,
+    /// `make_status` refused: why. Asked again only on Try again, so a
+    /// broken job doesn't toast every second.
+    status_failed: Option<String>,
+    /// When `make_status` was last sent, and whether it's still out.
+    asked: Option<Instant>,
+    asking: bool,
+    /// Cancel was pressed and the job hasn't ended yet.
+    cancelling: bool,
+    /// Frames loaded, by path; `None` when one couldn't be read.
+    frames: HashMap<PathBuf, Option<TextureHandle>>,
+    playhead: Playhead,
+}
+
+/// Where a followed make is.
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Running,
+    Ready,
+    Failed(String),
+    Cancelled,
 }
 
 pub fn show(ui: &mut Ui) -> Option<Go> {
@@ -48,6 +96,24 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
     }
     if backend::opened(&mut state.seen, ui.ctx()) {
         backend.load("look_setting", json!({}), "look", true);
+        if state.job.is_none() {
+            backend.load("jobs", json!({}), "jobs", true);
+        }
+    }
+    if let Some(id) = &state.job
+        && state.phase() == Phase::Running
+    {
+        if !state.asking
+            && state.status_failed.is_none()
+            && state.asked.is_none_or(|t| t.elapsed() >= POLL)
+        {
+            state.asking = true;
+            state.asked = Some(Instant::now());
+            let first = state.status.is_none();
+            backend.load("make_status", json!({"id": id}), "status", first);
+        }
+        // The next read, and the clock.
+        ui.ctx().request_repaint_after(POLL);
     }
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);
     state.ui(ui, &mut send)
@@ -56,24 +122,77 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
 impl NewVideo {
     /// A refusal is also a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>) {
-        if to != "look" {
+        if matches!(to, "make" | "look_on") {
             self.sending = false;
         }
         match (to, result) {
             ("look" | "look_on", Ok(v)) => {
                 self.look = v["studio_picks"].as_bool();
+                self.look_failed = None;
                 if to == "look_on" {
                     self.refused = None;
                 }
             }
-            ("make", Ok(v)) => self.started = Some(v),
-            ("look", Err(_)) => {}
+            ("look", Err(e)) => self.look_failed = Some(e),
+            ("jobs", Ok(v)) if self.job.is_none() => {
+                // Oldest first: the newest make still going.
+                let list = v["jobs"].as_array().cloned().unwrap_or_default();
+                self.job = list
+                    .iter()
+                    .rev()
+                    .find(|j| {
+                        j["kind"] == "make" && (j["state"] == "running" || j["state"] == "queued")
+                    })
+                    .and_then(|j| j["id"].as_str())
+                    .map(str::to_string);
+            }
+            ("jobs", _) => {}
+            ("make", Ok(v)) => {
+                self.job = v["job"]["id"].as_str().map(str::to_string);
+                // Shown at once, before the first make_status answers.
+                self.status = Some(v);
+            }
+            ("status", r) => {
+                self.asking = false;
+                match r {
+                    Ok(v) => {
+                        self.status = Some(v);
+                        self.status_failed = None;
+                    }
+                    Err(e) => self.status_failed = Some(e),
+                }
+            }
+            ("cancel", Err(e)) => {
+                self.cancelling = false;
+                self.refused = Some(e);
+            }
             (_, Err(e)) => self.refused = Some(e),
             _ => {}
         }
     }
 
+    fn phase(&self) -> Phase {
+        let Some(s) = &self.status else {
+            return Phase::Running;
+        };
+        match (s["state"].as_str(), s["job"]["state"].as_str()) {
+            (Some("ready"), _) | (_, Some("done")) => Phase::Ready,
+            (Some("failed"), _) | (_, Some("failed")) => Phase::Failed(
+                s["fix"]
+                    .as_str()
+                    .or(s["job"]["error"].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            (Some("cancelled"), _) | (_, Some("cancelled")) => Phase::Cancelled,
+            _ => Phase::Running,
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, send: &mut dyn FnMut(&str, Value, &'static str)) -> Option<Go> {
+        if self.job.is_some() {
+            return self.making(ui, send);
+        }
         ui.heading("New video");
         ui.label(
             RichText::new(
@@ -82,9 +201,6 @@ impl NewVideo {
             .color(theme::DIM),
         );
         ui.add_space(theme::GAP);
-        if let Some(v) = &self.started {
-            return self.done(ui, v.clone());
-        }
         // A file dropped anywhere on the window while this page shows.
         let dropped = ui
             .ctx()
@@ -134,6 +250,23 @@ impl NewVideo {
         });
         ui.add_space(theme::GAP);
         let look_off = self.look == Some(false);
+        if let Some(why) = &self.look_failed {
+            let why = format!("Couldn't read the look setting: {why}");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(sentence(&why)).color(theme::LIVE));
+                if ui.button("Try again").clicked() {
+                    self.look_failed = None;
+                    send("look_setting", json!({}), "look");
+                }
+            });
+            ui.add_space(8.0);
+        } else if self.look.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Checking the look setting…").color(theme::DIM));
+            });
+            ui.add_space(8.0);
+        }
         if look_off {
             theme::inset().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -155,16 +288,17 @@ impl NewVideo {
         ui.horizontal(|ui| {
             let ready = !self.line.trim().is_empty() && !self.recording.trim().is_empty();
             let label = if self.sending { "Starting…" } else { "Make" };
-            let make = ui
-                .add_enabled(
-                    ready && !look_off && !self.sending,
-                    Button::new(label).min_size(theme::GO),
-                )
-                .on_disabled_hover_text(if look_off {
+            let mut make = ui.add_enabled(
+                ready && !look_off && !self.sending,
+                Button::new(label).min_size(theme::GO),
+            );
+            if !self.sending {
+                make = make.on_disabled_hover_text(if look_off {
                     "Let Studio pick the look first"
                 } else {
                     "Say what it should be and give a recording first"
                 });
+            }
             if self.sending {
                 ui.spinner();
             }
@@ -183,37 +317,238 @@ impl NewVideo {
         None
     }
 
-    /// The job started: where it is, and where to follow it.
-    fn done(&mut self, ui: &mut Ui, v: Value) -> Option<Go> {
+    /// The followed make: its step, frames and time so far while it runs,
+    /// and the video, the fix or "cancelled" once it ends.
+    fn making(
+        &mut self,
+        ui: &mut Ui,
+        send: &mut dyn FnMut(&str, Value, &'static str),
+    ) -> Option<Go> {
         let mut go = None;
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Started. Studio is making your video.")
-                    .text_style(theme::section())
-                    .color(theme::READY),
-            );
-            ui.label("It keeps going if you close this window.");
-            let id = v["job"]["id"].as_str().unwrap_or_default();
-            ui.label(RichText::new(format!("Job {id}")).color(theme::DIM));
-            let folder = v["folder"].as_str().unwrap_or_default();
-            ui.label(RichText::new(folder).monospace().color(theme::DIM));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Follow it in Activity").clicked() {
-                    go = Some(Go::Activity);
-                }
-                if ui.button("Make another").clicked() {
-                    *self = Self {
-                        look: self.look,
-                        seen: self.seen,
-                        ..Default::default()
-                    };
+        let phase = self.phase();
+        ui.heading(match phase {
+            Phase::Running => "Making your video",
+            Phase::Ready => "Your video is ready",
+            Phase::Failed(_) => "Your video couldn't be made",
+            Phase::Cancelled => "Cancelled",
+        });
+        let s = self.status.clone().unwrap_or_default();
+        let line = s["job"]["args"]
+            .as_str()
+            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+            .and_then(|a| a["brief"]["line"].as_str().map(str::to_string));
+        if let Some(line) = line {
+            ui.label(RichText::new(line).color(theme::DIM));
+        }
+        ui.add_space(theme::GAP);
+        if let Some(why) = self.status_failed.clone() {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let why = format!("Couldn't read how the video is going: {why}");
+                ui.label(RichText::new(sentence(&why)).color(theme::LIVE));
+                ui.add_space(8.0);
+                if ui.button("Try again").clicked() {
+                    self.status_failed = None;
+                    self.asked = None;
                 }
             });
+            return None;
+        }
+        if self.status.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Reading how the video is going…").color(theme::DIM));
+            });
+            return None;
+        }
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match &phase {
+                Phase::Running => self.progress(ui, &s),
+                Phase::Ready => {
+                    match s["video"].as_str() {
+                        Some(path) => {
+                            self.playhead.load(std::path::Path::new(path));
+                            let w = ui.available_width().min(640.0);
+                            self.playhead.show(ui, vec2(w, w * 9.0 / 16.0));
+                            let length = self.playhead.duration().unwrap_or(0.0);
+                            ui.horizontal(|ui| self.playhead.controls(ui, length));
+                        }
+                        None => {
+                            ui.label("It's made, in the folder below.");
+                        }
+                    };
+                }
+                Phase::Failed(fix) => {
+                    let fix = if fix.is_empty() {
+                        "Nothing says why. Open Activity to see the job's log.".to_string()
+                    } else {
+                        sentence(fix)
+                    };
+                    ui.label(RichText::new(fix).color(theme::LIVE));
+                }
+                Phase::Cancelled => {
+                    ui.label("You cancelled it. Nothing more is being made.");
+                }
+            }
+            ui.add_space(8.0);
+            if let Some(took) = took(&s, &phase) {
+                ui.label(RichText::new(took).monospace().color(theme::DIM));
+            }
+            let folder = s["folder"].as_str().unwrap_or_default();
+            ui.label(RichText::new(folder).monospace().color(theme::DIM));
+        });
+        ui.add_space(theme::GAP);
+        if phase == Phase::Running {
+            self.frames(ui, &s);
+            ui.add_space(theme::GAP);
+        }
+        if let Some(why) = &self.refused {
+            ui.label(RichText::new(sentence(why)).color(theme::LIVE));
+            ui.add_space(8.0);
+        }
+        ui.horizontal(|ui| {
+            if phase == Phase::Running {
+                let label = if self.cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                };
+                if ui
+                    .add_enabled(!self.cancelling, Button::new(label).min_size(theme::GO))
+                    .clicked()
+                    && let Some(id) = &self.job
+                {
+                    self.cancelling = true;
+                    self.refused = None;
+                    send("job_cancel", json!({"id": id}), "cancel");
+                }
+            } else if ui
+                .add(Button::new("Make another").min_size(theme::GO))
+                .clicked()
+            {
+                *self = Self {
+                    look: self.look,
+                    seen: self.seen,
+                    ..Default::default()
+                };
+            }
+            if ui.button("Follow it in Activity").clicked() {
+                go = Some(Go::Activity);
+            }
         });
         go
     }
+
+    /// The steps, the one it's on in plain words, and what the agent last did.
+    fn progress(&self, ui: &mut Ui, s: &Value) {
+        let state = s["state"].as_str().unwrap_or("queued");
+        // Redoing goes back over the picture and its checks.
+        let on = if state == "redoing" { "making" } else { state };
+        let at = STEPS.iter().position(|(id, ..)| *id == on);
+        ui.horizontal(|ui| {
+            for (i, (_, word, _)) in STEPS.iter().enumerate() {
+                let (mark, colour) = match at {
+                    Some(a) if i < a => ("✓", theme::READY),
+                    Some(a) if i == a => ("●", theme::ACCENT_TEXT),
+                    _ => ("○", theme::FAINT),
+                };
+                ui.label(RichText::new(format!("{mark} {word}")).color(colour));
+                ui.add_space(12.0);
+            }
+        });
+        ui.add_space(12.0);
+        let words = match state {
+            "redoing" => "Making again what failed its checks".to_string(),
+            "queued" => "Waiting to start".to_string(),
+            _ => STEPS
+                .iter()
+                .find(|(id, ..)| *id == state)
+                .map_or_else(|| sentence(state), |s| s.2.to_string()),
+        };
+        let tries = s["tries"].as_u64().unwrap_or(0);
+        let words = if tries > 1 {
+            format!("{words}, try {tries}")
+        } else {
+            words
+        };
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(words).text_style(theme::section()));
+        });
+        let doing = s["recent"].as_array().and_then(|r| {
+            r.iter()
+                .rev()
+                .find(|e| e["kind"] == "progress")
+                .and_then(|e| e["what"].as_str())
+        });
+        if let Some(doing) = doing {
+            ui.label(RichText::new(doing).color(theme::DIM));
+        }
+    }
+
+    /// The pictures the try has drawn so far, as they appear.
+    fn frames(&mut self, ui: &mut Ui, s: &Value) {
+        ui.label(RichText::new("Frames so far").text_style(theme::section()));
+        ui.add_space(8.0);
+        let paths: Vec<PathBuf> = s["frames"]
+            .as_array()
+            .map(|f| {
+                f.iter()
+                    .filter_map(|p| p.as_str())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            ui.label(
+                RichText::new("None yet. They show here as the picture is made.").color(theme::DIM),
+            );
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| {
+            for path in paths {
+                // ponytail: read on the UI thread, a dozen small pictures at
+                // most, once each; move to the backend if they grow large.
+                let tex = self.frames.entry(path.clone()).or_insert_with(|| {
+                    let img = image::open(&path).ok()?.to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    let pixels = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    Some(ctx.load_texture(
+                        path.display().to_string(),
+                        pixels,
+                        TextureOptions::LINEAR,
+                    ))
+                });
+                match tex {
+                    Some(t) => {
+                        let s = t.size_vec2();
+                        let size = vec2(FRAME_WIDTH, FRAME_WIDTH * s.y / s.x.max(1.0));
+                        ui.add(Image::new((t.id(), size)).corner_radius(6));
+                    }
+                    None => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.label(RichText::new(format!("{name} can't be shown")).color(theme::DIM));
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// "Time so far 1:05" while it runs, "Took 1:05" once it ended, from the
+/// job's own times. Nothing before it starts: no time is made up.
+fn took(s: &Value, phase: &Phase) -> Option<String> {
+    let at = |k: &str| s["job"][k].as_str()?.parse::<jiff::Timestamp>().ok();
+    let started = at("started")?;
+    let (end, word) = match (phase, at("ended")) {
+        (Phase::Running, _) => (jiff::Timestamp::now(), "Time so far"),
+        (_, Some(ended)) => (ended, "Took"),
+        (_, None) => return None,
+    };
+    let secs = end.duration_since(started).as_secs_f64();
+    Some(format!("{word} {}", clock(secs)))
 }
 
 /// A row of choices, one picked, each reachable with Tab.

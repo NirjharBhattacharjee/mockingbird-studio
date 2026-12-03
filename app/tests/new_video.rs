@@ -120,9 +120,7 @@ fn make_sends_the_form_and_shows_where_the_job_is() {
     h.get_by_label("1 to 3 minutes").click();
     h.run_steps(2);
     h.get_by_label("Make").click();
-    until(&mut h, "the job started", |h| {
-        shows(h, "Started. Studio is making your video.")
-    });
+    until(&mut h, "the job started", |h| shows(h, "Making your video"));
     assert_eq!(
         MADE.lock().unwrap().clone().unwrap(),
         json!({
@@ -132,8 +130,6 @@ fn make_sends_the_form_and_shows_where_the_job_is() {
             "layout": "9:16",
         })
     );
-    h.get_by_label("Job j9");
-    h.get_by_label("/home/videos/j9");
     h.get_by_label("Follow it in Activity").click();
     h.run_steps(2);
     assert_eq!(h.state().page, Page::Activity);
@@ -213,8 +209,6 @@ fn snapshots_new_video() {
     h.run_steps(2);
     fill(&mut h);
     h.get_by_label("Make").click_accesskit();
-    until(&mut h, "the job started", |h| {
-        shows(h, "Started. Studio is making your video.")
-    });
+    until(&mut h, "the job started", |h| shows(h, "Making your video"));
     snap(&mut h, "done");
 }
