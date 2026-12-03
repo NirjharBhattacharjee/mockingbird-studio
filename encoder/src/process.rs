@@ -288,7 +288,7 @@ fn serve() -> Result<bool, String> {
     let mut base = 0.0;
     let mut aac: Option<Vec<u8>> = None;
     let mut heads: Vec<Option<Vec<Packet>>> = vec![];
-    // A failed output's target, read again off the frame thread: the
+    // An output's target, read again off the frame thread: the
     // Keychain can keep its caller waiting.
     let (retry, retried) = mpsc::channel::<(String, Result<Target, String>)>();
     // Platforms whose key was set and is still to be read, and those whose
@@ -515,9 +515,18 @@ fn serve() -> Result<bool, String> {
             }
             for (name, t) in retried.try_iter().filter(|_| !stop) {
                 reading.retain(|r| *r != name);
-                let Some(o) = outputs.iter_mut().find(|o| o.platform == name && o.ended()) else {
+                let Some(o) = outputs.iter_mut().find(|o| o.platform == name) else {
                     continue;
                 };
+                if !o.ended() {
+                    // Still trying. One turned off since, or with no key,
+                    // goes on as it was.
+                    match t {
+                        Ok(t) => o.retarget(t),
+                        Err(e) => eprintln!("encoder: {e}"),
+                    }
+                    continue;
+                }
                 *o = match t {
                     Ok(t) => {
                         // It's sent somewhere now.
@@ -531,8 +540,9 @@ fn serve() -> Result<bool, String> {
                     o.set_head(head.clone());
                 }
             }
-            // A failed output's is read now. One set during a read or a try
-            // waits for it: that one may have had the key before.
+            // A failed or reconnecting output's is read now. One set during a
+            // read waits for it: that one may have had the key before. So
+            // does one set during a first try, which may yet be refused.
             rekeyed.retain(|name| {
                 let Some(o) = outputs.iter().find(|o| o.platform == *name) else {
                     return false;
@@ -540,7 +550,7 @@ fn serve() -> Result<bool, String> {
                 if o.live() {
                     return false;
                 }
-                if !o.ended() || reading.contains(name) {
+                if reading.contains(name) || !(o.ended() || o.reconnecting()) {
                     return true;
                 }
                 reading.push(name.clone());
