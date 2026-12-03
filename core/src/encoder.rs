@@ -30,6 +30,8 @@ const STALE: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(5);
 /// How long `stream_end` waits for the encoder to finish its file.
 const END_WAIT: Duration = Duration::from_secs(30);
+/// How long a restart waits for an encoder that's late to go live.
+const LATE: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(50);
 
 pub fn dir() -> PathBuf {
@@ -254,6 +256,8 @@ pub fn status() -> Value {
             s["error"] = json!(format!(
                 "the encoder is running but hasn't written its status since {updated}"
             ));
+            // It can't finish closing while it doesn't answer.
+            s["closing"] = json!(false);
         }
         Some(_) => {}
     }
@@ -476,6 +480,29 @@ pub(crate) fn record(
                 .map_or_else(last_log_line, str::to_string)
         )),
     }
+}
+
+/// After `record` gave up: the encoder if it went live just after, for
+/// `folder` and sending to exactly `platforms`, else None. Asked before
+/// anything is stopped, since an encoder that takes a `stop` after going
+/// live quits with the stream unrecorded. The status is written once a
+/// second, so it's given two to say so.
+pub(crate) fn late_live(folder: &Path, platforms: &[String]) -> Option<Value> {
+    wait_up_to(LATE, || {
+        !matches!(status()["state"].as_str(), Some("preview" | "starting"))
+    });
+    let s = report();
+    let mut sends: Vec<&str> = s["outputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["platform"].as_str())
+        .collect();
+    let mut wanted: Vec<&str> = platforms.iter().map(String::as_str).collect();
+    sends.sort_unstable();
+    wanted.sort_unstable();
+    let ours = s["state"] == "live" && !recording_of(&s, folder).is_null();
+    (ours && sends == wanted).then_some(s)
 }
 
 /// For `platform_key_set`: a live encoder tries the platform again, if its

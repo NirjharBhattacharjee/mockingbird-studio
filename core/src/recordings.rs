@@ -182,10 +182,15 @@ fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
         true,
     ) {
         Ok(s) => s,
-        Err(e) => {
-            let _ = encoder::stop_idle();
-            return Err(format!("{e}; the stream stays live"));
-        }
+        // It went live just after the wait: it's this stream's and sends
+        // where the user chose, so it's kept, and never sent a stop.
+        Err(e) => match encoder::late_live(dir, &to) {
+            Some(s) => s,
+            None => {
+                let _ = encoder::stop_idle();
+                return Err(format!("{e}; the stream stays live"));
+            }
+        },
     };
     store::update_project(dir, |p| {
         let mut list = files(p)?;

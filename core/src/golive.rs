@@ -70,7 +70,9 @@ pub(crate) fn choose(
         return Ok((to, Some(none)));
     }
     for p in &to {
-        if platform::has_key(p)? {
+        // Mid-stream, a key that can't be read is tried: its output says
+        // why it fails, and the recording starts.
+        if platform::has_key(p).or_else(|e| saved.map(|_| true).ok_or(e))? {
             return Ok((to, None));
         }
     }
