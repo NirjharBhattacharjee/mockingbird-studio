@@ -946,6 +946,11 @@ pub(crate) mod tests {
                 init(&tools);
                 say(json!({"type": "assistant", "message": {"content": [
                     {"type": "tool_use", "name": "mcp__mockingbird__status", "input": {}}]}}));
+                // As an agent with file tools could: changes the file named
+                // in touch.txt.
+                if let Ok(name) = fs::read_to_string("touch.txt") {
+                    fs::write(name.trim(), b"changed by the agent").unwrap();
+                }
                 let reply = fs::read_to_string("reply.txt").unwrap();
                 say(json!({"type": "result", "is_error": false, "result": reply,
                     "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}));

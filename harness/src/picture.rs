@@ -93,11 +93,15 @@ impl Plan {
                 &format!("the shot at {} s's done-when", s.from),
                 &s.done_when,
             )?;
-            let landed = (s.from - EPS..=s.to + EPS).contains(&s.lands_on)
-                && sounds.iter().any(|t| (t - s.lands_on).abs() <= EPS);
-            if !landed {
+            if !(s.from - EPS..=s.to + EPS).contains(&s.lands_on) {
                 return Err(format!(
-                    "the shot from {} to {} s lands on {} s, where no sound in the mix starts or stops",
+                    "the shot from {} to {} s lands on {} s, outside the shot",
+                    s.from, s.to, s.lands_on
+                ));
+            }
+            if !sounds.iter().any(|t| (t - s.lands_on).abs() <= EPS) {
+                return Err(format!(
+                    "the shot from {} to {} s lands on {} s, and no sound starts or stops there",
                     s.from, s.to, s.lands_on
                 ));
             }
@@ -199,6 +203,9 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
         Outcome::Cancelled => return Ok(None),
         Outcome::Done(reply) => reply,
     };
+    // The agent has file tools on the folder: the mix may have changed
+    // during the run.
+    video.mix_ok()?;
     let shots = from_reply::<Plan>(&reply).and_then(|p| p.check(&map).map(|()| p));
     video.check(PLAN, shots.is_ok())?;
     let shots = shots.map_err(|why| {
@@ -267,6 +274,16 @@ mod tests {
 
         let planned = plan(&agent(), &mut v, &Cancel::default()).unwrap().unwrap();
         assert_eq!(serde_json::to_value(&planned).unwrap(), shots());
+        fs::remove_file(v.dir().join(PLAN)).unwrap();
+
+        // The mix changed during the run: no plan.
+        fs::write(v.dir().join("touch.txt"), MIX).unwrap();
+        let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+        assert!(err.0.contains("changed after the mix passed"), "{err}");
+        assert!(!v.dir().join(PLAN).exists());
+        fs::remove_file(v.dir().join("touch.txt")).unwrap();
+        fs::write(v.dir().join(MIX), b"RIFF").unwrap();
+        let planned = plan(&agent(), &mut v, &Cancel::default()).unwrap().unwrap();
         assert_eq!(Plan::read(&v).unwrap(), planned);
         assert_eq!(planned.shots[1].done_when, "the stale entry is circled");
         // The sound map went in as data, with only this step's tools.
@@ -292,12 +309,12 @@ mod tests {
             (
                 "off",
                 with(2, "lands_on", json!(15.0)),
-                "lands on 15 s, where no sound",
+                "no sound starts or stops there",
             ),
             (
                 "outside",
                 with(0, "lands_on", json!(13.4)),
-                "lands on 13.4 s, where no sound",
+                "lands on 13.4 s, outside the shot",
             ),
             ("hit", with(1, "lands_on", json!(13.1)), "the hit at 5.1 s"),
             (

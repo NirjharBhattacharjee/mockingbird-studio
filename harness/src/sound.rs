@@ -384,6 +384,12 @@ impl SoundMap {
         }
         for h in &self.hits {
             moment("a hit", h.at)?;
+            if h.at > length - EPS {
+                return Err(format!(
+                    "a hit at {} s leaves no time for a shot before the video ends at {length} s",
+                    h.at
+                ));
+            }
             text("a hit's picture", &h.what)?;
         }
         for d in &self.decisions {
@@ -724,6 +730,11 @@ pub(crate) mod tests {
                 "late hit",
                 with(&["hits", "0", "at"], json!(30.0)),
                 "a hit at 30 s isn't within the video's 23 s",
+            ),
+            (
+                "hit at the end",
+                with(&["hits", "0", "at"], json!(23.0)),
+                "a hit at 23 s leaves no time for a shot",
             ),
             ("frames", framed.to_string(), "unknown field `frames`"),
             (
