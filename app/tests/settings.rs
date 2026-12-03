@@ -9,7 +9,7 @@ use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mockingbird_studio::ui::settings::{self, State};
-use mockingbird_studio::ui::{App, PAGES, backend};
+use mockingbird_studio::ui::{App, PAGES, Page, backend};
 use serde_json::{Value, json};
 
 fn root() -> &'static Path {
@@ -55,9 +55,11 @@ fn st<R>(h: &Harness<App>, f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 fn open(dispatch: backend::Dispatch) -> Harness<'static, App> {
-    Harness::builder()
+    let mut h = Harness::builder()
         .with_size([1200.0, 2000.0])
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch))
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch));
+    h.state_mut().page = Page::Stream;
+    h
 }
 
 fn until(h: &mut Harness<App>, what: &str, done: impl Fn(&Harness<App>) -> bool) {
@@ -429,6 +431,7 @@ fn snapshot() {
             .with_size([1200.0, 1400.0])
             .with_pixels_per_point(2.0)
             .build_eframe(|cc| App::new(&cc.egui_ctx, permissions));
+        h.state_mut().page = Page::Stream;
         until(&mut h, "the settings", |h| {
             st(h, |s| s.live.is_object() && !s.check.is_null())
         });

@@ -876,6 +876,12 @@ pub const OPS: &[Op] = &[
         run: crate::make::status,
     },
     Op {
+        name: "make_list",
+        help: "Every video make has made or is making, newest first: its job id, its line, when it was asked for (created), its job's state (job), its step (state), what to do when it failed (fix), the made video once it's ready (video), and a picture from its last try (picture), for a thumbnail. make_status follows one.",
+        args: &[],
+        run: crate::make::list,
+    },
+    Op {
         name: "make_notes",
         help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. Fix notes records the hand-off and nothing more: the video isn't made again yet. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
         args: &[
@@ -1757,6 +1763,7 @@ mod tests {
                 "permission_ask",
                 "make",
                 "make_status",
+                "make_list",
                 "make_notes",
                 "look_setting",
                 "preview",

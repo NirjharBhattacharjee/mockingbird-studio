@@ -18,7 +18,7 @@ use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use ingest::{Rules, ingest, of};
-use mockingbird_studio::ui::{App, PAGES, backend, settings, stream};
+use mockingbird_studio::ui::{App, PAGES, Page, backend, settings, stream};
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mockingbird-studio");
@@ -147,6 +147,7 @@ fn open(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
         .with_size([1200.0, 900.0])
         .with_pixels_per_point(scale)
         .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch));
+    h.state_mut().page = Page::Stream;
     until(&mut h, "setup done", 10, |h| {
         settings::with(&h.ctx, |s, _| s.ready())
     });

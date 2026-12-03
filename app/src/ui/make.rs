@@ -4,7 +4,7 @@
 //! `look_setting`, `make`, `jobs`, `make_status` and `job_cancel`, as the
 //! MCP tools do; the job keeps going after the window closes, and the page
 //! finds a running one again when it opens. A made video opens in Watch
-//! ([`super::watch`]).
+//! ([`super::watch`]); Home opens any video here with [`follow`].
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -124,6 +124,21 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
     state.ui(ui, &mut send)
 }
 
+/// Follows make `id` from Home: Making while it runs, Watch once it's ready.
+pub fn follow(ctx: &eframe::egui::Context, id: &str) {
+    let page = page::<NewVideo>(ctx);
+    let mut page = page.lock().unwrap();
+    // Answers about the video followed before aren't this one's.
+    page.backend.replies();
+    // ponytail: an answer still in flight for the last video can land here;
+    // `status` checks its id, the notes would need one in `make_notes`.
+    page.state = NewVideo {
+        job: Some(id.to_string()),
+        look: page.state.look,
+        ..Default::default()
+    };
+}
+
 impl NewVideo {
     /// A refusal is also a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>) {
@@ -163,6 +178,7 @@ impl NewVideo {
             ("status", r) => {
                 self.asking = false;
                 match r {
+                    Ok(v) if v["job"]["id"].as_str() != self.job.as_deref() => {}
                     Ok(v) => {
                         self.status = Some(v);
                         self.status_failed = None;

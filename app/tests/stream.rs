@@ -80,6 +80,7 @@ fn open_at(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
         .with_size([1200.0, 900.0])
         .with_pixels_per_point(scale)
         .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch));
+    h.state_mut().page = Page::Stream;
     until(&mut h, "setup done", |h| {
         settings::with(&h.ctx, |s, _| s.ready())
     });
@@ -616,6 +617,7 @@ fn background_checks_dont_show_working() {
     let mut h = Harness::builder()
         .with_size([1200.0, 900.0])
         .build_eframe(|cc| App::new(&cc.egui_ctx, slow_obs));
+    h.state_mut().page = Page::Stream;
     // The footer's OBS check and the stream poll are in flight.
     h.run_steps(5);
     assert!(h.query_by_label("Working…").is_none());
@@ -1326,6 +1328,7 @@ fn open_not_ready() -> Harness<'static, App> {
     let mut h = Harness::builder()
         .with_size([1200.0, 900.0])
         .build_eframe(|cc| App::new(&cc.egui_ctx, backend::window));
+    h.state_mut().page = Page::Stream;
     until(&mut h, "the settings and OBS", |h| {
         settings::with(&h.ctx, |s, _| s.live.is_object() && !s.obs.is_null())
     });

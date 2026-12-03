@@ -65,6 +65,7 @@ fn snapshots() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots");
     std::fs::create_dir_all(dir).unwrap();
     let mut h = open_at(backend::window, 2.0);
+    h.state_mut().page = Page::Stream;
     let snap = |h: &mut Harness<App>, name: &str| {
         // An area (the toasts) is measured on its first frame and drawn after.
         h.run_steps(2);
@@ -91,6 +92,7 @@ fn snapshots() {
 fn every_page_shows_its_empty_state_on_an_empty_home() {
     let mut h = open(backend::window);
     let empty = [
+        ("Home", "No videos made yet"),
         // A fresh home has no clips folder, so Welcome stands in for Stream.
         (
             "Stream",
