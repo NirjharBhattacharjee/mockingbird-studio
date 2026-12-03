@@ -465,19 +465,26 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// opens it (it runs with file access, so a page could read any file).
 /// Candidates are each quoted string, each `url(...)` and each unquoted
 /// value after `=` inside an HTML tag; those holding a `/` or `..`, or
-/// starting with `file:` (taken off), are kept, except one starting with
-/// `/` that holds a space, which is prose. Every quote opens a string up to the next quote
+/// starting with `file:` (taken off), are kept, except prose such as
+/// "/help shows the commands": a `/` word of one component, then a space. Every quote opens a string up to the next quote
 /// of its kind on the same line (a backtick's may span lines), and strings
 /// may overlap, so an apostrophe in prose can't hide a string after it.
 // ponytail: a heuristic. srcset, joined strings, char codes and atob slip
-// past; the real fix is in mockingbird's Chrome
+// past, and `a<b && c=/x/` in a script reads as a tag and stops the run; the real fix is in mockingbird's Chrome
 // (NirjharBhattacharjee/mockingbird#312).
 fn page_paths(text: &str) -> Vec<String> {
     let mut found = vec![];
     let mut keep = |t: &str| {
         let t = t.trim();
-        // Prose such as a caption's "/help shows the commands".
-        if t.starts_with('/') && t.contains(char::is_whitespace) {
+        // Prose such as a caption's "/help shows the commands": a first
+        // word of one component, like a slash command. "/Users/name/My
+        // Movies/x.mov" is a path.
+        if t.starts_with('/')
+            && t.contains(char::is_whitespace)
+            && t.split_whitespace()
+                .next()
+                .is_some_and(|w| !w[1..].contains('/'))
+        {
             return;
         }
         let file = t
@@ -1160,6 +1167,8 @@ mod tests {
             "<img src=/etc/hosts>",
             "<base href=file:///etc/>",
             "const s = `\n../../x\n`;",
+            "fetch('/etc/x y')",
+            "{\"src\": \"/Users/name/My Movies/x.mov\"}",
         ] {
             let input = json!({"file_path": "motion/page.html", "content": content});
             let err = run(
