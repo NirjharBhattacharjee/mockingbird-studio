@@ -276,13 +276,22 @@ step):
   project." Progress comes from the upload job.
 - Each clip's posted / failed state shows on its thumbnail.
 
+### New video
+
+One line saying what the video should be, a recording (dropped on the
+window, chosen, or typed as a path), a length and a layout, then Make. Make
+calls `make`, which starts a make job; the page then says the job started,
+its folder, and links to Activity. With "Studio picks the look" off, the
+page says so and offers to switch it on (`look_setting`). A refusal shows
+under the form as a sentence.
+
 ### Videos
 
 The original pipeline, with the same features as the old Projects view.
 
 - **List:** one card per project, showing its title, workflow, the step
-  waiting for you (if any) and when it last changed. "New video" and "Add
-  existing folder" use native folder pickers (`project_new`,
+  waiting for you (if any) and when it last changed. "New project folder"
+  and "Add existing folder" use native folder pickers (`project_new`,
   `project_add`). Remove asks first.
 - **Project page:** the steps as a vertical progress list on the left
   (status words from the Words table), and the selected step on the right:

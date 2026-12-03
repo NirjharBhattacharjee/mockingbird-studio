@@ -97,6 +97,10 @@ fn every_page_shows_its_empty_state_on_an_empty_home() {
             "Clip your live streams without leaving the stream.",
         ),
         ("Clips", "No clips waiting for you"),
+        (
+            "New video",
+            "Say what the video should be, give it a recording, and Studio makes it.",
+        ),
         ("Videos", "No videos yet"),
         (
             "Ideas",
