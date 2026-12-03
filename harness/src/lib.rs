@@ -1,13 +1,21 @@
 //! The video-making harness. No Apple code: CI builds and tests it on macOS,
 //! Linux and Windows.
 
+pub mod video;
+
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
 /// Replaces `path` with `bytes` so that a crash leaves either the old file or
 /// the new one, never half of it: write a temporary file beside it, flush it
-/// to disk, then rename it over `path`.
+/// to disk, then rename it over `path`. If writing, flushing or renaming
+/// fails, the temporary file is removed. If flushing the folder fails after
+/// the rename, the new file is already in place but this still returns the
+/// error: the rename may not survive a power cut.
+///
+/// core's `store::write` does the same for the app; the harness can't depend
+/// on core, which is Mac-only.
 // ponytail: one temporary name per file, so two writers of the same file race;
 // add the process and thread to the name if a file ever gets two writers.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -17,13 +25,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp_name = name.to_os_string();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
+    let written = File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     // The rename lives in the folder: flush it too. Windows can't open a folder
-    // as a file, and its rename is already durable once it returns.
+    // as a file; there the rename is atomic, but std doesn't make it write
+    // through to disk.
     #[cfg(unix)]
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         File::open(dir)?.sync_all()?;
@@ -65,6 +79,10 @@ mod tests {
         let err = write_atomic(&dir.join("gone").join("plan.json"), b"{}").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(write_atomic(Path::new("/"), b"{}").is_err());
+        // A rename that fails takes its temporary file with it.
+        fs::create_dir_all(dir.join("plan.json").join("full")).unwrap();
+        assert!(write_atomic(&dir.join("plan.json"), b"{}").is_err());
+        assert!(!dir.join("plan.json.tmp").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
