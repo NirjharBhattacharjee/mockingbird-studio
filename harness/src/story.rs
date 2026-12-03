@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
@@ -112,26 +113,45 @@ const MAX_BEATS: usize = 50;
 const MAX_WORDS: usize = 200;
 const MAX_TEXT: usize = 2000;
 
+/// Reads an agent's reply: one JSON object, alone or in a code fence.
+pub(crate) fn from_reply<T: DeserializeOwned>(reply: &str) -> std::result::Result<T, String> {
+    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
+        return Err("it isn't a JSON object".into());
+    };
+    serde_json::from_str(&reply[start..=end]).map_err(|e| e.to_string())
+}
+
+/// A text an agent wrote: not empty, and not over `MAX_TEXT` characters.
+pub(crate) fn text(what: &str, s: &str) -> std::result::Result<(), String> {
+    if s.trim().is_empty() {
+        Err(format!("{what} is empty"))
+    } else if s.chars().count() > MAX_TEXT {
+        Err(format!("{what} is over {MAX_TEXT} characters"))
+    } else {
+        Ok(())
+    }
+}
+
 impl Story {
-    /// Reads the agent's reply: one JSON object, alone or in a code fence.
-    fn from_reply(reply: &str) -> std::result::Result<Story, String> {
-        let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
-            return Err("it isn't a JSON object".into());
-        };
-        serde_json::from_str(&reply[start..=end]).map_err(|e| e.to_string())
+    /// Reads the video's `story.json`, written by the story step.
+    pub fn read(video: &Video) -> Result<Story> {
+        let path = video.dir().join(STORY);
+        let bytes = fs::read(&path).map_err(|e| {
+            Error(format!(
+                "{} can't be read: {e}. Run the story step first.",
+                path.display()
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error(format!(
+                "{} can't be used: {e}. Run the story step again.",
+                path.display()
+            ))
+        })
     }
 
     /// Checks the story against its rules and the brief. Says what's wrong.
     pub fn check(&self, brief: &Brief) -> std::result::Result<(), String> {
-        let text = |what: &str, s: &str| {
-            if s.trim().is_empty() {
-                Err(format!("{what} is empty"))
-            } else if s.chars().count() > MAX_TEXT {
-                Err(format!("{what} is over {MAX_TEXT} characters"))
-            } else {
-                Ok(())
-            }
-        };
         text("the title", &self.title)?;
         if !(1..=MAX_BEATS).contains(&self.beats.len()) {
             return Err(format!(
@@ -246,7 +266,7 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
         Outcome::Cancelled => return Ok(None),
         Outcome::Done(reply) => reply,
     };
-    let story = Story::from_reply(&reply).and_then(|s| s.check(&brief).map(|()| s));
+    let story = from_reply::<Story>(&reply).and_then(|s| s.check(&brief).map(|()| s));
     video.check(STORY, story.is_ok())?;
     let story = story.map_err(|why| {
         Error(format!(
