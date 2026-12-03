@@ -4220,6 +4220,7 @@ dependencies = [
  "tokio",
  "toml",
  "tungstenite",
+ "unicode-normalization",
  "ureq",
  "webpki-roots",
 ]
