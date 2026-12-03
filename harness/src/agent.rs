@@ -371,17 +371,13 @@ impl Seen {
                                     "The agent tried to write {file}, which the agent CLI reads as instructions, so the run was stopped. Run the step again."
                                 )));
                             }
-                            let page = input["file_path"].as_str().is_some_and(|f| {
-                                Path::new(f).extension().is_some_and(|e| {
-                                    PAGES.iter().any(|p| e.eq_ignore_ascii_case(p))
-                                })
-                            });
-                            if page
-                                && let Some(path) = ["content", "new_string"]
-                                    .iter()
-                                    .filter_map(|k| input[*k].as_str())
-                                    .flat_map(page_paths)
-                                    .find(|p| self.outside(p))
+                            // Any file: Chrome runs a script from a .txt and
+                            // a page can fetch a .json of paths.
+                            if let Some(path) = ["content", "new_string"]
+                                .iter()
+                                .filter_map(|k| input[*k].as_str())
+                                .flat_map(page_paths)
+                                .find(|p| self.outside(p))
                             {
                                 return Err(Error(format!(
                                     "The agent wrote a page that loads {}, outside the video's folder, so the run was stopped. Run the step again.",
@@ -464,14 +460,16 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Files mockingbird's Chrome loads as pages, scripts or styles. It runs with
-/// file access, so a page the agent writes can read any file.
-const PAGES: [&str; 6] = ["html", "htm", "js", "mjs", "ts", "css"];
-
-/// The paths a page may load: each quoted string and `url(...)` holding a
-/// `/` or `..`, or starting with `file:`, which is taken off.
-// ponytail: a heuristic. A path built by joining strings slips past; the
-// real fix is in mockingbird's Chrome (NirjharBhattacharjee/mockingbird#312).
+/// The paths a file the agent writes may load, if mockingbird's Chrome
+/// opens it (it runs with file access, so a page could read any file).
+/// Candidates are each quoted string, each `url(...)` and each unquoted
+/// value after `=`; those holding a `/` or `..`, or starting with `file:`
+/// (taken off), are kept. Every quote opens a string up to the next quote
+/// of its kind on the same line (a backtick's may span lines), and strings
+/// may overlap, so an apostrophe in prose can't hide a string after it.
+// ponytail: a heuristic. srcset, joined strings, char codes and atob slip
+// past; the real fix is in mockingbird's Chrome
+// (NirjharBhattacharjee/mockingbird#312).
 fn page_paths(text: &str) -> Vec<String> {
     let mut found = vec![];
     let mut keep = |t: &str| {
@@ -483,13 +481,28 @@ fn page_paths(text: &str) -> Vec<String> {
             found.push(file.unwrap_or(t).to_string());
         }
     };
-    let mut rest = text;
-    while let Some(i) = rest.find(['"', '\'', '`']) {
-        let quote = &rest[i..i + 1];
-        let after = &rest[i + 1..];
-        let Some(end) = after.find(quote) else { break };
-        keep(&after[..end]);
-        rest = &after[end + 1..];
+    for (i, c) in text.char_indices() {
+        let after = &text[i + 1..];
+        match c {
+            '"' | '\'' | '`' => {
+                let reach = match c {
+                    '`' => after,
+                    _ => after.split('\n').next().unwrap_or(""),
+                };
+                if let Some(end) = reach.find(c) {
+                    keep(&reach[..end]);
+                }
+            }
+            '=' if !after.starts_with(['"', '\'', '`']) => {
+                keep(
+                    after
+                        .split(|c: char| c.is_whitespace() || c == '>')
+                        .next()
+                        .unwrap_or(""),
+                );
+            }
+            _ => {}
+        }
     }
     for part in text.split("url(").skip(1) {
         if let Some(end) = part.find(')') {
@@ -1105,8 +1118,28 @@ mod tests {
             "<script>fetch('../../x').then(r => r.text())</script>",
             "<img src=\"file:///etc/hosts\">",
             "body { background: url(../../../secret.png) }",
+            "<p>don't</p><script>fetch(\"/etc/hosts\")</script>",
+            "<p>it's 'quoted' and</p><script>fetch('../../x')</script>",
+            "<img src=/etc/hosts>",
+            "<base href=file:///etc/>",
+            "const s = `\n../../x\n`;",
         ] {
             let input = json!({"file_path": "motion/page.html", "content": content});
+            let err = run(
+                &call("Write", input),
+                &mut v,
+                TASK,
+                &[],
+                &[],
+                &Cancel::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.0.starts_with("The agent wrote a page that loads "),
+                "{content}: {err}"
+            );
+            // Whatever the file's name: Chrome runs a script from a .txt.
+            let input = json!({"file_path": "notes.txt", "content": content});
             let err = run(
                 &call("Write", input),
                 &mut v,
@@ -1126,7 +1159,7 @@ mod tests {
                 "motion/page.html",
                 "<script type=module>import {kit} from \"KIT\"; import x from './x.js'; // don't</script>",
             ),
-            ("notes.txt", "fetch('../../x')"),
+            ("notes.txt", "It's done, isn't it? Then = 3."),
         ] {
             let input = json!({"file_path": file, "content": content});
             assert_eq!(
