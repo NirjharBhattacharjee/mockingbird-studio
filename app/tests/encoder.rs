@@ -1542,3 +1542,22 @@ fn the_sent_sound_and_picture_stay_together() {
     assert_in_step(&file, secs);
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// Issue #225: an encoder that stops answering while it closes isn't said to
+/// be closing: it can't finish, and it's failed.
+#[test]
+fn a_hung_encoder_isnt_said_to_be_closing() {
+    let home = home("hung-closing");
+    let dir = home.join("encoder");
+    fs::create_dir_all(&dir).unwrap();
+    // This test holds the lock, as a hung encoder would.
+    let lock = File::create(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.join("lock"), std::process::id().to_string()).unwrap();
+    let old = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60);
+    let s = json!({"state": "live", "closing": true, "pid": std::process::id(), "updated": old});
+    fs::write(dir.join("status.json"), s.to_string()).unwrap();
+    let s = status(&home);
+    assert_eq!(s["state"], "failed", "{s}");
+    assert_eq!(s["closing"], false, "{s}");
+}

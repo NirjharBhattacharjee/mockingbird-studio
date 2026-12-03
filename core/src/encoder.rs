@@ -254,6 +254,8 @@ pub fn status() -> Value {
             s["error"] = json!(format!(
                 "the encoder is running but hasn't written its status since {updated}"
             ));
+            // It can't finish closing while it doesn't answer.
+            s["closing"] = json!(false);
         }
         Some(_) => {}
     }

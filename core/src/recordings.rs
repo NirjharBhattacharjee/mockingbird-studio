@@ -183,8 +183,14 @@ fn restart_now(dir: &Path, a: &Args, via: Via) -> Result<Value> {
     ) {
         Ok(s) => s,
         Err(e) => {
-            let _ = encoder::stop_idle();
-            return Err(format!("{e}; the stream stays live"));
+            let stopped = encoder::stop_idle();
+            let s = encoder::report();
+            // It went live just after the wait, too late to stop: it's this
+            // stream's and sends where the user chose, so it's kept.
+            if stopped.is_ok() || s["state"] != "live" || encoder::recording_of(&s, dir).is_null() {
+                return Err(format!("{e}; the stream stays live"));
+            }
+            s
         }
     };
     store::update_project(dir, |p| {

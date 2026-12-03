@@ -718,4 +718,75 @@ fn a_key_set_while_reconnecting_is_used_on_the_next_try() {
     h.end();
     let log = fs::read_to_string(h.root.join("encoder/log.txt")).unwrap();
     assert!(!log.contains("SECRET"), "{log}");
+/// Issue #225: mid-stream, a key the Keychain can't read doesn't stop the
+/// encoder starting again. Its output fails and says why; the stream records.
+#[test]
+fn an_unreadable_key_doesnt_stop_a_restart() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("unreadable", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+    // A read that fails, not one that finds nothing.
+    let key = h.root.join("keychain/mockingbird-studio-stream-key/a");
+    fs::remove_file(&key).unwrap();
+    fs::create_dir(&key).unwrap();
+    let v = h.start(&[]).unwrap();
+    assert_eq!(v["restarted"], true, "{v}");
+    wait_for("the output to fail", || {
+        output(&h.encoder(), "a")["state"] == "failed"
+    });
+    h.end();
+}
+
+/// Issue #225: an encoder that goes live just after the restart stopped
+/// waiting for it is kept: it's listed, and the platforms are saved. A
+/// stand-in holds the encoder's lock, stays in its preview through the
+/// wait, and goes live once it's told to stop.
+#[test]
+fn an_encoder_live_just_after_the_wait_is_kept() {
+    let (url, _conns) = ingest(|_, _| Rules::default());
+    let h = Home::new("just-after", &url);
+    h.start(&["--platforms", "a"]).unwrap();
+    h.live(&["a"]);
+    h.kill();
+    wait_for("the encoder to die", || h.lock_free());
+
+    let dir = h.root.join("encoder");
+    let lock = fs::File::create(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.join("lock"), std::process::id().to_string()).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            let mut live = false;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                live = live
+                    || fs::read_dir(dir.join("commands")).is_ok_and(|d| {
+                        d.flatten()
+                            .any(|e| e.file_name().to_string_lossy().ends_with("-stop.json"))
+                    });
+                let mut s = json!({
+                    "state": if live { "live" } else { "preview" },
+                    "pid": std::process::id(),
+                    "updated": jiff::Timestamp::now(),
+                });
+                if live {
+                    s["recording"] = json!({"folder": h.project, "path": "late.mp4"});
+                }
+                fs::write(dir.join("status.json.tmp"), s.to_string()).unwrap();
+                fs::rename(dir.join("status.json.tmp"), dir.join("status.json")).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let v = h.start(&["--platforms", "b"]);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let v = v.unwrap();
+        assert_eq!(v["restarted"], true, "{v}");
+        assert!(h.toml().contains("platforms = [\"b\"]"), "{}", h.toml());
+        assert!(h.toml().contains("late.mp4"), "{}", h.toml());
+    });
+    drop(lock);
+    h.end();
 }
