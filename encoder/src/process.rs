@@ -465,16 +465,19 @@ fn serve() -> Result<bool, String> {
                         state = "live";
                         into = Some((folder.to_string(), Timestamp::now()));
                         record_only = body["record_only"].clone();
+                        let p = Polls::start(folder.as_ref(), &layouts);
                         if feed.is_some() {
                             let settings = || {
                                 let c = studio_core::store::read_config().ok()?;
                                 Some(Popups::of(&c))
                             };
-                            popups = Some(Drawer::start(folder.as_ref(), &layouts, settings));
+                            let voting = p.voting();
+                            popups =
+                                Some(Drawer::start(folder.as_ref(), &layouts, settings, voting));
                         }
+                        polls = Some(p);
                         // It reads while YouTube's output is connected.
                         chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
-                        polls = Some(Polls::start(folder.as_ref(), &layouts));
                         let names: Vec<String> = body["platforms"]
                             .as_array()
                             .into_iter()

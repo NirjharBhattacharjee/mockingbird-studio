@@ -728,6 +728,19 @@ votes = [12, 30, 4]               # written when it closes
 - The live count is a compositor source, drawn in the layout's poll
   rectangle. The result stays up for 15 seconds after the poll closes.
 - The final count is written to `project.toml`.
+- Only a section's first poll opens by itself when the section starts.
+  Once it has run, ending it by hand doesn't open the next: a second poll
+  in the same section is started by hand, so End never starts another
+  poll the streamer didn't ask for.
+- While a poll is open, a message that's only a vote in it is counted and
+  doesn't pop up on the stream.
+- With OBS as the encoder, no poll opens or closes by itself: the streamer
+  starts and ends each one.
+- A vote a moderator deleted still counts: the reader doesn't see
+  deletions. The streamer's own account votes like anyone else's.
+- The count is read again when the result comes down and when the stream
+  ends. That recount reads the whole `chat.jsonl`, so a file rewritten to
+  the same length is still counted as it now stands.
 
 ### Drift nudges (E9)
 

@@ -337,7 +337,8 @@ fn chat_of(dir: &Path) -> Result<String> {
 }
 
 /// What's due at `now`: the open poll closed if its seconds are up, then,
-/// while live with none open, the poll of the current section opened.
+/// while live with none open, the current section's first poll opened, if
+/// none of its polls has run yet.
 /// Answers whether anything changed.
 fn step(p: &mut Project, dir: &Path, now: Timestamp) -> Result<bool> {
     let mut all = polls(p)?;
@@ -354,10 +355,11 @@ fn step(p: &mut Project, dir: &Path, now: Timestamp) -> Result<bool> {
     {
         let plan: Vec<PlanItem> = list(p, "plan")?;
         let section = live::section(&plan, &l, now)["id"].as_u64();
-        if let Some(o) = all
-            .iter_mut()
-            .find(|o| o.opened.is_none() && o.section.is_some() && o.section == section)
-        {
+        let of_section = |o: &Poll| o.section.is_some() && o.section == section;
+        // One poll opens by itself per section: the first. Once it has run,
+        // ending it by hand doesn't open the next; that's started by hand.
+        let ran = all.iter().any(|o| of_section(o) && o.opened.is_some());
+        if !ran && let Some(o) = all.iter_mut().find(|o| of_section(o) && o.opened.is_none()) {
             o.opened = Some(now);
             changed = true;
         }
@@ -551,6 +553,28 @@ mod tests {
         fs::write(dir.join(chat::FILE), text).unwrap();
         recount(dir, 1).unwrap();
         assert_eq!(polls(&read(dir)).unwrap()[0].votes, [2, 2]);
+    }
+
+    /// A section with two polls opens only the first by itself: the second
+    /// waits for a hand, even once the first has closed.
+    #[test]
+    fn only_a_sections_first_poll_opens_by_itself() {
+        let d = stream(&[]);
+        let dir = d.path();
+        let mut p = read(dir);
+        let mut all = polls(&p).unwrap();
+        let mut second = all[0].clone();
+        second.id = 2;
+        all.push(second);
+        put_list(&mut p, KEY, &all).unwrap();
+        store::write(&dir.join(store::PROJECT_FILE), &p).unwrap();
+        let all = tick(dir, t("2026-12-05T14:10:00Z")).unwrap();
+        assert!(all[0].opened.is_some() && all[1].opened.is_none());
+        // Closed by its seconds, then looked at again: the second stays.
+        let all = tick(dir, t("2026-12-05T14:11:00Z")).unwrap();
+        assert!(all[0].closed.is_some());
+        let all = tick(dir, t("2026-12-05T14:11:01Z")).unwrap();
+        assert!(all[1].opened.is_none(), "{all:?}");
     }
 
     #[test]

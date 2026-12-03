@@ -8,9 +8,12 @@ use serde_json::{Value, json};
 
 use super::super::backend::Backend;
 use super::super::keys;
-use super::super::settings::chip;
+use super::super::settings::{self, chip};
 use super::super::theme;
 use super::{State, live, now, secs};
+
+/// Said on Plan and Live when OBS is the encoder.
+const OBS: &str = "With OBS, start and end each poll yourself";
 
 /// Core's limit on a poll's options.
 const OPTIONS: usize = 4;
@@ -389,6 +392,10 @@ pub(super) fn plan(polls: &mut Polls, section: Option<u64>, ui: &mut Ui) -> bool
 /// Polls planned for any time, which no section holds, and why the last
 /// save was refused.
 pub(super) fn plan_rest(s: &mut State, b: &Backend, ui: &mut Ui) {
+    let obs = settings::with(ui.ctx(), |st, _| st.live["encoder"] != "studio");
+    if obs && !s.polls.drafts.is_empty() {
+        ui.label(RichText::new(OBS).color(theme::DIM));
+    }
     if s.polls.drafts.iter().any(|d| d.section.is_none()) {
         ui.label(RichText::new("Polls at any time").color(theme::DIM));
         if plan(&mut s.polls, None, ui) {
@@ -430,6 +437,10 @@ pub(super) fn panel(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
     // No polls, no panel: a poll is planned on Plan, or by the agent.
     if polls.is_empty() {
         return;
+    }
+    // Only Studio's encoder opens and closes a poll by itself.
+    if !enc.is_object() {
+        ui.label(RichText::new(OBS).color(theme::DIM));
     }
     let open = polls.iter().find(|p| is_open(p)).cloned();
     let action = s.poll_action(false);

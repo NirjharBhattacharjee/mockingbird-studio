@@ -235,6 +235,16 @@ impl Polls {
     pub fn view(&self) -> Value {
         self.view.lock().unwrap().clone()
     }
+
+    /// For the pop-ups: the open poll's number of options, 0 with none.
+    pub fn voting(&self) -> impl Fn() -> usize + Send + 'static {
+        let view = self.view.clone();
+        move || {
+            view.lock().unwrap()["options"]
+                .as_array()
+                .map_or(0, Vec::len)
+        }
+    }
 }
 
 fn run(

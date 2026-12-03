@@ -261,7 +261,7 @@ fn bench(minutes: u64, test: bool, chat: bool) -> Result<(), String> {
         true => {
             std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             let settings = || Some(studio_core::chat::Popups::of(&Default::default()));
-            let d = popups::Drawer::start(&folder, &pipeline.layouts, settings);
+            let d = popups::Drawer::start(&folder, &pipeline.layouts, settings, || 0);
             Some(d)
         }
         false => None,
