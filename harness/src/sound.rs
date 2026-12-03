@@ -12,6 +12,8 @@
 //! Agents can measure sound but not hear it, so the map's `taste` is
 //! always `unverified`: whether it feels right is the person's call.
 
+use std::fs;
+
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
@@ -156,6 +158,24 @@ const EPS: f64 = 0.01;
 const MAX_ITEMS: usize = 2000;
 
 impl SoundMap {
+    /// Reads the video's `sound.json`, written by the sound step after its
+    /// check.
+    pub fn read(video: &Video) -> Result<SoundMap> {
+        let path = video.dir().join(SOUND);
+        let bytes = fs::read(&path).map_err(|e| {
+            Error(format!(
+                "{} can't be read: {e}. Direct the sound first.",
+                path.display()
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error(format!(
+                "{} can't be used: {e}. Direct the sound again.",
+                path.display()
+            ))
+        })
+    }
+
     /// Checks the map against its rules, the story and the brief. Says
     /// what's wrong.
     pub fn check(&self, story: &Story, brief: &Brief) -> std::result::Result<(), String> {
@@ -421,7 +441,7 @@ pub fn direct(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::tests::fake;
     use crate::video::{Entry, Event, LOG, STORY, read_log};
@@ -457,7 +477,7 @@ mod tests {
 
     /// The story's 20 s of words in 23 s: a breath after the hook, and
     /// the second stretch cut in two.
-    fn map() -> Value {
+    pub(crate) fn map() -> Value {
         json!({
             "length": 23.0,
             "feeling": [
@@ -482,7 +502,7 @@ mod tests {
 
     /// A video in the sound step, with its story, whose fake agent
     /// replies with `reply`.
-    fn at_sound(test: &str, reply: &str) -> (Video, PathBuf) {
+    pub(crate) fn at_sound(test: &str, reply: &str) -> (Video, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "studio-harness-sound-{test}-{}",
             std::process::id()
@@ -500,7 +520,7 @@ mod tests {
         (v, recording)
     }
 
-    fn done(v: Video, recording: PathBuf) {
+    pub(crate) fn done(v: Video, recording: PathBuf) {
         fs::remove_dir_all(v.dir()).unwrap();
         fs::remove_dir_all(recording.parent().unwrap()).unwrap();
     }

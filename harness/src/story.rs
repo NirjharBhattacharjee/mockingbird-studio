@@ -134,6 +134,8 @@ pub(crate) fn text(what: &str, s: &str) -> std::result::Result<(), String> {
 
 impl Story {
     /// Reads the video's `story.json`, written by the story step.
+    // Not checked again: only the harness writes it, after `check`. If a
+    // later step gives the agent Write, run `check` here too.
     pub fn read(video: &Video) -> Result<Story> {
         let path = video.dir().join(STORY);
         let bytes = fs::read(&path).map_err(|e| {
