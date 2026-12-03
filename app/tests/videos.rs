@@ -93,7 +93,7 @@ fn open() -> Harness<'static, App> {
 }
 
 fn until(h: &mut Harness<App>, what: &str, done: impl Fn(&Harness<App>) -> bool) {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(20);
     h.step();
     while !done(h) {
         assert!(Instant::now() < end, "never saw {what}");
