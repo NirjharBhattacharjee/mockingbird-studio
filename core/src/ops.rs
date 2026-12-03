@@ -884,7 +884,7 @@ pub const OPS: &[Op] = &[
             opt("about", Text, "What the note is about: sound or picture."),
             opt("at", Number, "Where in the video the note is, in seconds."),
             opt("to", Number, "Where a stretch from at ends, in seconds."),
-            opt("remove", Integer, "The id of a note to take off."),
+            opt("remove", Number, "The id of a note to take off."),
             opt("fix", Text, "yes hands the notes over to be fixed."),
             opt(
                 "note",
@@ -990,9 +990,6 @@ impl Args<'_> {
     }
     pub(crate) fn number(&self, key: &str) -> Option<f64> {
         self.0.get(key).and_then(Value::as_f64)
-    }
-    pub(crate) fn integer(&self, key: &str) -> Option<u64> {
-        self.0.get(key).and_then(Value::as_u64)
     }
     pub(crate) fn list(&self, key: &str) -> Vec<String> {
         let items = self.0.get(key).and_then(Value::as_array);

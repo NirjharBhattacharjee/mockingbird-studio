@@ -271,6 +271,15 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     let home = home("notes");
     made(&home, "a1", "ready");
     made(&home, "b2", "making");
+    // An ffprobe that says every video is 10 seconds long.
+    let probe = home.join("ffprobe");
+    script(&probe, r#"echo '{"format":{"duration":"10.000"}}'"#);
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!("ffprobe = {probe:?}\n{config}"),
+    )
+    .unwrap();
     let add = |id: &str, more: &[&str]| {
         let mut args = vec!["make-notes", "--id", id, "--text", "Music too loud"];
         args.extend(more);
@@ -288,6 +297,10 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     assert!(e.contains("at:"), "{e}");
     let e = add("a1", &["--about", "sound", "--at", "5", "--to", "4"]).unwrap_err();
     assert!(e.contains("after at"), "{e}");
+    for past in [&["--at", "12"][..], &["--at", "8", "--to", "11"]] {
+        let e = add("a1", &[&["--about", "sound"][..], past].concat()).unwrap_err();
+        assert!(e.contains("past the video's end (10.0 s)"), "{e}");
+    }
     let e = err(&home, &["make-notes", "--id", "nope"]);
     assert!(e.contains("no job"), "{e}");
 
@@ -322,6 +335,11 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
 
     // Over MCP, Fix notes is the person's ask: their words, or no hand-off.
     let mut c = Client::start(&home);
+    let r = c.request(
+        "tools/call",
+        json!({"name": "make_notes", "arguments": {"id": "a1", "remove": 1.5}}),
+    );
+    assert!(r.to_string().contains("remove: a note's id"), "{r}");
     let r = c.request(
         "tools/call",
         json!({"name": "make_notes", "arguments": {"id": "a1", "fix": "yes"}}),

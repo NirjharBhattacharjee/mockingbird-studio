@@ -83,11 +83,6 @@ impl Watch {
             .as_ref()
             .and_then(|v| v["fixes"].as_array().cloned())
             .unwrap_or_default();
-        let handed: Vec<u64> = fixes
-            .iter()
-            .flat_map(|f| f["notes"].as_array().cloned().unwrap_or_default())
-            .filter_map(|n| n.as_u64())
-            .collect();
         self.marks.keys(ui, &mut self.playhead, length);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -108,7 +103,7 @@ impl Watch {
             });
             ui.vertical(|ui| {
                 ui.set_width(SIDE);
-                self.panel(ui, id, &notes, &handed, &fixes, send);
+                self.panel(ui, id, &notes, &fixes, length, send);
             });
         });
     }
@@ -119,10 +114,15 @@ impl Watch {
         ui: &mut Ui,
         id: &str,
         notes: &[Note],
-        handed: &[u64],
         fixes: &[Value],
+        length: f64,
         send: &mut dyn FnMut(&str, Value, &'static str),
     ) {
+        let handed: Vec<u64> = fixes
+            .iter()
+            .flat_map(|f| f["notes"].as_array().cloned().unwrap_or_default())
+            .filter_map(|n| n.as_u64())
+            .collect();
         ui.label(RichText::new("Notes").text_style(theme::section()));
         if let Some(why) = self.failed.clone() {
             let why = format!("Couldn't read the notes: {why}");
@@ -175,6 +175,8 @@ impl Watch {
         ui.add_space(12.0);
         let now = self.playhead.now();
         let at = self.marks.start.unwrap_or(now);
+        // No later than the player's length, which its clock can pass by a hair.
+        let at = if length > 0.0 { at.min(length) } else { at };
         let to = self.marks.start.and(self.marks.end).filter(|to| *to > at);
         let when = match to {
             Some(to) => format!("{}–{}", clock(at), clock(to)),

@@ -338,17 +338,32 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                 note: words.clone(),
             });
         } else if a.has("remove") {
-            let gone = a.integer("remove");
-            let at = n.notes.iter().position(|x| Some(x.id) == gone);
-            let Some(at) = at else {
-                return Err(format!("no note {}", gone.unwrap_or_default()));
+            let gone = a
+                .number("remove")
+                .filter(|g| g.fract() == 0.0 && *g >= 1.0)
+                .ok_or("remove: a note's id")? as u64;
+            let Some(at) = n.notes.iter().position(|x| x.id == gone) else {
+                return Err(format!("no note {gone}"));
             };
             if handed(&n, n.notes[at].id) {
                 return Err("that note was handed over to be fixed, so it stays".into());
             }
             n.notes.remove(at);
         } else {
-            n.notes.push(note(a, &n.notes, tries, via)?);
+            let video = video_dir(&id)
+                .join(ATTEMPTS)
+                .join(tries.to_string())
+                .join(VIDEO);
+            let note = note(a, &n.notes, tries, via)?;
+            // Skipped without ffprobe: the window clamps to the player's length.
+            if let Some(length) = crate::proxy::duration(&video)
+                && note.to.or(note.at).is_some_and(|t| t > length)
+            {
+                return Err(format!(
+                    "the note is past the video's end ({length:.1} s): pin it inside the video"
+                ));
+            }
+            n.notes.push(note);
         }
         store::write_json(&path, &n)?;
         Ok(json!(n))
