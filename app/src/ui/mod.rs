@@ -6,6 +6,7 @@ pub mod keys;
 pub mod theme;
 
 mod activity;
+mod brand;
 pub mod card;
 mod home;
 mod ideas;

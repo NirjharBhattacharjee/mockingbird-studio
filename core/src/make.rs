@@ -24,7 +24,7 @@ use studio_harness::agent::{Agent, Cancel};
 use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
 use studio_harness::redo::{self, About, Makers};
-use studio_harness::story::{Brief, Length};
+use studio_harness::story::{Brand, Brief, Length};
 use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
 
 use crate::jobs::{self, Job, JobState};
@@ -47,6 +47,48 @@ const KIND: &str = "make";
 /// outside every video's folder.
 pub fn look_file() -> PathBuf {
     store::home().join("look.json")
+}
+
+/// The person's brand, in Studio's own settings.
+fn brand_file() -> PathBuf {
+    store::home().join("brand.json")
+}
+
+fn saved_brand() -> Result<Option<Brand>> {
+    let path = brand_file();
+    if !path.exists() {
+        return Ok(None);
+    }
+    store::read_json(&path).map(Some)
+}
+
+/// The longest a brand's name, colours or tone may be, in characters.
+const BRAND_TEXT: usize = 500;
+
+/// The `brand` operation: reads the saved brand, after changing the fields
+/// given.
+pub(crate) fn brand(a: &Args, _: Via) -> Result<Value> {
+    let mut saved = saved_brand()?;
+    if ["name", "colours", "tone"].iter().any(|k| a.has(k)) {
+        let mut b = saved.unwrap_or_default();
+        for (key, field) in [
+            ("name", &mut b.name),
+            ("colours", &mut b.colours),
+            ("tone", &mut b.tone),
+        ] {
+            let Some(v) = a.opt(key) else { continue };
+            *field = v.trim().to_string();
+            if field.chars().count() > BRAND_TEXT {
+                return Err(format!("{key}: at most {BRAND_TEXT} characters"));
+            }
+        }
+        if b.name.is_empty() {
+            return Err("a brand needs a name".into());
+        }
+        store::write_json(&brand_file(), &b)?;
+        saved = Some(b);
+    }
+    Ok(json!({"brand": saved}))
 }
 
 fn video_dir(id: &str) -> PathBuf {
@@ -192,6 +234,7 @@ pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
         recording,
         length,
         layout,
+        brand: saved_brand()?,
     };
     // The job keeps the brief and who asked, when and in what words.
     let args = json!({
