@@ -466,9 +466,10 @@ leaves everything up to the last few seconds playable.
   the status's `recording.error` says why. The writer is never kept
   waiting on: a frame it can't take yet waits in a queue of two seconds,
   and past that every frame up to the next keyframe is dropped and
-  counted, so no frame is written without the one it depends on. A sound
-  packet it can't take is counted and written as silence once it can, so
-  later sound stays in its place.
+  counted, so no frame is written without the one it depends on. Sound it
+  can't take yet waits too, about two seconds of it; a packet that waits
+  longer is counted and written as silence, so later sound stays in its
+  place.
 - Markers take their timecode from Studio's own clock: `record_zero` is
   the clock time of the recording's first frame, and LIVE.md's arithmetic
   does the rest. Nobody guesses the newest file in a folder any more.

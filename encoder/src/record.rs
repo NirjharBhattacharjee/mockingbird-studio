@@ -38,12 +38,13 @@ pub const FILE: &str = "recording.mov";
 /// The recording stops cleanly when less than this is free on its disk:
 /// about five minutes of a stream at the default bitrate.
 pub const RESERVE: u64 = 256 << 20;
-/// Packets held while the first keyframe is awaited: about two seconds.
+/// Sound packets held while the first keyframe is awaited or the writer is
+/// busy: about two seconds.
 const HELD: usize = 100;
 /// Frames held while the writer is busy: two seconds.
 const QUEUED: usize = 60;
-/// Sound packets written in one go after a gap, so catching up after a long
-/// one doesn't hold up the frame loop: about a second's.
+/// Sound packets written in one go, so catching up after a long wait doesn't
+/// hold up the frame loop: about a second's.
 const CATCH_UP: usize = 50;
 
 /// Whether the recording must stop: under `RESERVE` free, or (debug builds,
@@ -232,25 +233,66 @@ impl<T> Queue<T> {
     }
 }
 
-/// Writes sound packet `k`, and before it those the writer couldn't take.
-/// A packet left out moves all later sound earlier, so `write` is told to
-/// put silence in its place. `next` is the first packet not written yet.
-/// Answers whether `k` was written. Nothing waits for the writer.
-fn place(
-    next: &mut Option<u64>,
-    k: u64,
-    ready: impl Fn() -> bool,
-    mut write: impl FnMut(u64, bool) -> Result<(), String>,
-) -> Result<bool, String> {
-    let next = next.get_or_insert(k);
-    for _ in 0..CATCH_UP {
-        if *next > k || !ready() {
-            break;
+/// Sound packets on their way to the writer: the last `HELD` it hasn't taken.
+/// One left out would move all later sound earlier, so silence is written in
+/// its place.
+#[derive(Default)]
+struct Waiting {
+    /// (packet number, packet), oldest first.
+    held: VecDeque<(u64, Vec<u8>)>,
+    /// The first packet number not written yet, once the writer has been
+    /// offered one.
+    next: Option<u64>,
+    /// Packets that left the queue unwritten: the writer was busy for longer
+    /// than it holds. While the silence for them is caught up the queue stays
+    /// full, so about one more goes for every `CATCH_UP` of silence.
+    dropped: u64,
+}
+
+impl Waiting {
+    fn push(&mut self, k: u64, packet: &[u8]) {
+        if self.held.len() == HELD {
+            self.held.pop_front();
+            // Before the writer was offered any, it's sound from before the
+            // file, not a loss.
+            self.dropped += self.next.is_some() as u64;
         }
-        write(*next, *next < k)?;
-        *next += 1;
+        self.held.push_back((k, packet.to_vec()));
     }
-    Ok(*next > k)
+
+    /// Writes what's held, oldest first, while `ready` says the writer can
+    /// take more, up to `CATCH_UP`. `write` gets each number with its packet,
+    /// or None where silence goes. Nothing waits for the writer.
+    fn drain(
+        &mut self,
+        ready: impl Fn() -> bool,
+        mut write: impl FnMut(u64, Option<&[u8]>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for _ in 0..CATCH_UP {
+            let Some(&(k, _)) = self.held.front() else {
+                break;
+            };
+            let next = *self.next.get_or_insert(k);
+            if !ready() {
+                break;
+            }
+            if next < k {
+                write(next, None)?;
+            } else {
+                let (_, packet) = self.held.pop_front().expect("not empty");
+                write(next, Some(&packet))?;
+            }
+            self.next = Some(next + 1);
+        }
+        Ok(())
+    }
+}
+
+/// Whether sound packet `k` is from before a file whose first frame is at
+/// `first`. The file starts with the packet before the one that holds that
+/// time, to decode it; the writer's edit list hides what comes before.
+fn before(k: u64, first: f64) -> bool {
+    (packet_start(k) + 2 * PACKET as i64) as f64 <= first * RATE as f64
 }
 
 /// A packet of silence, to stand in for one that was lost.
@@ -367,15 +409,12 @@ pub struct Recorder {
     first: Option<f64>,
     /// The end of the last frame written, on the same clock.
     last: f64,
-    /// (packet number, packet) held until the first keyframe.
-    held: Vec<(u64, Vec<u8>)>,
     /// Frames waiting for the writer.
     queue: Queue<CFRetained<CMSampleBuffer>>,
-    /// The first sound packet not written yet, once there's one to write.
-    next: Option<u64>,
+    /// Sound waiting for the writer.
+    sound: Waiting,
+    /// A packet of silence, empty until one is first needed.
     silence: Vec<u8>,
-    /// Sound packets the writer couldn't take in time.
-    dropped: u64,
 }
 
 /// `recording.mov`, or for the `n`th file of a stream `recording-n.mov`.
@@ -409,20 +448,16 @@ impl Recorder {
             writer: None,
             first: None,
             last: 0.0,
-            held: vec![],
             queue: Queue::new(),
-            next: None,
-            silence: match cookie {
-                Some(_) => silent_packet()?,
-                None => vec![],
-            },
-            dropped: 0,
+            sound: Waiting::default(),
+            silence: vec![],
         })
     }
 
-    /// Samples the writer couldn't take in time, frames and sound.
+    /// Frames and sound packets left out because the writer was busy for
+    /// longer than they're held.
     pub fn dropped(&self) -> u64 {
-        self.dropped + self.queue.dropped
+        self.sound.dropped + self.queue.dropped
     }
 
     /// The first frame's time on the encoder's clock, once it's written.
@@ -455,10 +490,9 @@ impl Recorder {
                 self.audio_format.as_deref(),
                 at,
             )?);
-            self.first = Some(seconds(at));
-            for (k, p) in std::mem::take(&mut self.held) {
-                self.audio(k, &p)?;
-            }
+            let first = seconds(at);
+            self.first = Some(first);
+            self.sound.held.retain(|&(k, _)| !before(k, first));
         }
         let length = unsafe { s.duration() };
         let length = if length.timescale > 0 {
@@ -476,49 +510,45 @@ impl Recorder {
         self.queue.drain(
             || unsafe { w.video.isReadyForMoreMediaData() },
             |s| w.put(&w.video, &s),
-        )
+        )?;
+        self.write_sound()
     }
 
-    /// Writes AAC packet number `k` of the encoder's sound, or leaves it out
-    /// if the writer is busy; the next one written fills the gap.
-    // Its time is its `packet_start`. The file starts with the packet before
-    // the one that holds the first frame's time, to decode it; the writer's
-    // edit list hides what comes before the first frame.
+    /// Takes AAC packet number `k` of the encoder's sound, and writes what
+    /// the writer can take. While it's busy, `k` waits; if it waits too long,
+    /// it's left out and silence is written in its place.
+    // A packet's time in the file is its `packet_start`.
     pub fn audio(&mut self, k: u64, packet: &[u8]) -> Result<(), String> {
-        let Some(format) = &self.audio_format else {
-            return Ok(());
-        };
-        let (Some(w), Some(first)) = (&self.writer, self.first) else {
-            if self.held.len() == HELD {
-                self.held.remove(0);
-            }
-            self.held.push((k, packet.to_vec()));
-            return Ok(());
-        };
-        let at = packet_start(k);
-        if (at + 2 * PACKET as i64) as f64 <= first * RATE as f64 {
+        if self.audio_format.is_none() || self.first.is_some_and(|f| before(k, f)) {
             return Ok(());
         }
+        self.sound.push(k, packet);
+        self.write_sound()
+    }
+
+    fn write_sound(&mut self) -> Result<(), String> {
+        let (Some(w), Some(format)) = (&self.writer, &self.audio_format) else {
+            return Ok(());
+        };
         let input = w.audio.as_ref().expect("a sound track with a format");
-        let written = place(
-            &mut self.next,
-            k,
+        let silence = &mut self.silence;
+        self.sound.drain(
             || unsafe { input.isReadyForMoreMediaData() },
-            |n, lost| {
-                let p = if lost { &self.silence[..] } else { packet };
+            |n, packet| {
+                if packet.is_none() && silence.is_empty() {
+                    *silence = silent_packet()?;
+                }
                 let at = unsafe { CMTime::new(packet_start(n), RATE as i32) };
-                let s = audio_sample(p, format, at)?;
+                let s = audio_sample(packet.unwrap_or(silence), format, at)?;
                 w.put(input, &s)
             },
-        )?;
-        self.dropped += !written as u64;
-        Ok(())
+        )
     }
 
     /// Finishes the file. A recording that never got its first keyframe
     /// leaves no file.
-    // ponytail: frames the writer still can't take at the end are dropped,
-    // two seconds at most.
+    // ponytail: frames and sound the writer still can't take at the end are
+    // left out, about two seconds at most.
     pub fn finish(mut self) -> Result<(), String> {
         self.write_held()?;
         self.writer.map_or(Ok(()), Writer::finish)
@@ -693,9 +723,12 @@ impl Recording {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::time::Instant;
 
-    use objc2_av_foundation::{AVAsset, AVAssetReader, AVAssetReaderTrackOutput};
+    use objc2_av_foundation::{
+        AVAsset, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
+    };
     use objc2_core_audio_types::kAudioFormatLinearPCM;
     use objc2_foundation::{NSDictionary, NSNumber};
 
@@ -754,36 +787,84 @@ mod tests {
         assert_eq!(q.dropped, QUEUED as u64 + 2);
     }
 
-    /// The writer's busy for packets 2 to 4: they're silence, and 5 is in
-    /// its own place. A long gap is filled a little at a time.
-    #[test]
-    fn a_busy_writer_leaves_silence_where_sound_was() {
-        let mut next = None;
-        let mut written = vec![];
-        let mut give = |k: u64, ready: bool| {
-            let put = |n, lost| {
-                written.push((n, lost));
+    /// Holds packet `k`, then offers the writer what's waiting; it takes
+    /// `takes` of them. Notes each number it was given, and whether that was
+    /// silence.
+    fn offer(w: &mut Waiting, k: u64, takes: usize, written: &mut Vec<(u64, bool)>) {
+        w.push(k, &k.to_le_bytes());
+        let left = Cell::new(takes);
+        w.drain(
+            || left.get() > 0,
+            |n, packet| {
+                left.set(left.get() - 1);
+                if let Some(p) = packet {
+                    assert_eq!(p, n.to_le_bytes());
+                }
+                written.push((n, packet.is_none()));
                 Ok(())
-            };
-            place(&mut next, k, || ready, put).unwrap()
-        };
-        for k in 1..=5 {
-            assert_eq!(give(k, !(2..=4).contains(&k)), !(2..=4).contains(&k));
-        }
-        let long = CATCH_UP as u64 + 10;
-        assert!(!give(long, true));
-        assert!(give(long + 1, true));
-        let lost = |n| n != 1 && n != 5 && n != long + 1;
-        assert_eq!(
-            written,
-            (1..=long + 1).map(|n| (n, lost(n))).collect::<Vec<_>>()
-        );
+            },
+        )
+        .unwrap();
+    }
 
-        // Busy at the very first packet: that one is filled in too.
-        let mut next = None;
-        let put = |_, _| Ok(());
-        assert!(!place(&mut next, 7, || false, put).unwrap());
-        assert_eq!(next, Some(7));
+    /// `written` is every number from 0 to `last` in order, silence for those
+    /// in `silent` and the packet itself for the rest.
+    fn assert_written(written: &[(u64, bool)], last: u64, silent: std::ops::Range<u64>) {
+        let want: Vec<_> = (0..=last).map(|n| (n, silent.contains(&n))).collect();
+        assert_eq!(written, want);
+    }
+
+    /// Issue #223: the writer is busy once, then takes exactly one packet a
+    /// call. Each one waits its turn; none is traded for silence.
+    #[test]
+    fn a_writer_taking_one_packet_a_call_loses_none() {
+        let (mut w, mut written) = (Waiting::default(), vec![]);
+        for k in 0..20 {
+            offer(&mut w, k, (k != 1) as usize, &mut written);
+        }
+        assert_written(&written, 18, 0..0);
+        assert_eq!(w.dropped, 0);
+    }
+
+    /// The writer's busy for longer than the queue holds: the packets that
+    /// left it are silence, and every later one is in its own place.
+    #[test]
+    fn a_long_busy_writer_leaves_silence_where_sound_was() {
+        let (mut w, mut written) = (Waiting::default(), vec![]);
+        offer(&mut w, 0, 1, &mut written);
+        let busy = HELD as u64 + 10;
+        for k in 1..=busy {
+            offer(&mut w, k, 0, &mut written);
+        }
+        for k in busy + 1..=busy + 3 {
+            offer(&mut w, k, usize::MAX, &mut written);
+        }
+        // Ten while it was busy, and one more as the first of them is filled.
+        assert_written(&written, busy + 3, 1..12);
+        assert_eq!(w.dropped, 11);
+    }
+
+    /// Numbers that never came are filled a little at a time, and the packets
+    /// that arrive meanwhile are written after them. What leaves the queue
+    /// before the writer was offered any is neither filled nor counted.
+    #[test]
+    fn a_gap_is_filled_before_the_packets_that_follow_it() {
+        let (mut w, mut written) = (Waiting::default(), vec![]);
+        offer(&mut w, 0, usize::MAX, &mut written);
+        let after = CATCH_UP as u64 + 10;
+        offer(&mut w, after, usize::MAX, &mut written);
+        assert_eq!(written.len(), 1 + CATCH_UP);
+        offer(&mut w, after + 1, usize::MAX, &mut written);
+        assert_written(&written, after + 1, 1..after);
+        assert_eq!(w.dropped, 0);
+
+        let (mut w, mut written) = (Waiting::default(), vec![]);
+        for k in 0..HELD as u64 + 5 {
+            w.push(k, &k.to_le_bytes());
+        }
+        offer(&mut w, HELD as u64 + 5, 1, &mut written);
+        assert_eq!(written, [(6, false)]);
+        assert_eq!(w.dropped, 0);
     }
 
     /// A recording with sound and no picture, as if its first frame were at
@@ -861,6 +942,9 @@ mod tests {
                 }
             }
         }
+        // A reader that gave up partway also stops giving samples.
+        let status = unsafe { reader.status() };
+        assert_eq!(status, AVAssetReaderStatus::Completed);
         found
     }
 
