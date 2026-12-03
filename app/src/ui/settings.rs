@@ -17,12 +17,13 @@ const OBS_EVERY: Duration = Duration::from_secs(10);
 pub const MINUTES: [&str; 3] = ["1", "3", "5"];
 
 /// Every key in `[live] keys`, in the order shown, with its label.
-pub const KEYS: [(&str, &str); 5] = [
+pub const KEYS: [(&str, &str); 6] = [
     ("1", "Clip 1 min key"),
     ("3", "Clip 3 min key"),
     ("5", "Clip 5 min key"),
     ("next", "Next section key"),
     ("card", "Hide or show card key"),
+    ("poll", "Open or close poll key"),
 ];
 
 #[derive(Default)]
@@ -70,7 +71,7 @@ pub struct State {
 #[derive(Default)]
 struct Form {
     folder: String,
-    keys: [String; 5],
+    keys: [String; 6],
     pad: String,
     language: String,
     model: String,

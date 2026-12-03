@@ -178,10 +178,12 @@ pub(super) fn show(s: &mut State, b: &Backend, ui: &mut Ui) -> Option<Page> {
         ui.columns(2, |c| {
             previews(&enc, &mut s.frames, &mut c[0]);
             meters(&enc, &mut c[0]);
-            poll(&enc, &mut c[0]);
+            // Above the tabs, where the clip buttons never cover it.
+            super::poll::panel(s, b, &enc, &mut c[1]);
             tabs(s, b, &enc, &mut c[1])
         })
     } else {
+        super::poll::panel(s, b, &enc, ui);
         tabs(s, b, &enc, ui)
     }
 }
@@ -400,43 +402,6 @@ fn meters(enc: &Value, ui: &mut Ui) {
             );
         }
     });
-}
-
-/// The open poll, with its count so far.
-// ponytail: read-only; M13-3 adds End poll.
-fn poll(enc: &Value, ui: &mut Ui) {
-    let p = &enc["poll"];
-    if !p.is_object() {
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Poll").text_style(theme::section()));
-        ui.label(p["question"].as_str().unwrap_or_default());
-        if let Some(end) = secs(&p["ends"]) {
-            let left = (end - now()).max(0);
-            ui.label(
-                RichText::new(format!("{}:{:02} left", left / 60, left % 60)).color(theme::DIM),
-            );
-        }
-    });
-    let votes: Vec<u64> = p["votes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|v| v.as_u64().unwrap_or(0))
-        .collect();
-    let most = votes.iter().copied().max().unwrap_or(0).max(1);
-    for (i, o) in p["options"].as_array().into_iter().flatten().enumerate() {
-        let n = votes.get(i).copied().unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.label(format!("{} {}", i + 1, o.as_str().unwrap_or_default()));
-            let (r, _) = ui.allocate_exact_size(vec2(120.0, 8.0), Sense::hover());
-            let mut lit = r;
-            lit.set_width(r.width() * n as f32 / most as f32);
-            ui.painter().rect_filled(lit, 2, theme::ACCENT);
-            ui.label(n.to_string());
-        });
-    }
 }
 
 /// The tabs and the list under the one chosen.

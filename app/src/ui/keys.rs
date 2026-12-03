@@ -1,9 +1,10 @@
 //! The global keys that mark the last 1, 3 or 5 minutes, tick the current
-//! section (`next`) and hide or show the plan card (`card`), ported from
-//! `app/src/keys.rs` to `global-hotkey`. Registered while a stream is live
-//! and dropped when it ends, so they work with OBS or a game in front.
-//! A mark key calls `mark` and `next` calls `plan_tick` as the Stream
-//! page's Next button does, both recorded as coming from the window.
+//! section (`next`), hide or show the plan card (`card`) and open or close
+//! a poll (`poll`), ported from `app/src/keys.rs` to `global-hotkey`.
+//! Registered while a stream is live and dropped when it ends, so they work
+//! with OBS or a game in front. A mark key calls `mark`, `next` calls
+//! `plan_tick` and `poll` calls `poll_start` or `poll_end`, as the Stream
+//! page's buttons do, all recorded as coming from the window.
 //!
 //! Two faults of the old keys are fixed here. A press that fails is a toast
 //! and a line on the Stream page, not only a line on stderr. And the keys
@@ -33,7 +34,7 @@ pub type Register = fn(&[HotKey]) -> Result<(), String>;
 #[derive(Default)]
 pub struct State {
     /// The keys registered, as their name in `[live] keys` (`1`, `3`, `5`,
-    /// `next`, `card`) and the text from `config.toml`.
+    /// `next`, `card`, `poll`) and the text from `config.toml`.
     pub on: Vec<(&'static str, String)>,
     /// Why the keys are off, when a stream is live or the live file is
     /// stale. None while they're on or no stream is live.
@@ -146,6 +147,7 @@ pub fn pressed(ctx: &Context, name: &str) {
     match name {
         "next" => stream::tick(ctx),
         "card" => card::toggle(ctx),
+        "poll" => stream::poll_key(ctx),
         m => press(ctx, m.parse().unwrap_or(5)),
     }
 }
@@ -198,7 +200,7 @@ mod tests {
 
     fn keys() -> Value {
         json!({"keys": {"1": "Control+Alt+1", "3": "Control+Alt+3", "5": "Control+Alt+5",
-            "next": "Control+Alt+Right", "card": "Control+Alt+0"}, "error": null})
+            "next": "Control+Alt+Right", "card": "Control+Alt+0", "poll": "Control+Alt+P"}, "error": null})
     }
 
     #[test]
@@ -206,7 +208,7 @@ mod tests {
         let on = wanted(Ok(()), &keys()).unwrap();
         assert_eq!(
             on.iter().map(|k| k.0).collect::<Vec<_>>(),
-            ["1", "3", "5", "next", "card"]
+            ["1", "3", "5", "next", "card", "poll"]
         );
         let why = "live names /gone, which has no project.toml".to_string();
         assert_eq!(wanted(Err(why.clone()), &keys()), Err(why));

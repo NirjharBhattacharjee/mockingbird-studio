@@ -295,6 +295,7 @@ pub fn view(p: &Project) -> Result<Value> {
         // Each file, once the encoder was started again mid-stream.
         "recordings": crate::recordings::files(p)?,
         "suggestions": shown,
+        "polls": crate::poll::polls(p)?,
         "instructions": instructions,
     }))
 }
@@ -1130,13 +1131,15 @@ fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
 }
 
 /// The keys when `[live] keys` doesn't set them: the three mark keys by
-/// minutes, then the card's next section and hide or show.
-const KEYS: [(&str, &str); 5] = [
+/// minutes, then the card's next section and hide or show, then the poll:
+/// open the next planned one, or close the open one.
+const KEYS: [(&str, &str); 6] = [
     ("1", "Control+Alt+1"),
     ("3", "Control+Alt+3"),
     ("5", "Control+Alt+5"),
     ("next", "Control+Alt+Right"),
     ("card", "Control+Alt+0"),
+    ("poll", "Control+Alt+P"),
 ];
 
 /// Every key as `[live] keys` sets it, defaults filled in, the first key
@@ -1187,7 +1190,7 @@ pub(crate) fn live_settings(a: &Args, _: Via) -> Result<Value> {
     for (m, v) in keys.iter().flatten() {
         if !KEYS.iter().any(|(k, _)| k == m) {
             return Err(format!(
-                "keys: {m:?} isn't a key: 1, 3 or 5 minutes, next or card"
+                "keys: {m:?} isn't a key: 1, 3 or 5 minutes, next, card or poll"
             ));
         }
         let text = v.as_str().ok_or(format!("keys \"{m}\" isn't text"))?;
