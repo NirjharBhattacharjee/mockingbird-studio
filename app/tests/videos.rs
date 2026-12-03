@@ -117,7 +117,9 @@ fn type_in(h: &mut Harness<App>, role: Role, label: &str, text: &str) {
 /// Opens the project titled `title` from the list.
 fn project(h: &mut Harness<App>, title: &str) {
     until(h, title, |h| shows(h, title));
-    h.get_by_label(title).click();
+    // Other tests add videos to the same home, so this one may sit below
+    // the fold, where a pointer can't reach it.
+    h.get_by_label(title).click_accesskit();
     until(h, "its steps", |h| shows(h, "← Videos"));
 }
 
