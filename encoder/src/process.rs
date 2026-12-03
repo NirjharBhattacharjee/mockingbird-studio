@@ -10,7 +10,8 @@
 //! (record.rs), and live chat is read on its own thread (core's chat.rs).
 //! The `record` command's `platforms` are sent to as well, each on its own
 //! connection (core's output.rs), and YouTube's chat is read while the
-//! output that reads it is connected.
+//! output that reads it is connected. While live, the `key` command
+//! (`{"platform": …}`) has that platform's output try again, if it failed.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -26,7 +27,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMSampleBuffer;
 use serde_json::{Value, json};
 use studio_core::chat::Chat;
-use studio_core::output::{self, Output};
+use studio_core::output::{self, Output, Packet, Target};
 use studio_core::platform::{self, Layout};
 use studio_core::{encoder, sources};
 
@@ -283,7 +284,13 @@ fn serve() -> Result<bool, String> {
     let mut outputs: Vec<Output> = vec![];
     let mut base = 0.0;
     let mut aac: Option<Vec<u8>> = None;
-    let mut heads: Vec<bool> = vec![];
+    let mut heads: Vec<Option<Vec<Packet>>> = vec![];
+    // A failed output's target, read again off the frame thread: the
+    // Keychain can keep its caller waiting.
+    let (retry, retried) = mpsc::channel::<(String, Result<Target, String>)>();
+    // Platforms whose key was set and is still to be read, and those whose
+    // target is being read.
+    let (mut rekeyed, mut reading): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut until = Instant::now() + encoder::preview_for();
     let mut until_at = Timestamp::now() + encoder::preview_for();
     let status = |state: &str,
@@ -460,7 +467,7 @@ fn serve() -> Result<bool, String> {
                         // With nothing captured they connect all the same
                         // and send nothing: CAPTURE=none, on this Mac only.
                         let drawn: Vec<&str> = layouts.iter().map(|l| l.name.as_str()).collect();
-                        heads = vec![false; drawn.len()];
+                        heads = vec![None; drawn.len()];
                         outputs = output::open(&names, &drawn, body["restarted"] == true);
                         // Nothing captured means nothing recorded.
                         if feed.is_some() {
@@ -479,10 +486,55 @@ fn serve() -> Result<bool, String> {
                             eprintln!("encoder: live, with nothing captured to record");
                         }
                     }
+                    "key" => {
+                        let name = body["platform"].as_str().unwrap_or_default().to_string();
+                        if !rekeyed.contains(&name) {
+                            rekeyed.push(name);
+                        }
+                    }
                     "stop" => stop = true,
                     other => eprintln!("encoder: no command {other:?}, left alone"),
                 }
             }
+            for (name, t) in retried.try_iter().filter(|_| !stop) {
+                reading.retain(|r| *r != name);
+                let Some(o) = outputs.iter_mut().find(|o| o.platform == name && o.ended()) else {
+                    continue;
+                };
+                *o = match t {
+                    Ok(t) => {
+                        // It's sent somewhere now.
+                        record_only = Value::Null;
+                        Output::start(t)
+                    }
+                    Err(e) => Output::failed(&name, &o.layout, &e),
+                };
+                let i = layouts.iter().position(|l| l.name == o.layout);
+                if let Some(Some(head)) = i.and_then(|i| heads.get(i)) {
+                    o.set_head(head.clone());
+                }
+            }
+            // A failed output's is read now. One set during a read or a try
+            // waits for it: that one may have had the key before.
+            rekeyed.retain(|name| {
+                let Some(o) = outputs.iter().find(|o| o.platform == *name) else {
+                    return false;
+                };
+                if o.live() {
+                    return false;
+                }
+                if !o.ended() || reading.contains(name) {
+                    return true;
+                }
+                reading.push(name.clone());
+                let drawn: Vec<String> = layouts.iter().map(|l| l.name.clone()).collect();
+                let (name, retry) = (name.clone(), retry.clone());
+                std::thread::spawn(move || {
+                    let t = output::again(&name, &drawn);
+                    let _ = retry.send((name, t));
+                });
+                false
+            });
             if state == "preview" && now >= until {
                 eprintln!(
                     "encoder: no preview call for {} s, so the preview stops",
@@ -640,7 +692,7 @@ fn send_video(
     layout: &Layout,
     frames: &[CFRetained<CMSampleBuffer>],
     outputs: &[Output],
-    head: &mut bool,
+    head: &mut Option<Vec<Packet>>,
     asc: Option<&[u8]>,
     base: f64,
 ) {
@@ -652,7 +704,7 @@ fn send_video(
         let Some(p) = send::video(f, base) else {
             continue;
         };
-        if !*head {
+        if head.is_none() {
             if !p.key {
                 continue;
             }
@@ -664,7 +716,7 @@ fn send_video(
                 continue;
             };
             to.iter().for_each(|o| o.set_head(h.clone()));
-            *head = true;
+            *head = Some(h);
         }
         to.iter().for_each(|o| o.push(p.clone()));
     }

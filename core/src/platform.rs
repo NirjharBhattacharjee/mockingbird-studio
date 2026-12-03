@@ -275,9 +275,8 @@ fn check_url(url: &str) -> Result<()> {
     match url.strip_prefix("rtmps://") {
         Some(rest) if host(rest) => Ok(()),
         _ if cfg!(debug_assertions) && local => Ok(()),
-        _ => Err(format!(
-            "url should start with rtmps:// and a host, not {url:?}"
-        )),
+        // What was typed isn't said: it can be a stream key.
+        _ => Err("url should start with rtmps:// and a host".into()),
     }
 }
 
@@ -318,7 +317,7 @@ pub(crate) fn platform_set(a: &Args, via: Via) -> Result<Value> {
     not_over_mcp(via, "platform_set")?;
     let name = a.text("name");
     crate::youtube::check_label(&name)
-        .map_err(|_| format!("name {name:?} should be letters, digits, - or _, such as youtube"))?;
+        .map_err(|_| "name should be letters, digits, - or _, such as youtube")?;
     if let Some(u) = a.opt("url") {
         check_url(&u)?;
     }
@@ -346,9 +345,7 @@ pub(crate) fn platform_set(a: &Args, via: Via) -> Result<Value> {
         let i = match list.iter().position(|p| p.name == name) {
             Some(i) => i,
             None => {
-                let url = a
-                    .opt("url")
-                    .ok_or(format!("{name} is new, so it needs url"))?;
+                let url = a.opt("url").ok_or("a new platform needs url")?;
                 list.push(Platform {
                     name: name.clone(),
                     url,
@@ -400,7 +397,7 @@ pub(crate) fn platform_remove(a: &Args, via: Via) -> Result<Value> {
 }
 
 /// `platform_key_set`: the key goes into the Keychain. The reply says only
-/// that it's there.
+/// that it's there. A live stream's output that failed is tried again.
 pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
     not_over_mcp(via, "platform_key_set")?;
     let name = a.text("name");
@@ -422,6 +419,8 @@ pub(crate) fn platform_key_set(a: &Args, via: Via) -> Result<Value> {
     // After the config is written, so the Keychain isn't asked while the
     // config lock is held.
     keychain::save(STREAM_KEYS, &name, key.as_bytes())?;
+    crate::encoder::key_set(&name)
+        .map_err(|e| format!("the key is saved, but the encoder couldn't be told: {e}"))?;
     listing(&p)
 }
 
@@ -548,6 +547,14 @@ mod tests {
         // Tests are debug builds: a server on this Mac.
         assert!(check_url("rtmp://127.0.0.1:1935/live").is_ok());
         assert!(check_url("rtmp://127.0.0.1.evil.com/live").is_err());
+    }
+
+    #[test]
+    fn a_refused_url_isnt_said_back() {
+        // A key pasted into the wrong field.
+        for typed in ["abcd-SECRET", "rtmp://live.example/app/abcd-SECRET"] {
+            assert!(!check_url(typed).unwrap_err().contains("SECRET"));
+        }
     }
 
     #[test]

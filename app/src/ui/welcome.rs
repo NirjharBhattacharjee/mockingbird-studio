@@ -10,12 +10,18 @@ use serde_json::json;
 use super::settings::{self, MINUTES, State, Which};
 use super::{Page, backend, stream, theme};
 
-/// `docs/OBS.md`: the copy in the app's Resources, or the checkout's.
-pub fn obs_doc() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bundled = exe.parent()?.parent()?.join("Resources/OBS.md");
-    let checkout = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/OBS.md"));
-    [bundled, checkout].into_iter().find(|p| p.is_file())
+/// A file in `docs/`: the copy in the app's Resources, or the checkout's.
+pub fn doc(name: &str) -> Result<PathBuf, String> {
+    let checkout = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs"));
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.parent()?.join("Resources")));
+    bundled
+        .into_iter()
+        .chain([checkout])
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .ok_or(format!("can't find docs/{name} in the app or the checkout"))
 }
 
 /// The command that adds this app's MCP server to Claude Code.
@@ -250,9 +256,7 @@ fn checklist(
             b.send("obs_check", json!({}), "obs");
             Ok(())
         }
-        Some("how") => obs_doc()
-            .ok_or("can't find docs/OBS.md in the app or the checkout".to_string())
-            .and_then(|p| open_file(&p)),
+        Some("how") => doc("OBS.md").and_then(|p| open_file(&p)),
         Some(what @ ("camera" | "mic")) => {
             b.send("permission_ask", json!({"what": what}), "asked");
             Ok(())

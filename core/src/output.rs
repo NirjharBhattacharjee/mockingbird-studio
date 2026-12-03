@@ -514,6 +514,19 @@ pub fn open(names: &[String], layouts: &[&str], restarted: bool) -> Vec<Output> 
         .collect()
 }
 
+/// A failed output's target, read again after its key was set: refused as
+/// `open` would be, for a platform that's off now.
+pub fn again(name: &str, layouts: &[String]) -> Result<Target> {
+    let said = |e: String| format!("{name}: {e}");
+    let list = store::read_config()
+        .and_then(|c| platform::platforms_of(&c))
+        .map_err(said)?;
+    let p = list.iter().find(|p| p.name == name);
+    let p = p.ok_or_else(|| said("no such platform".into()))?;
+    let drawn: Vec<&str> = layouts.iter().map(String::as_str).collect();
+    target(p, &drawn, false).map_err(said)
+}
+
 fn target(p: &platform::Platform, layouts: &[&str], restarted: bool) -> Result<Target> {
     if !p.on {
         return Err("it's turned off".into());

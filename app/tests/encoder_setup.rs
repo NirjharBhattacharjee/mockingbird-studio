@@ -385,7 +385,7 @@ fn a_problem_disables_both_buttons() {
         shows(h, "✕ instagram uses no layout")
     });
     h.get_by_label("Fix what's marked ✕ above to go live.");
-    assert!(!enabled(&h, "● Go live on 2 platforms"));
+    assert!(!enabled(&h, "● Go live"));
     assert!(!enabled(&h, "Record only"));
 }
 
@@ -397,7 +397,8 @@ fn a_missing_key_is_warned_about_until_its_pasted() {
     until(&mut h, "the warning", |h| {
         shows(h, "! instagram has no stream key")
     });
-    assert!(enabled(&h, "● Go live on 2 platforms"));
+    // The one with no key is sent nothing.
+    assert!(enabled(&h, "● Go live on 1 platform"));
     assert!(enabled(&h, "Record only"));
     let field = Role::PasswordInput;
     h.get_by_role_and_label(field, "instagram").focus();
@@ -479,6 +480,202 @@ fn a_saved_key_cant_be_undone_back_and_an_unsaved_one_is_dropped() {
 }
 
 #[test]
+fn a_preset_adds_a_platform_with_its_url_and_layout() {
+    let _one = setup("encoder = \"studio\"\n");
+    let mut h = open(sample, 1.0);
+    until(&mut h, "the rows", |h| shows(h, "+ Add a platform"));
+    h.get_by_label("How?");
+    h.get_by_label("+ Add a platform").click();
+    h.run_steps(2);
+    let press = |h: &mut Harness<App>, word: &str| {
+        h.get_by_role_and_label(Role::Button, word).click();
+        h.run_steps(2);
+    };
+    let url = |h: &mut Harness<App>, text: &str| {
+        h.get_by_role_and_label(Role::TextInput, "URL").focus();
+        h.run_steps(1);
+        h.get_by_role_and_label(Role::TextInput, "URL")
+            .type_text(text);
+        h.run_steps(1);
+    };
+    press(&mut h, "YouTube");
+    assert!(shows(&h, "Live Control Room"));
+    url(&mut h, "rtmps://yt.example/live2");
+    press(&mut h, "Add");
+    let config = || fs::read_to_string(home().join("config.toml")).unwrap();
+    until(&mut h, "YouTube added", |h| {
+        shows(h, "→ youtube") && shows(h, "+ Add a platform")
+    });
+    let c = config();
+    assert!(c.contains("rtmps://yt.example/live2"), "{c}");
+    assert!(c.contains("layout = \"horizontal\""), "{c}");
+    // Its name is taken now, so a second one is another platform.
+    h.get_by_label("+ Add a platform").click();
+    h.run_steps(2);
+    press(&mut h, "YouTube");
+    let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
+    assert_eq!(name.as_deref(), Some("youtube-2"));
+    url(&mut h, "rtmps://yt2.example/live2");
+    // Pressed again, it clears nothing.
+    press(&mut h, "YouTube");
+    let pasted = h.get_by_role_and_label(Role::TextInput, "URL").value();
+    assert_eq!(pasted.as_deref(), Some("rtmps://yt2.example/live2"));
+    // An address pasted for one platform isn't kept for the next.
+    press(&mut h, "Instagram");
+    let name = h.get_by_role_and_label(Role::TextInput, "Name").value();
+    assert_eq!(name.as_deref(), Some("instagram"));
+    assert!(h.query_by_value("rtmps://yt2.example/live2").is_none());
+    url(&mut h, "rtmps://ig.example/rtmp");
+    press(&mut h, "Add");
+    until(&mut h, "Instagram added", |h| shows(h, "→ instagram"));
+    let c = config();
+    assert!(c.contains("rtmps://ig.example/rtmp"), "{c}");
+    assert!(c.contains("layout = \"vertical\""), "{c}");
+}
+
+/// Checks under way, the most at once, how many there were, and which one
+/// errs.
+static CHECKS: Mutex<(usize, usize, usize, usize)> = Mutex::new((0, 0, 0, 0));
+
+/// [`sample`], with slow checks, and one an error.
+fn one_errs(name: &str, args: &Value) -> Result<Value, String> {
+    if name != "go_live_check" {
+        return sample(name, args);
+    }
+    let errs = {
+        let mut c = CHECKS.lock().unwrap();
+        c.0 += 1;
+        c.1 = c.1.max(c.0);
+        c.2 += 1;
+        c.2 == c.3
+    };
+    let v = sample(name, args);
+    std::thread::sleep(Duration::from_millis(400));
+    CHECKS.lock().unwrap().0 -= 1;
+    match errs {
+        true => Err("the disk is away".into()),
+        false => v,
+    }
+}
+
+#[test]
+fn checks_take_turns_and_one_that_errs_is_asked_again() {
+    let _one = setup(TWO);
+    key("youtube", "yt-secret-1");
+    key("instagram", "ig-secret-1");
+    let mut h = open(one_errs, 1.0);
+    until(&mut h, "both, ready", |h| {
+        shows(h, "● Go live on 2 platforms")
+            && enabled(h, "Record only")
+            && CHECKS.lock().unwrap().0 == 0
+    });
+    // Settings and Set up have each asked once: count from here.
+    *CHECKS.lock().unwrap() = (0, 0, 0, 2);
+    // Two changes, the second while the first one's check is on its way.
+    for name in ["youtube", "instagram"] {
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(2);
+        until(&mut h, "its check", |_| CHECKS.lock().unwrap().0 == 1);
+    }
+    until(&mut h, "the error", |h| {
+        shows(h, "Can't check: the disk is away")
+    });
+    assert!(!enabled(&h, "Record only") && !enabled(&h, "● Go live"));
+    // Only when told to: a check can have macOS ask about the Keychain.
+    for _ in 0..35 {
+        std::thread::sleep(Duration::from_millis(100));
+        h.step();
+    }
+    assert_eq!(CHECKS.lock().unwrap().2, 2);
+    h.get_by_label("Check again").click();
+    h.run_steps(2);
+    until(&mut h, "asked again", |h| {
+        shows(h, "for 0 platforms") && !shows(h, "Can't check")
+    });
+    until(&mut h, "ready", |h| enabled(h, "Record only"));
+    let (_, most, n, _) = *CHECKS.lock().unwrap();
+    assert_eq!((most, n), (1, 3));
+}
+
+/// The operations that err the next time they're asked.
+static ERRS: Mutex<Vec<&str>> = Mutex::new(vec![]);
+
+/// [`sample`], with each of [`ERRS`] an error once.
+fn errs_once(name: &str, args: &Value) -> Result<Value, String> {
+    let mut errs = ERRS.lock().unwrap();
+    if let Some(i) = errs.iter().position(|e| *e == name) {
+        errs.remove(i);
+        return Err("the Keychain said no".into());
+    }
+    drop(errs);
+    sample(name, args)
+}
+
+#[test]
+fn check_again_brings_back_the_platforms_and_the_layouts() {
+    // Settings asks for the check once too.
+    for errs in [
+        vec!["platforms", "go_live_check", "go_live_check"],
+        vec!["platforms"],
+        vec!["layouts"],
+    ] {
+        let _one = setup(TWO);
+        key("youtube", "yt-secret-1");
+        *ERRS.lock().unwrap() = errs.clone();
+        let mut h = open(errs_once, 1.0);
+        let rows = |h: &Harness<App>| {
+            h.query_by_role_and_label(Role::CheckBox, "youtube")
+                .is_some()
+        };
+        let adds = |h: &Harness<App>| shows(h, "+ Add a platform");
+        until(&mut h, "Check again", |h| {
+            shows(h, "Check again") && ERRS.lock().unwrap().is_empty()
+        });
+        // Nothing comes back by itself.
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        let listed = !errs.contains(&"platforms");
+        assert_eq!((rows(&h), adds(&h)), (listed, listed), "{errs:?}");
+        assert!(!listed || !shows(&h, "System sound"), "{errs:?}");
+        h.get_by_label("Check again").click();
+        h.run_steps(2);
+        until(&mut h, "all of it back", |h| {
+            rows(h) && adds(h) && shows(h, "System sound") && !shows(h, "Check again")
+        });
+    }
+}
+
+/// How many times the platforms were listed.
+static LISTED: Mutex<usize> = Mutex::new(0);
+
+/// [`sample`], with a Keychain that's refused.
+fn no_keychain(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "platforms" => {
+            *LISTED.lock().unwrap() += 1;
+            Err("the Keychain said no".into())
+        }
+        "go_live_check" => Err("the Keychain said no".into()),
+        _ => sample(name, args),
+    }
+}
+
+#[test]
+fn a_list_of_platforms_that_errs_isnt_asked_for_over_and_over() {
+    let _one = setup(TWO);
+    let mut h = open(no_keychain, 1.0);
+    until(&mut h, "the error", |h| shows(h, "Can't check"));
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(20));
+        h.step();
+    }
+    let n = *LISTED.lock().unwrap();
+    assert!(n <= 2, "{n} times");
+}
+
+#[test]
 fn the_upload_line_turns_amber_over_three_quarters() {
     let _one = setup(&TWO.replace("upload_mbps = 20", "upload_mbps = 12"));
     key("youtube", "yt-secret-1");
@@ -523,6 +720,14 @@ fn snapshot() {
     h.render()
         .unwrap()
         .save(out.join("setup-studio.png"))
+        .unwrap();
+    h.get_by_label("+ Add a platform").click_accesskit();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "X").click_accesskit();
+    h.run_steps(5);
+    h.render()
+        .unwrap()
+        .save(out.join("setup-add-platform.png"))
         .unwrap();
     drop(h);
     drop(_one);

@@ -14,8 +14,8 @@ cargo build --release --locked -p mockingbird-studio --manifest-path "$REPO/Carg
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/mockingbird-studio" "$APP/Contents/MacOS/"
-# Welcome's "How?" opens this copy.
-cp "$REPO/docs/OBS.md" "$APP/Contents/Resources/"
+# The window's "How?" links open these copies.
+cp "$REPO/docs/OBS.md" "$REPO/docs/STREAMING.md" "$APP/Contents/Resources/"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

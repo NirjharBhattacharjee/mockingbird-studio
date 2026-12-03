@@ -199,6 +199,9 @@ struct Studio {
     polling: bool,
     /// Why the preview was refused, in plain words.
     refused: Option<String>,
+    /// Why the last check errored. Asked again only when told to, or on a
+    /// change: the check can have macOS ask about the Keychain.
+    check_error: Option<String>,
     /// The platform rows' change count the check was asked at.
     asked: Option<u64>,
     /// The line's speed as typed, while it's being changed.
@@ -221,7 +224,9 @@ impl Studio {
             _ => {}
         }
         match (to, result) {
+            ("check", Err(e)) => self.check_error = Some(e),
             ("check", Ok(v)) => {
+                self.check_error = None;
                 let used: Vec<String> = v["layouts"]
                     .as_array()
                     .into_iter()
@@ -514,7 +519,9 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
     }
     // The pictures change five times a second.
     ctx.request_repaint_after(Duration::from_millis(200));
-    if st.asked != Some(changes) {
+    // One check at a time: two could answer out of order, and the older
+    // list of layouts would be the one kept.
+    if st.checking == 0 && st.asked != Some(changes) {
         st.asked = Some(changes);
         let mut args = json!({});
         if s.view["project"].is_string() {
@@ -535,6 +542,22 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             .filter_map(|p| p["name"].as_str().map(str::to_string))
             .collect()
     };
+    // The recorded one from the start, even with no platform on, so its
+    // picture moves nothing when it comes, and the layouts in use.
+    let drawn: Vec<(&str, Option<Value>)> = std::iter::once(RECORDED)
+        .chain(
+            check["layouts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str())
+                .filter(|n| *n != RECORDED),
+        )
+        .map(|n| (n, platforms::with(ctx, |p, _| p.layout(n).cloned())))
+        .collect();
+    // Until each one's size is known, its preview would move what's beside
+    // it under a click.
+    let sized = !check.is_null() && drawn.iter().all(|(_, l)| l.is_some());
     ui.heading("Set up");
     ui.horizontal_top(|ui| {
         if let Some(why) = st.refused.clone() {
@@ -556,31 +579,13 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
                 ui.add(Label::new(RichText::new(why).color(theme::WARN)).wrap());
             });
         } else {
-            // The recorded one once the encoder runs, even with no platform
-            // on, and the layouts in use.
-            let used = check["layouts"].as_array();
             let running = matches!(
                 st.encoder["state"].as_str(),
                 Some("preview" | "live" | "starting")
             );
-            let drawn: Vec<String> = st.encoder["layouts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|l| &l["name"])
-                .filter(|n| *n == RECORDED || used.is_some_and(|u| u.contains(n)))
-                .chain(used.into_iter().flatten())
-                .filter_map(|n| n.as_str().map(String::from))
-                .fold(vec![], |mut v, n| {
-                    if !v.contains(&n) {
-                        v.push(n);
-                    }
-                    v
-                });
-            for name in &drawn {
-                let name = name.as_str();
-                let layout = platforms::with(ctx, |p, _| p.layout(name).cloned())
-                    .unwrap_or_else(|| json!({"name": name}));
+            for (name, layout) in drawn {
+                let layout =
+                    layout.unwrap_or_else(|| json!({"name": name, "width": 1920, "height": 1080}));
                 let picture = st.encoder["layouts"]
                     .as_array()
                     .into_iter()
@@ -632,7 +637,7 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             };
             // A stream on its way has read them: nothing here changes it.
             ui.add_enabled_ui(!s.going_live, |ui| {
-                if !st.sources.is_object() {
+                if !st.sources.is_object() || !sized {
                     return;
                 }
                 for (word, key, choices) in [
@@ -701,7 +706,8 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             }
             // Nothing else has macOS ask: Studio asks only when told to.
             for (k, word) in [("camera", "camera"), ("mic", "microphone")] {
-                if check["permissions"][k] == "not_asked"
+                if sized
+                    && check["permissions"][k] == "not_asked"
                     && ui.button(format!("Ask for the {word}")).clicked()
                 {
                     sb.send("permission_ask", json!({"what": k}), "asked");
@@ -786,11 +792,13 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
         && st.calling != Some(Call::Stop)
         && st.choosing == 0
         && st.checking == 0
+        && st.check_error.is_none()
         && platforms::with(ctx, |p, _| p.pending == 0 && st.asked == Some(p.changes));
     let ready = !s.going_live && settled && !problems && (!new || !folder.is_empty());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-            let word = match on.len() {
+            // One with no key is sent nothing.
+            let word = match on.iter().filter(|p| p["key"] == true).count() {
                 0 => "● Go live".to_string(),
                 n => format!("● Go live on {}", platforms_n(n)),
             };
@@ -808,7 +816,20 @@ fn studio(s: &mut State, b: &Backend, ui: &mut Ui, ctx: &Context, folder: &str) 
             }
             let why =
                 (problems && !check.is_null()).then_some("Fix what's marked ✕ above to go live.");
-            for line in [s.start_error.as_deref(), why].into_iter().flatten() {
+            let unchecked = st.check_error.as_ref().map(|e| format!("Can't check: {e}"));
+            let unlisted = platforms::with(ctx, |p, _| p.error().map(String::from))
+                .map(|e| format!("Can't list the platforms and layouts: {e}"));
+            if (unchecked.is_some() || unlisted.is_some()) && ui.button("Check again").clicked() {
+                st.asked = None;
+                platforms::with(ctx, |p, b| p.load(b));
+            }
+            let lines = [
+                s.start_error.as_deref(),
+                unchecked.as_deref(),
+                unlisted.as_deref(),
+                why,
+            ];
+            for line in lines.into_iter().flatten() {
                 ui.add(Label::new(line).wrap());
             }
         });

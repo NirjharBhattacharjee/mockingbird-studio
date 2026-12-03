@@ -529,7 +529,10 @@ and video messages, and the acknowledgements a server expects.
   key from the Keychain, and keeps the key in memory only. A platform that
   isn't there, is off, has no key or uses a layout that isn't drawn is a
   `failed` output that says why. A key refused on the very first try is
-  `failed` too, and isn't tried again. After any other try, or in an
+  `failed` too, and isn't tried again until `platform_key_set` sets its
+  key: the `key` command, `{"platform": "youtube"}`, has a live encoder read
+  that failed platform's URL and key again. It brings back only an output
+  the `record` command named, whose platform is still on. After any other try, or in an
   encoder started again mid-stream (`"restarted": true`), a refusal is a
   drop like any other: the server may still hold the session before. Each output's status line also has `dropped_frames`, and
   `dropped` is their share of the video frames it was given. Frames before
@@ -570,7 +573,9 @@ accounts decide what's true for them ([E-S3](#risks-to-measure)).
 | X | [Media Studio Producer](https://help.x.com/en/using-x/how-to-use-live-producer), or the newer Live Studio, gives an RTMPS URL and a key. Guides say it needs a paid Premium subscription, and that the broadcast has to be started in Producer after the encoder connects. | Horizontal | None |
 
 So a platform is a name, a URL, a layout and a key, and the app treats all
-four the same way. The presets only fill in the URL and the layout.
+four the same way. The presets fill in the name and the layout, and say
+where the platform shows its URL and key. They fill in no URL: none of the
+four publishes one, and a wrong one would be sent the key.
 
 ### Bandwidth
 
@@ -730,7 +735,7 @@ arguments can change in the task that builds each one.
 | `platforms` | | Lists the platforms: name, URL, layout, on or off, whether there's a key and when it was set. Never the key. |
 | `platform_set` | name, url?, layout?, on?, chat? | Adds or changes a platform. Refuses a URL that isn't `rtmps://`. |
 | `platform_remove` | name | Removes it and deletes its key. |
-| `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. The CLI reads the key from stdin. |
+| `platform_key_set` | name, key | Puts the key in the Keychain and says only that it's there. A live stream's failed output is tried again. The CLI reads the key from stdin. |
 | `layouts` | | The built-in layouts and the ones in `config.toml`. |
 | `sources` | screen?, camera?, mic?, system_sound? | Lists the displays, the apps that have windows, the cameras and the microphones this Mac has, and which are chosen, or chooses the ones given. App names only, never window titles. |
 | `go_live_check` | project? | Everything Set up shows: sources and permissions, the platforms that are on and their keys, the layouts in use, upload needed against the line, free disk. `problems` stop a stream. `warnings` don't. A platform with no key is a warning: the others go live, and with no key for any of them `stream_start` is refused. |

@@ -1229,7 +1229,8 @@ before the start or after the end.
 **M10-3 The window, live for real, and the how-to.** Set up's Go live
 button counts the platforms and starts the stream. Adding a platform
 offers presets (YouTube, Instagram, TikTok, X, another) that fill in the
-URL and the layout and say where that platform shows its key. The health
+name and the layout and say where that platform shows its URL and key. No
+preset fills in a URL, since no platform publishes one for everyone. The health
 line follows the real status. A key pasted while live makes a failed
 output try again. `docs/STREAMING.md`, for the user: choosing Studio as
 the encoder, the permissions, each platform's URL and key, bitrate and
@@ -1237,7 +1238,7 @@ upload speed, and what viewers can't see. It's bundled like `docs/OBS.md`
 and opened from a "How?" link. The README is brought up to date.
 Done when: tests against the ingest cover Go live on two platforms with
 both shown live, one ingest stopped and shown reconnecting then live, and
-a preset adding a platform with its URL. The pull request has snapshots
+a preset adding a platform with a pasted URL. The pull request has snapshots
 and a run of `docs/STREAMING.md`'s steps against a local server. The
 owner's hand checks are listed: 10 minutes to a private YouTube broadcast,
 then one stream to each platform E-S3 found.

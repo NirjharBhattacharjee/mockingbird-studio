@@ -141,7 +141,7 @@ a stream is live or ended. Reachable later from Settings.
   footer say it too.
 - "How?" opens `docs/OBS.md` as a file on this Mac: the copy in the app's
   Resources, or the repo's when the app runs from a checkout. It opens no
-  web address.
+  web address. The one under the platform rows opens `docs/STREAMING.md`.
 - The agent row shows the exact command to add the MCP server. It's text
   plus a Copy button. The app doesn't edit the agent's config.
 
