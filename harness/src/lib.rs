@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod checks;
 pub mod mix;
+pub mod picture;
 pub mod sound;
 pub mod story;
 pub mod video;

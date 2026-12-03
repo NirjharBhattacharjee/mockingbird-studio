@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::checks::{LIMITS, Meter, Mockingbird, Outcome};
+use crate::checks::{LIMITS, Meter, Mockingbird, Outcome, Planned};
 use crate::sound::{Effect, SoundMap, Voice, name};
 use crate::story::Brief;
 use crate::video::{Error, MIX, Result, State, Video};
@@ -224,6 +224,12 @@ pub fn make(
     // 11 MB a minute; stream it if mixes get long.
     let bytes = fs::read(&wav).map_err(|e| failed(format!("can't read {}: {e}", wav.display())))?;
 
+    // Music dropped everywhere (each stretch under a second) isn't measured
+    // against the voice.
+    let planned = Planned {
+        music: !music.is_empty(),
+        ..map.planned()
+    };
     let times = Times {
         length: map.length,
         voice,
@@ -236,7 +242,7 @@ pub fn make(
     video.write(TIMES, &json)?;
     video.write(MIX, &bytes)?;
 
-    let results = video.check_mix(meter, &map.planned(), &LIMITS)?;
+    let results = video.check_mix(meter, &planned, &LIMITS)?;
     let failed: Vec<String> = results.iter().filter(|o| !o.passed()).map(said).collect();
     if !failed.is_empty() {
         return Err(Error(format!(

@@ -384,6 +384,12 @@ impl SoundMap {
         }
         for h in &self.hits {
             moment("a hit", h.at)?;
+            if h.at > length - EPS {
+                return Err(format!(
+                    "a hit at {} s leaves no time for a shot before the video ends at {length} s",
+                    h.at
+                ));
+            }
             text("a hit's picture", &h.what)?;
         }
         for d in &self.decisions {
@@ -725,6 +731,11 @@ pub(crate) mod tests {
                 with(&["hits", "0", "at"], json!(30.0)),
                 "a hit at 30 s isn't within the video's 23 s",
             ),
+            (
+                "hit at the end",
+                with(&["hits", "0", "at"], json!(23.0)),
+                "a hit at 23 s leaves no time for a shot",
+            ),
             ("frames", framed.to_string(), "unknown field `frames`"),
             (
                 "heard",
@@ -768,8 +779,6 @@ pub(crate) mod tests {
         // A cut where two pieces are joined with no breath.
         let mut edge = map();
         edge["voice"][0]["at"] = json!(0.0);
-        edge["voice"][2]["breath"] = json!(0.0);
-        edge["length"] = json!(21.4);
         edge["voice"][1]["at"] = json!(4.0);
         edge["voice"][0]["breath"] = json!(0.0);
         edge["voice"][1]["breath"] = json!(0.0);
