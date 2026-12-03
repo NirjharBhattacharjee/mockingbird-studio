@@ -454,6 +454,18 @@ fn a_poll_planned_on_the_cli_runs_over_mcp() {
     ok(&home, &["stream-start", "--project", &d]);
 
     let obs = no_obs(&home);
+    let both = [
+        "poll-start",
+        "--id",
+        "1",
+        "--question",
+        "Q",
+        "--options",
+        "a",
+        "b",
+    ];
+    let e = err(&home, &both);
+    assert!(e.contains("not both"), "{e}");
     let mut c = Client::start_env(&home, &[("MOCKINGBIRD_STUDIO_OBS", obs.to_str().unwrap())]);
     let (v, _) = c.call("poll_start", json!({"id": 1}));
     let opened = v["poll"]["opened"].as_str().unwrap().to_string();
@@ -502,6 +514,13 @@ fn a_poll_planned_on_the_cli_runs_over_mcp() {
     );
     assert_eq!(v["poll"]["id"], 2);
     ok(&home, &["poll-end"]);
+    // One left open is closed and counted by the stream's end.
+    ok(
+        &home,
+        &["poll-start", "--question", "Last?", "--options", "y", "n"],
+    );
     let rec = recording(&home);
     ok(&home, &["stream-end", "--project", &d, "--recording", &rec]);
+    let toml = fs::read_to_string(Path::new(&d).join("project.toml")).unwrap();
+    assert_eq!(toml.matches("closed = ").count(), 3, "{toml}");
 }

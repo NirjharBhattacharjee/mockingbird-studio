@@ -239,7 +239,7 @@ fn a_layout_entry_changes_a_built_in_and_adds_one() {
         (l[1]["kbps"].clone(), l[1]["height"].clone()),
         (json!(3000), json!(1920))
     );
-    assert_eq!(l[1]["source"].as_array().unwrap().len(), 3);
+    assert_eq!(l[1]["source"].as_array().unwrap().len(), 4);
     assert_eq!(l[2]["name"], "square");
     assert_eq!(l[2]["fps"], 30.0);
     run(

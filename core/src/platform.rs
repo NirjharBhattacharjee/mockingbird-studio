@@ -119,6 +119,7 @@ fn builtins() -> Vec<Layout> {
                     ..src("screen", 0, 0, 1080, 608)
                 },
                 src("camera", 0, 608, 1080, 1312),
+                src("poll", 32, 640, 1016, 300),
                 src("chat", 32, 1440, 1016, 400),
             ],
         },

@@ -58,6 +58,15 @@ impl Message {
     }
 }
 
+/// Whether `text` is only a vote in a poll with `options` options: such a
+/// message is counted, not popped up, while the poll is open. None open,
+/// `options` is 0 and nothing is a vote.
+pub fn is_vote(text: &str, options: usize) -> bool {
+    // As core's count reads a vote: not "+1" or "01".
+    matches!(text.trim(), "1" | "2" | "3" | "4")
+        && text.trim().parse::<usize>().is_ok_and(|n| n <= options)
+}
+
 /// `text` as it's drawn: on one line before wrapping, cut at 200
 /// characters as they're seen (grapheme clusters), and without the
 /// direction overrides and isolates, so it's drawn in the order the hide
@@ -231,11 +240,14 @@ impl Drawer {
     /// For the stream in `folder`. Messages already in its `chat.jsonl`
     /// stay down: an encoder started again mid-stream doesn't show them
     /// twice. `settings` is asked once a second; while it has none, the
-    /// last it gave hold, and with none yet nothing is shown.
+    /// last it gave hold, and with none yet nothing is shown. `voting` is
+    /// the open poll's number of options, 0 with none: a message that's
+    /// only a vote in it doesn't pop up.
     pub fn start(
         folder: &Path,
         layouts: &[Layout],
         mut settings: impl FnMut() -> Option<Settings> + Send + 'static,
+        voting: impl Fn() -> usize + Send + 'static,
     ) -> Drawer {
         let (picks, picked) = mpsc::channel::<Option<String>>();
         let (out, drawn) = mpsc::channel::<Drawn>();
@@ -268,8 +280,11 @@ impl Drawer {
                 let lines = new_lines(&file, &mut at);
                 let Some(s) = &now_set else { continue };
                 let now = start.elapsed().as_secs_f64();
+                let options = voting();
                 for m in lines.iter().filter_map(Message::of) {
-                    popups.arrived(m, now, s);
+                    if !is_vote(&m.text, options) {
+                        popups.arrived(m, now, s);
+                    }
                 }
                 let shown = popups.shown(now, s);
                 if shown != up {
@@ -442,6 +457,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_vote_is_a_vote_only_while_a_poll_takes_it() {
+        assert!(is_vote(" 2 ", 3));
+        assert!(!is_vote("2", 0), "no poll open");
+        assert!(!is_vote("4", 3), "out of range");
+        for not in ["+1", "01", "2!", "2 please", ""] {
+            assert!(!is_vote(not, 4), "{not:?}");
+        }
+    }
+
+    #[test]
     fn text_is_cut_at_200_characters() {
         let long = cut(&"ক".repeat(250));
         assert_eq!(long.chars().count(), 200);
@@ -505,7 +530,7 @@ mod tests {
         std::fs::write(&path, old).unwrap();
         let layouts = studio_core::platform::layouts_of(&Default::default()).unwrap();
         let set = || Some(settings("all", &[]));
-        let d = Drawer::start(&dir, &layouts, set);
+        let d = Drawer::start(&dir, &layouts, set, || 0);
         let next = |why: &str| {
             let from = Instant::now();
             loop {

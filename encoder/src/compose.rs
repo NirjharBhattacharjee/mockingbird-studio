@@ -44,9 +44,9 @@ impl Compositor {
 
     /// `layout`'s frame: each source in its rectangle, fitted or filled, in
     /// the list's order, as a recipe: nothing is drawn until it's rendered.
-    /// The camera is left out when there's none. `chat` has a picture of
-    /// the pop-ups at its size for each chat source with any up, by the
-    /// source's place in the list; polls are drawn with M13-2. With
+    /// The camera is left out when there's none. `chat` has a picture at
+    /// its size for each chat source with pop-ups up and each poll source
+    /// with a poll up, by the source's place in the list. With
     /// `fit_screen`, as for a window, the screen is fitted, never cropped.
     pub fn compose(
         &self,
@@ -68,7 +68,7 @@ impl Compositor {
                     Some(c) => (c, s.fit),
                     None => continue,
                 },
-                "chat" => match chat.get(i).and_then(Option::as_deref) {
+                "chat" | "poll" => match chat.get(i).and_then(Option::as_deref) {
                     Some(c) => (c, true),
                     None => continue,
                 },

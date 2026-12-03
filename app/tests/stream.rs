@@ -1105,6 +1105,18 @@ fn snapshots_stream() {
         h.query_by_label_contains("example.com").is_some()
     });
     snap(&mut h, "stream-live-studio");
+    drop(h);
+    // A key set before the poll key came, on its default: only it is off.
+    run(
+        "live_settings",
+        json!({"keys": "{\"1\": \"Control+Alt+P\"}"}),
+    );
+    let mut h = open_at(studio, 2.0);
+    until(&mut h, "the poll key left off", |h| {
+        h.query_by_label_contains("The poll key is off").is_some()
+    });
+    snap(&mut h, "stream-live-keys-off");
+    run("live_settings", json!({"keys": "{\"1\": \"\"}"}));
     fs::remove_file(home().join("live")).unwrap();
 }
 

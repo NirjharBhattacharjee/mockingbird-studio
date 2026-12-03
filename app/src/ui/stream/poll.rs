@@ -8,9 +8,12 @@ use serde_json::{Value, json};
 
 use super::super::backend::Backend;
 use super::super::keys;
-use super::super::settings::chip;
+use super::super::settings::{self, chip};
 use super::super::theme;
 use super::{State, live, now, secs};
+
+/// Said on Plan and Live when OBS is the encoder.
+const OBS: &str = "With OBS, start and end each poll yourself";
 
 /// Core's limit on a poll's options.
 const OPTIONS: usize = 4;
@@ -218,8 +221,18 @@ impl State {
             .filter_map(|p| p["id"].as_u64())
             .collect();
         let p = &mut self.polls;
+        let editing = p.dirty || p.refused.is_some();
+        let gone: Vec<u64> = p
+            .drafts
+            .iter()
+            .filter_map(|d| d.id.filter(|id| opened.contains(id)))
+            .collect();
         p.drafts
             .retain(|d| d.id.is_none_or(|id| !opened.contains(&id)));
+        // One opened elsewhere, such as by the agent, while being typed in.
+        if editing && let Some(id) = gone.first() {
+            p.error = Some(format!("Poll {id} opened, so it can't be changed."));
+        }
         let quiet = !p.dirty && !p.saving && !p.resave && p.refused.is_none();
         if quiet && p.drafts.iter().all(|d| d.id.is_some()) {
             p.drafts = Polls::of(&self.view).drafts;
@@ -353,6 +366,8 @@ pub(super) fn plan(polls: &mut Polls, section: Option<u64>, ui: &mut Ui) -> bool
             }
             if n < OPTIONS && ui.small_button("+ option").clicked() {
                 d.options.push(String::new());
+                // Typed, as far as a refresh goes: the empty field stays.
+                polls.dirty = true;
             }
         });
         if let Some(k) = drop {
@@ -377,6 +392,10 @@ pub(super) fn plan(polls: &mut Polls, section: Option<u64>, ui: &mut Ui) -> bool
 /// Polls planned for any time, which no section holds, and why the last
 /// save was refused.
 pub(super) fn plan_rest(s: &mut State, b: &Backend, ui: &mut Ui) {
+    let obs = settings::with(ui.ctx(), |st, _| st.live["encoder"] != "studio");
+    if obs && !s.polls.drafts.is_empty() {
+        ui.label(RichText::new(OBS).color(theme::DIM));
+    }
     if s.polls.drafts.iter().any(|d| d.section.is_none()) {
         ui.label(RichText::new("Polls at any time").color(theme::DIM));
         if plan(&mut s.polls, None, ui) {
@@ -418,6 +437,10 @@ pub(super) fn panel(s: &mut State, b: &Backend, enc: &Value, ui: &mut Ui) {
     // No polls, no panel: a poll is planned on Plan, or by the agent.
     if polls.is_empty() {
         return;
+    }
+    // Only Studio's encoder opens and closes a poll by itself.
+    if !enc.is_object() {
+        ui.label(RichText::new(OBS).color(theme::DIM));
     }
     let open = polls.iter().find(|p| is_open(p)).cloned();
     let action = s.poll_action(false);
@@ -588,11 +611,16 @@ mod tests {
         assert_eq!(polls[0]["id"], 2);
         assert_eq!(polls[0]["question"], "Tea or coffee?");
 
-        // Opened elsewhere (the agent, over MCP): gone once the view says.
-        s.polls.dirty = false;
+        // Opened elsewhere (the agent, over MCP) while it's typed in: gone
+        // once the view says, and said.
         s.view["polls"][1]["opened"] = json!("2026-12-05T14:30:00Z");
         s.polls_seen();
         assert!(sent(&s).is_empty());
+        assert_eq!(
+            s.polls.error.as_deref(),
+            Some("Poll 2 opened, so it can't be changed.")
+        );
+        s.polls.dirty = false;
         // A poll planned elsewhere shows, with nothing typed.
         s.view["polls"] = json!([poll(3, None)]);
         s.polls_seen();
