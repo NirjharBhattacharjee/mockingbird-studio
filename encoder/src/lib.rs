@@ -12,6 +12,7 @@ mod capture;
 mod compose;
 mod encode;
 mod pipeline;
+mod polls;
 mod popups;
 mod process;
 mod record;

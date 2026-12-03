@@ -62,7 +62,7 @@ pub struct Pipeline {
     compositor: Compositor,
     pub encoders: Vec<Encoder>,
     drawing: Option<Drawing>,
-    /// Per layout and source: the chat pop-ups up, if any.
+    /// Per layout and source: the chat pop-ups or the poll up, if any.
     chat: Vec<Vec<Option<Retained<CIImage>>>>,
 }
 
@@ -94,28 +94,46 @@ impl Pipeline {
         let empty = |l: &Layout| {
             l.source
                 .iter()
-                .map(|s| (s.kind == "chat").then(|| vec![0; (s.w * s.h * 4) as usize]))
+                .map(|s| {
+                    matches!(s.kind.as_str(), "chat" | "poll")
+                        .then(|| vec![0; (s.w * s.h * 4) as usize])
+                })
                 .collect()
         };
-        self.set_chat(self.layouts.iter().map(empty).collect());
+        let all: Drawn = self.layouts.iter().map(empty).collect();
+        self.set_chat(all.clone());
+        self.set_poll(all);
         self.start(0, screen, camera, true)?.wait()?;
         self.set_chat(vec![]);
+        self.set_poll(vec![]);
         self.start(0, screen, camera, true)?.wait()
     }
 
     /// The chat pop-ups on every frame from the next on.
     pub fn set_chat(&mut self, drawn: Drawn) {
-        self.chat = drawn
-            .into_iter()
-            .zip(&self.layouts)
-            .map(|(pictures, l)| {
-                pictures
-                    .into_iter()
-                    .zip(&l.source)
-                    .map(|(rgba, s)| popups::image(rgba?, s.w as usize, s.h as usize))
-                    .collect()
-            })
-            .collect();
+        self.lay_over("chat", drawn);
+    }
+
+    /// The poll on every frame from the next on.
+    pub fn set_poll(&mut self, drawn: Drawn) {
+        self.lay_over("poll", drawn);
+    }
+
+    /// The pictures of the sources of `kind` from `drawn`; the others'
+    /// stay as they are.
+    fn lay_over(&mut self, kind: &str, drawn: Drawn) {
+        let mut drawn = drawn.into_iter();
+        self.chat.resize_with(self.layouts.len(), Vec::new);
+        for (over, l) in self.chat.iter_mut().zip(&self.layouts) {
+            let mut pictures = drawn.next().unwrap_or_default().into_iter();
+            over.resize(l.source.len(), None);
+            for (o, s) in over.iter_mut().zip(&l.source) {
+                let rgba = pictures.next().flatten();
+                if s.kind == kind {
+                    *o = rgba.and_then(|r| popups::image(r, s.w as usize, s.h as usize));
+                }
+            }
+        }
     }
 
     fn start(
@@ -330,6 +348,87 @@ mod tests {
             assert!((lowest - bottom as i64).abs() < 4, "{}: {lowest}", l.name);
             let rgb: Vec<u8> = b.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
             let path = dir.join(format!("chat-{}.jpg", l.name));
+            let (w, h) = (b.width as u32, b.height as u32);
+            image::save_buffer(&path, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+            eprintln!("wrote {}", path.display());
+        }
+    }
+
+    /// A poll shows on both layouts' frames, in the poll rectangle only,
+    /// beside the chat pop-ups; taken down, the pop-ups stay. The frames
+    /// go to `$LAYOUT_PICTURES`, or the temp folder, for the pull request.
+    #[test]
+    #[ignore]
+    fn a_poll_shows_in_both_layouts_poll_rectangles() {
+        let c = config(
+            "[[platform]]\nname = \"tiktok\"\nurl = \"rtmps://a/b\"\nlayout = \"vertical\"\n",
+        );
+        let layouts = platform::in_use(&c).unwrap();
+        let mut p = Pipeline::new(layouts.clone(), false).unwrap();
+        let source = TestSource::new();
+        let up = crate::polls::Up {
+            question: "পরের ভিডিও কোনটা? What next?".into(),
+            options: vec!["Shorts".into(), "Chat replay".into(), "Thumbnails".into()],
+            votes: vec![12, 30, 4],
+            left: Some(42),
+            closed: false,
+        };
+        let msg =
+            popups::Message::of(&serde_json::json!({"id": "a", "author": "rifat", "text": "2 🎉"}))
+                .unwrap();
+        let frame = |p: &mut Pipeline| -> Vec<Picture> {
+            autoreleasepool(|_| {
+                let f = source.frame(0);
+                p.frame(0, &f, Some(&f), true).unwrap();
+            });
+            p.finish().unwrap().unwrap().1
+        };
+        let bare = frame(&mut p);
+        p.set_chat(popups::draw(&[msg], &layouts));
+        p.set_poll(crate::polls::draw(Some(&up), &layouts));
+        let both = frame(&mut p);
+        p.set_poll(vec![]);
+        let chat_only = frame(&mut p);
+        // Changed pixels inside (and outside) a layout's `kind` rectangle.
+        let changed = |l: &Layout, a: &Picture, b: &Picture, kind: &str| {
+            let s = l.source.iter().find(|s| s.kind == kind).unwrap();
+            let k = PREVIEW_WIDTH as f64 / l.width as f64;
+            let (x, y) = (s.x as f64 * k - 1.0, s.y as f64 * k - 1.0);
+            let (r, bottom) = (x + s.w as f64 * k + 2.0, y + s.h as f64 * k + 2.0);
+            let (mut inside, mut outside) = (0, 0);
+            for (i, (p, q)) in a.rgba.chunks(4).zip(b.rgba.chunks(4)).enumerate() {
+                if (0..3).all(|c| p[c].abs_diff(q[c]) < 12) {
+                    continue;
+                }
+                let (px, py) = ((i % a.width) as f64, (i / a.width) as f64);
+                match px >= x && px <= r && py >= y && py <= bottom {
+                    true => inside += 1,
+                    false => outside += 1,
+                }
+            }
+            (inside, outside)
+        };
+        let dir = std::env::var("LAYOUT_PICTURES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        for (i, l) in layouts.iter().enumerate() {
+            let (poll, _) = changed(l, &chat_only[i], &both[i], "poll");
+            assert!(poll > 2000, "{}: {poll} pixels of the poll", l.name);
+            let (_, off_poll) = changed(l, &chat_only[i], &both[i], "poll");
+            assert_eq!(
+                off_poll, 0,
+                "{}: the poll drew outside its rectangle",
+                l.name
+            );
+            let (chat, off_chat) = changed(l, &bare[i], &chat_only[i], "chat");
+            assert!(
+                chat > 500 && off_chat == 0,
+                "{}: {chat}, {off_chat}",
+                l.name
+            );
+            let b = &both[i];
+            let rgb: Vec<u8> = b.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let path = dir.join(format!("poll-frame-{}.jpg", l.name));
             let (w, h) = (b.width as u32, b.height as u32);
             image::save_buffer(&path, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
             eprintln!("wrote {}", path.display());

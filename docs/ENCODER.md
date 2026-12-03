@@ -413,7 +413,7 @@ sources with a rectangle each. Two are built in and `[[layout]]` in
 | Layout | Canvas | Built-in arrangement | Bitrate |
 |---|---|---|---|
 | `horizontal` | 1920×1080, 30 fps | The screen fills the canvas. The camera is inset bottom right. Chat pops up bottom left, a poll top right. | 6,000 kbps |
-| `vertical` | 1080×1920, 30 fps | The screen is fitted across the top. The camera fills the rest. Chat pops up over the camera's lower part. | 4,500 kbps |
+| `vertical` | 1080×1920, 30 fps | The screen is fitted across the top. The camera fills the rest. A poll sits over the camera's top, chat pops up over its lower part. | 4,500 kbps |
 
 YouTube's [encoder settings page](https://support.google.com/youtube/answer/2853702)
 gives 5 Mbps as the least for 1080p at 30 frames a second in H.264, a

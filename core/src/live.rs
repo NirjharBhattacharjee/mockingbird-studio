@@ -344,7 +344,7 @@ fn current(starts: &[Option<i64>], done: &[Option<i64>], clock: i64) -> Option<(
 
 /// `stream_status`'s `section`, in ENCODER.md's shape. Null once every
 /// section is ticked.
-fn section(plan: &[PlanItem], live: &Live, now: Timestamp) -> Value {
+pub(crate) fn section(plan: &[PlanItem], live: &Live, now: Timestamp) -> Value {
     // A tick made before going live counts as the stream's first second.
     let secs = |t: Timestamp| (t - live.started).as_secs().max(0);
     let done: Vec<_> = plan.iter().map(|i| i.done.map(secs)).collect();
@@ -456,6 +456,7 @@ pub(crate) fn plan_set(a: &Args, _: Via) -> Result<Value> {
                 rest: kept.map(|o| o.rest.clone()).unwrap_or_default(),
             });
         }
+        crate::poll::unplan(p, &plan)?;
         put_list(p, "plan", &plan)
     })?;
     view_of(&dir)
@@ -1118,6 +1119,10 @@ fn finish(dir: &Path, recording: Option<String>) -> Result<Value> {
             live.recording.clone_from(&recording);
             live.state = LiveState::Ended;
             live.ended = Some(Timestamp::now());
+            // The stream ends all the same on polls that can't be read.
+            if let Err(e) = crate::poll::settle(p, dir, Timestamp::now()) {
+                eprintln!("the polls weren't closed and counted: {e}");
+            }
             put(p, "live", &live)
         })?;
         if ours {

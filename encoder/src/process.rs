@@ -12,7 +12,8 @@
 //! connection (core's output.rs), and YouTube's chat is read while the
 //! output that reads it is connected. While live, the `key` command
 //! (`{"platform": …}`) has that platform's output try again, if it failed
-//! or is reconnecting.
+//! or is reconnecting. While live, the stream's polls are counted and
+//! drawn (polls.rs); the `poll` command has it look at them at once.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -36,6 +37,7 @@ use crate::Source;
 use crate::camera::Camera;
 use crate::encode::FPS;
 use crate::pipeline::{PREVIEW_WIDTH, Picture, Pipeline};
+use crate::polls::Polls;
 use crate::popups::Drawer;
 use crate::record::Recording;
 use crate::send;
@@ -282,6 +284,8 @@ fn serve() -> Result<bool, String> {
     let mut chat: Option<Chat> = None;
     // Its messages as pop-ups on the frames.
     let mut popups: Option<Drawer> = None;
+    // Its polls, counted from that chat and drawn.
+    let mut polls: Option<Polls> = None;
     // The outputs while live; the clock's seconds when it went live, which
     // their times count from; the sound's configuration; and which
     // layouts' outputs have been given their head.
@@ -383,6 +387,9 @@ fn serve() -> Result<bool, String> {
                     if let Some(drawn) = popups.as_ref().and_then(Drawer::latest) {
                         pipeline.set_chat(drawn);
                     }
+                    if let Some(drawn) = polls.as_ref().and_then(Polls::latest) {
+                        pipeline.set_poll(drawn);
+                    }
                     let cam = camera
                         .as_ref()
                         .and_then(Camera::latest)
@@ -467,6 +474,7 @@ fn serve() -> Result<bool, String> {
                         }
                         // It reads while YouTube's output is connected.
                         chat = Some(Chat::start(folder.as_ref(), &body["chat"]));
+                        polls = Some(Polls::start(folder.as_ref(), &layouts));
                         let names: Vec<String> = body["platforms"]
                             .as_array()
                             .into_iter()
@@ -509,6 +517,10 @@ fn serve() -> Result<bool, String> {
                     "chat_show" => match &popups {
                         Some(p) => p.pick(body["id"].as_str().map(String::from)),
                         None => eprintln!("encoder: not live, so no chat message is shown"),
+                    },
+                    "poll" => match &polls {
+                        Some(p) => p.wake(),
+                        None => eprintln!("encoder: not live, so there's no poll"),
                     },
                     "stop" => stop = true,
                     other => eprintln!("encoder: no command {other:?}, left alone"),
@@ -615,6 +627,7 @@ fn serve() -> Result<bool, String> {
                 c.sending(outputs.iter().any(Output::chat_live));
             }
             s["chat"] = chat.as_ref().map_or(Value::Null, Chat::view);
+            s["poll"] = polls.as_ref().map_or(Value::Null, Polls::view);
             s["outputs"] = outputs.iter().map(Output::view).collect();
             s["record_only"] = record_only.clone();
             if let Err(e) = encoder::write_status(s) {
