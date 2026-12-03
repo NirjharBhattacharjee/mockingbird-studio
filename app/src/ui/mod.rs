@@ -7,6 +7,7 @@ pub mod theme;
 
 mod activity;
 pub mod card;
+mod home;
 mod ideas;
 mod make;
 mod platforms;
@@ -37,6 +38,7 @@ const TOAST: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
+    Home,
     Stream,
     Clips,
     NewVideo,
@@ -48,13 +50,15 @@ pub enum Page {
 
 /// The sidebar's entries: the page, its icon and its name. The button's
 /// label is `"{icon}  {name}"`, followed by the count when there is one.
-pub const PAGES: [(Page, &str, &str); 7] = [
-    (Page::Stream, "⏺", "Stream"),
-    (Page::Clips, "▣", "Clips"),
+/// The first five are the videos' pages, the two after them Streaming's.
+pub const PAGES: [(Page, &str, &str); 8] = [
+    (Page::Home, "🏠", "Home"),
     (Page::NewVideo, "+", "New video"),
     (Page::Videos, "▶", "Videos"),
     (Page::Ideas, "💡", "Ideas"),
     (Page::Activity, "≡", "Activity"),
+    (Page::Stream, "⏺", "Stream"),
+    (Page::Clips, "▣", "Clips"),
     (Page::Settings, "⚙", "Settings"),
 ];
 
@@ -88,7 +92,7 @@ pub struct App {
 impl App {
     pub fn new(ctx: &Context, dispatch: Dispatch) -> Self {
         Self {
-            page: Page::Stream,
+            page: Page::Home,
             backend: Backend::new(ctx.clone(), dispatch),
             clips: 0,
             running: 0,
@@ -113,6 +117,11 @@ impl App {
         for reply in self.backend.replies() {
             self.take(reply);
         }
+        // The clip keys need the settings Welcome reads, even when the
+        // window opens on Home.
+        if self.last_poll.is_none() {
+            welcome::shown(ctx);
+        }
         let errors = std::mem::take(&mut backend::pages(ctx).lock().unwrap().errors);
         errors.into_iter().for_each(|e| self.toast(e));
         self.poll(ctx);
@@ -127,6 +136,7 @@ impl App {
             .frame(Frame::new().fill(theme::APP).inner_margin(theme::GAP))
             .show(ctx, |ui| {
                 let go = match self.page {
+                    Page::Home => home::show(ui),
                     Page::Stream if welcome::shown(ctx) => welcome::show(ui, self.open_file),
                     Page::Stream => stream::show(ui),
                     Page::Clips => {
@@ -259,11 +269,12 @@ impl App {
                     }
                     ui.add_space(8.0);
                 }
-                for &(page, _, _) in &PAGES[..2] {
+                for &(page, _, _) in &PAGES[..5] {
                     self.entry(ui, page);
                 }
-                ui.separator();
-                for &(page, _, _) in &PAGES[2..6] {
+                ui.add_space(12.0);
+                ui.label(RichText::new("Streaming").color(theme::DIM).small());
+                for &(page, _, _) in &PAGES[5..7] {
                     self.entry(ui, page);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

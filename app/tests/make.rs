@@ -287,7 +287,7 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     };
     assert_eq!(
         ok(&home, &["make-notes", "--id", "a1"]),
-        json!({"notes": [], "fixes": []})
+        json!({"id": "a1", "notes": [], "fixes": []})
     );
     let e = add("b2", &["--about", "sound", "--at", "3"]).unwrap_err();
     assert!(e.contains("wait until it's ready"), "{e}");
@@ -369,7 +369,10 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     // Kept in Studio's own home, outside the video's folder the agent writes.
     let saved: Value =
         serde_json::from_slice(&fs::read(home.join("notes").join("a1.json")).unwrap()).unwrap();
-    assert_eq!(saved, v);
+    assert_eq!(
+        (&saved["notes"], &saved["fixes"]),
+        (&v["notes"], &v["fixes"])
+    );
     assert!(
         !home
             .join("videos/a1")
@@ -377,4 +380,57 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
             .unwrap()
             .any(|e| { e.unwrap().file_name() != "log.jsonl" })
     );
+}
+
+#[test]
+fn make_list_is_every_make_newest_first_with_a_picture() {
+    let home = home("list");
+    assert_eq!(ok(&home, &["make-list"]), json!({"videos": []}));
+    made(&home, "a1", "ready");
+    made(&home, "b2", "making");
+    // b2 was asked for later, and its try has drawn a picture. Its job
+    // isn't running, so no runner starts.
+    let toml = home.join("jobs/b2/job.toml");
+    let job = fs::read_to_string(&toml)
+        .unwrap()
+        .replace("10:00:00Z", "11:00:00Z")
+        .replace("\"done\"", "\"cancelled\"");
+    fs::write(
+        &toml,
+        format!("{job}args = '{{\"brief\":{{\"line\":\"A tip\"}}}}'\n"),
+    )
+    .unwrap();
+    let shots = home.join("videos/b2/attempts/1/shots");
+    fs::create_dir_all(&shots).unwrap();
+    fs::write(shots.join("f1.png"), "").unwrap();
+
+    let list = ok(&home, &["make-list"])["videos"].clone();
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["b2", "a1"]);
+    let (b2, a1) = (&list[0], &list[1]);
+    assert_eq!(
+        (&b2["line"], &b2["job"], &b2["state"], &b2["video"]),
+        (
+            &json!("A tip"),
+            &json!("cancelled"),
+            &json!("making"),
+            &json!(null)
+        )
+    );
+    assert_eq!(b2["picture"], json!(shots.join("f1.png")));
+    assert_eq!(a1["state"], "ready");
+    assert_eq!(
+        a1["video"],
+        json!(home.join("videos/a1/attempts/1/video.mp4"))
+    );
+    assert_eq!(a1["picture"], json!(null));
+    // The same over MCP.
+    let mut c = Client::start(&home);
+    let (v, _) = c.call("make_list", json!({}));
+    assert_eq!(v["videos"], list);
 }

@@ -15,8 +15,8 @@ use block2::RcBlock;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use image::RgbaImage;
-use mockingbird_studio::ui::App;
 use mockingbird_studio::ui::backend::Dispatch;
+use mockingbird_studio::ui::{App, Page};
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
@@ -67,6 +67,7 @@ fn card_shown(dispatch: Dispatch) -> bool {
             cc.egui_ctx.set_embed_viewports(true);
             App::new(&cc.egui_ctx, dispatch)
         });
+    h.state_mut().page = Page::Stream;
     // Replies come back on other threads: a few frames for the poll, the
     // live stream's own status and the settings.
     for _ in 0..50 {

@@ -241,6 +241,46 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
     }))
 }
 
+/// The `make_list` operation: every make, newest first: its line, its job's
+/// state, its step, the made video once it's ready, and the first of its
+/// last try's pictures, for a thumbnail.
+// ponytail: reads every make's log on each call; keep a summary per video
+// if Home's list grows into the hundreds.
+pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
+    let mut makes: Vec<_> = jobs::list(None)
+        .into_iter()
+        // Only ids jobs::read would take become a path.
+        .filter(|j| j.kind == KIND && jobs::valid_id(&j.id))
+        .collect();
+    jobs::wake(&makes);
+    makes.reverse();
+    let videos: Vec<Value> = makes
+        .iter()
+        .map(|job| {
+            let folder = video_dir(&job.id);
+            let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
+            let (state, fix, tries) = replay(&entries);
+            let attempt = folder.join(ATTEMPTS).join(tries.to_string());
+            let line = job
+                .args
+                .as_deref()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .and_then(|a| a["brief"]["line"].as_str().map(str::to_string));
+            json!({
+                "id": job.id,
+                "line": line,
+                "created": job.created,
+                "job": job.state,
+                "state": state,
+                "fix": fix,
+                "video": (state == Some(State::Ready)).then(|| attempt.join(VIDEO)),
+                "picture": (tries > 0).then(|| frames(&attempt).into_iter().next()).flatten(),
+            })
+        })
+        .collect();
+    Ok(json!({"videos": videos}))
+}
+
 /// The video's step, what to do when it failed, and its last try.
 fn replay(entries: &[Entry]) -> (Option<State>, Option<String>, u32) {
     let (mut state, mut fix, mut tries) = (None, None, 0);
@@ -297,7 +337,7 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
     };
     let asks = [a.has("text"), a.has("remove"), fix];
     match asks.iter().filter(|x| **x).count() {
-        0 => return Ok(json!(read()?)),
+        0 => return Ok(with_id(json!(read()?), &id)),
         1 => {}
         _ => return Err("one change at a time: text, remove or fix".into()),
     }
@@ -366,8 +406,15 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
             n.notes.push(note);
         }
         store::write_json(&path, &n)?;
-        Ok(json!(n))
+        Ok(with_id(json!(n), &id))
     })
+}
+
+/// `make_notes`'s answer with the video's id, so a reply can't be taken
+/// for another video's.
+fn with_id(mut v: Value, id: &str) -> Value {
+    v["id"] = json!(id);
+    v
 }
 
 /// A new note from `make_notes`'s text, about, at and to.

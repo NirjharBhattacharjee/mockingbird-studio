@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use mockingbird_studio::ui::{App, PAGES, backend, settings};
+use mockingbird_studio::ui::{App, PAGES, Page, backend, settings};
 use serde_json::{Value, json};
 use studio_core::{ops, project::Via};
 
@@ -164,6 +164,7 @@ fn open(dispatch: backend::Dispatch, scale: f32) -> Harness<'static, App> {
         .with_size([1200.0, 900.0])
         .with_pixels_per_point(scale)
         .build_eframe(move |cc| App::new(&cc.egui_ctx, dispatch));
+    h.state_mut().page = Page::Stream;
     until(&mut h, "setup done", |h| {
         settings::with(&h.ctx, |s, _| s.ready())
     });
