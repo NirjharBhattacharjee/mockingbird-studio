@@ -617,10 +617,9 @@ mod tests {
             .map(|c| &c.1)
             .collect();
         assert_eq!(beds.len(), 2);
+        // Compared as a path, so Windows' separators match.
         assert!(
-            beds[0]["script"]
-                .as_str()
-                .unwrap()
+            Path::new(beds[0]["script"].as_str().unwrap())
                 .ends_with("skills/music/generators/lofi.js")
         );
         assert_eq!(
@@ -669,9 +668,7 @@ mod tests {
         );
         assert_eq!(sounds[1]["at"], json!(5.0));
         assert!(
-            sounds[2]["path"]
-                .as_str()
-                .unwrap()
+            Path::new(sounds[2]["path"].as_str().unwrap())
                 .ends_with("skills/motion-graphics/assets/sfx/whoosh.wav")
         );
         assert_eq!(
