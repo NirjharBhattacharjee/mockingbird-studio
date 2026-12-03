@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::checks::{self, Limits, Meter, Outcome, Planned, SOUND_CHECKS};
 use crate::write_atomic;
 
 pub const BRIEF: &str = "brief.json";
@@ -136,6 +137,9 @@ pub enum Event {
         passed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stamp: Option<String>,
+        /// What each measured check found, and its limit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<Outcome>,
     },
     /// What the agent is doing in a step: a tool it called, or a few words
     /// it wrote.
@@ -394,19 +398,51 @@ impl Video {
         })
     }
 
-    /// Logs a measured check of one of the folder's files. A passed check of
-    /// the mix holds only for the mix and sound map it was made on.
+    /// Logs a check of one of the folder's files. The mix passes only
+    /// through [`Video::check_mix`].
     pub fn check(&mut self, what: &str, passed: bool) -> Result<()> {
-        let stamp = if what == MIX && passed {
-            Some(self.mix_stamp()?)
-        } else {
-            None
-        };
+        if what == MIX && passed {
+            return Err(Error(format!(
+                "{MIX} passes only through its measured sound checks. Run them and log their results."
+            )));
+        }
         self.log(Event::Check {
             what: what.into(),
             passed,
-            stamp,
+            stamp: None,
+            results: vec![],
         })
+    }
+
+    /// Measures the mix with `m` against what `plan` maps, logs each sound
+    /// check with its number and limit, and gives them back. The mix passes
+    /// only with every one passed, and that pass holds only for the mix and
+    /// sound map it was measured on.
+    pub fn check_mix(
+        &mut self,
+        m: &mut dyn Meter,
+        plan: &Planned,
+        l: &Limits,
+    ) -> Result<Vec<Outcome>> {
+        // Stamped before measuring: a mix rewritten meanwhile doesn't pass.
+        let stamp = self.mix_stamp()?;
+        let results = checks::sound(m, &self.dir.join(MIX), plan, l);
+        self.log_mix(&results, stamp)?;
+        Ok(results)
+    }
+
+    fn log_mix(&mut self, results: &[Outcome], stamp: String) -> Result<bool> {
+        let every = SOUND_CHECKS
+            .iter()
+            .all(|n| results.iter().any(|o| o.name() == *n));
+        let passed = every && results.iter().all(Outcome::passed);
+        self.log(Event::Check {
+            what: MIX.into(),
+            passed,
+            stamp: passed.then_some(stamp),
+            results: results.to_vec(),
+        })?;
+        Ok(passed)
     }
 
     /// Logs what the agent is doing in a step.
@@ -496,6 +532,7 @@ impl Video {
                 what,
                 passed,
                 stamp,
+                ..
             } if what == MIX => self.mix_passed = stamp.clone().filter(|_| *passed),
             _ => {}
         }
@@ -573,7 +610,18 @@ mod tests {
     }
 
     fn check_mix(v: &mut Video, passed: bool) {
-        v.check(MIX, passed).unwrap();
+        let results: Vec<Outcome> = SOUND_CHECKS
+            .iter()
+            .map(|n| Outcome {
+                name: n.to_string(),
+                passed,
+                measured: Some(0.0),
+                limit: Some(0.0),
+                detail: String::new(),
+            })
+            .collect();
+        let stamp = v.mix_stamp().unwrap();
+        assert_eq!(v.log_mix(&results, stamp).unwrap(), passed);
     }
 
     /// Takes a new video through story and sound to the shots.
@@ -587,6 +635,49 @@ mod tests {
         check_mix(&mut v, true);
         v.go(State::Shots).unwrap();
         v
+    }
+
+    /// B7: a failed or missing sound check blocks the mix pass, the mix
+    /// can't be passed by hand, and the numbers are in the log.
+    #[test]
+    fn only_every_measured_sound_check_passed_passes_the_mix() {
+        let dir = folder("measured");
+        let mut v = Video::create(&dir, b"{}").unwrap();
+        v.go(State::Story).unwrap();
+        v.write(STORY, b"{}").unwrap();
+        v.go(State::Sound).unwrap();
+        v.write(SOUND, b"{}").unwrap();
+        v.write(MIX, b"RIFF").unwrap();
+        let err = v.check(MIX, true).unwrap_err();
+        assert!(err.0.contains("measured sound checks"), "{err}");
+        let pass = |name: &str, passed: bool| Outcome {
+            name: name.into(),
+            passed,
+            measured: Some(-14.2),
+            limit: Some(-14.0),
+            detail: "within 1 LU".into(),
+        };
+        let mut all: Vec<Outcome> = SOUND_CHECKS.iter().map(|n| pass(n, true)).collect();
+        all[1].passed = false;
+        let stamp = v.mix_stamp().unwrap();
+        assert!(!v.log_mix(&all, stamp.clone()).unwrap());
+        // One left out, the rest passed: still not a pass.
+        all.remove(1);
+        assert!(!v.log_mix(&all, stamp.clone()).unwrap());
+        assert!(v.go(State::Shots).is_err());
+        all.insert(1, pass("clipping", true));
+        // Measured on a mix since rewritten: not a pass for the new one.
+        v.write(MIX, b"RIFF2").unwrap();
+        assert!(v.log_mix(&all, stamp).unwrap());
+        assert!(v.go(State::Shots).is_err());
+        let stamp = v.mix_stamp().unwrap();
+        assert!(v.log_mix(&all, stamp).unwrap());
+        // Replayed from the log, numbers and all.
+        let mut v = Video::open(&dir).unwrap();
+        v.go(State::Shots).unwrap();
+        let log = fs::read_to_string(dir.join(LOG)).unwrap();
+        assert!(log.contains("\"measured\":-14.2"), "{log}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
