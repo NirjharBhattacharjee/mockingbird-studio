@@ -4,7 +4,7 @@
 //!
 //! The sound checks come first. They run on `mix.wav` before any frame is
 //! drawn, and a mix passes only when every one of them passes
-//! ([`Video::check_measured`](crate::video::Video::check_measured)). The
+//! ([`Video::check_mix`](crate::video::Video::check_mix)). The
 //! hit check needs the picture, so it runs with the picture checks.
 //!
 //! Measuring goes through [`Meter`]. [`Mockingbird`] is the real one: it runs
@@ -85,16 +85,33 @@ pub const LIMITS: Limits = Limits {
 /// One check's result: whether it passed, what was measured and the limit
 /// it was held to. `detail` says where, such as the time of the worst cut.
 /// `measured` is None when nothing could be measured, or nothing was planned.
+/// Only this crate makes one, so a pass is always measured.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
-    pub name: String,
-    pub passed: bool,
-    pub measured: Option<f64>,
-    pub limit: Option<f64>,
-    pub detail: String,
+    pub(crate) name: String,
+    pub(crate) passed: bool,
+    pub(crate) measured: Option<f64>,
+    pub(crate) limit: Option<f64>,
+    pub(crate) detail: String,
 }
 
 impl Outcome {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn passed(&self) -> bool {
+        self.passed
+    }
+    pub fn measured(&self) -> Option<f64> {
+        self.measured
+    }
+    pub fn limit(&self) -> Option<f64> {
+        self.limit
+    }
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
     fn new(name: &str, passed: bool, measured: f64, limit: f64, detail: String) -> Outcome {
         Outcome {
             name: name.into(),
@@ -134,8 +151,8 @@ pub struct Sound {
     pub lufs: Option<f64>,
     pub true_peak: f64,
     pub sample_peak: f64,
-    /// How far under the voice the sound between phrases sits, in dB; None
-    /// with no speech.
+    /// How far under the voice the sound between phrases sits, in dB:
+    /// infinite with nothing between phrases, None with no speech.
     pub under_voice: Option<f64>,
 }
 
@@ -276,6 +293,17 @@ pub fn sound(m: &mut dyn Meter, mix: &Path, plan: &Planned, l: &Limits) -> Vec<O
         format!("true peak in dBTP; sample peak {} dBFS", whole.sample_peak),
     );
     let voice = match whole.under_voice {
+        // A voice-only mix: nothing sits between phrases to cover it.
+        Some(d) if d.is_infinite() => Outcome {
+            measured: None,
+            ..Outcome::new(
+                "voice over music",
+                true,
+                0.0,
+                l.voice_over_music,
+                "nothing between phrases".into(),
+            )
+        },
         Some(d) => Outcome::new(
             "voice over music",
             d >= l.voice_over_music,
@@ -577,7 +605,7 @@ impl Mockingbird {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("can't start {} mcp: {e}", program.display()))?;
+            .map_err(|e| missing(program, "mockingbird", e))?;
         let (input, output) = (child.stdin.take(), child.stdout.take());
         let mut m = Mockingbird {
             child,
@@ -601,6 +629,8 @@ impl Mockingbird {
             .map_err(|e| format!("mockingbird stopped: {e}"))
     }
 
+    // ponytail: no read timeout; a hung mockingbird hangs the check until the
+    // step's job time limit (B10) stops it. Add one here if checks run alone.
     fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
         let id = self.next;
@@ -650,6 +680,21 @@ impl Drop for Mockingbird {
     }
 }
 
+/// A plain sentence when a program can't be started.
+fn missing(program: &Path, name: &str, e: std::io::Error) -> String {
+    let at = program.display();
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            let how = match name {
+                "ffmpeg" => " (brew install ffmpeg)",
+                _ => "",
+            };
+            format!("{name} isn't installed at {at}. Install it{how}, then run the checks again.")
+        }
+        _ => format!("{name} at {at} didn't start: {e}. Fix that, then run the checks again."),
+    }
+}
+
 fn path_arg(p: &Path) -> Value {
     json!(p.to_string_lossy())
 }
@@ -680,9 +725,12 @@ impl Meter for Mockingbird {
     }
 
     fn blanks(&mut self, path: &Path) -> Result<Vec<Blank>, String> {
+        // file: so a name starting with a protocol or a dash stays a file.
+        let mut input = std::ffi::OsString::from("file:");
+        input.push(path);
         let out = Command::new(&self.ffmpeg)
             .args(["-hide_banner", "-nostats", "-i"])
-            .arg(path)
+            .arg(input)
             .args([
                 "-vf",
                 "blackdetect=d=0.5,freezedetect=d=0.5",
@@ -692,7 +740,7 @@ impl Meter for Mockingbird {
                 "-",
             ])
             .output()
-            .map_err(|e| format!("can't run {}: {e}", self.ffmpeg.display()))?;
+            .map_err(|e| missing(&self.ffmpeg, "ffmpeg", e))?;
         if !out.status.success() {
             return Err(format!("ffmpeg couldn't read {}", path.display()));
         }
@@ -725,11 +773,14 @@ fn parse_sound(text: &str) -> Result<Sound, String> {
         lufs,
         true_peak,
         sample_peak: after(text, "sample peak:").unwrap_or(true_peak),
-        under_voice: text
-            .lines()
-            .find(|l| l.starts_with("between phrases:"))
-            .and_then(|l| after(l, ","))
-            .filter(|_| !text.contains("speech: none")),
+        // With speech, no "between phrases" line or "far under" means
+        // nothing sits between phrases.
+        under_voice: text.contains("% of it").then(|| {
+            text.lines()
+                .find(|l| l.starts_with("between phrases:"))
+                .and_then(|l| after(l, ","))
+                .unwrap_or(f64::INFINITY)
+        }),
     })
 }
 
@@ -1105,6 +1156,20 @@ mod tests {
                 under_voice: Some(35.5),
             }
         );
+        let s = parse_sound("loudness: -16.0 LUFS integrated, range 3.1 LU, true peak -1.5 dBTP\nsample peak: -1.6 dBFS\nspeech: 92% of it, at -18.0 dBFS\nbetween phrases: -inf dBFS, far under the voice (music under speech: aim for 18 to 24)\n").unwrap();
+        assert_eq!(s.under_voice, Some(f64::INFINITY));
+        let mut voice_only = Fake {
+            whole: s,
+            ..Fake::default()
+        };
+        let v = &sound(
+            &mut voice_only,
+            Path::new(MIX),
+            &Planned::default(),
+            &LIMITS,
+        )[2];
+        assert!(v.passed && v.measured.is_none(), "{v:?}");
+        assert_eq!(v.detail, "nothing between phrases");
         let s = parse_sound("loudness: -32.2 LUFS integrated, range 0.0 LU, true peak -28.5 dBTP\nsample peak: -28.5 dBFS\nspeech: none\n").unwrap();
         assert_eq!(s.under_voice, None);
         assert!(parse_sound("no such file").is_err());

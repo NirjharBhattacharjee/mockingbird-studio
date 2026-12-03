@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::checks::{Outcome, SOUND_CHECKS};
+use crate::checks::{self, Limits, Meter, Outcome, Planned, SOUND_CHECKS};
 use crate::write_atomic;
 
 pub const BRIEF: &str = "brief.json";
@@ -399,7 +399,7 @@ impl Video {
     }
 
     /// Logs a check of one of the folder's files. The mix passes only
-    /// through [`Video::check_measured`].
+    /// through [`Video::check_mix`].
     pub fn check(&mut self, what: &str, passed: bool) -> Result<()> {
         if what == MIX && passed {
             return Err(Error(format!(
@@ -414,25 +414,32 @@ impl Video {
         })
     }
 
-    /// Logs measured checks of one of the folder's files, with each one's
-    /// number and limit, and answers whether they all passed. The mix passes
-    /// only with every sound check there and passed; that pass holds only
-    /// for the mix and sound map it was made on.
-    pub fn check_measured(&mut self, what: &str, results: &[Outcome]) -> Result<bool> {
-        let every = what != MIX
-            || SOUND_CHECKS
-                .iter()
-                .all(|n| results.iter().any(|o| o.name == *n));
-        let passed = every && !results.is_empty() && results.iter().all(|o| o.passed);
-        let stamp = if what == MIX && passed {
-            Some(self.mix_stamp()?)
-        } else {
-            None
-        };
+    /// Measures the mix with `m` against what `plan` maps, logs each sound
+    /// check with its number and limit, and gives them back. The mix passes
+    /// only with every one passed, and that pass holds only for the mix and
+    /// sound map it was measured on.
+    pub fn check_mix(
+        &mut self,
+        m: &mut dyn Meter,
+        plan: &Planned,
+        l: &Limits,
+    ) -> Result<Vec<Outcome>> {
+        // Stamped before measuring: a mix rewritten meanwhile doesn't pass.
+        let stamp = self.mix_stamp()?;
+        let results = checks::sound(m, &self.dir.join(MIX), plan, l);
+        self.log_mix(&results, stamp)?;
+        Ok(results)
+    }
+
+    fn log_mix(&mut self, results: &[Outcome], stamp: String) -> Result<bool> {
+        let every = SOUND_CHECKS
+            .iter()
+            .all(|n| results.iter().any(|o| o.name() == *n));
+        let passed = every && results.iter().all(Outcome::passed);
         self.log(Event::Check {
-            what: what.into(),
+            what: MIX.into(),
             passed,
-            stamp,
+            stamp: passed.then_some(stamp),
             results: results.to_vec(),
         })?;
         Ok(passed)
@@ -613,7 +620,8 @@ mod tests {
                 detail: String::new(),
             })
             .collect();
-        assert_eq!(v.check_measured(MIX, &results).unwrap(), passed);
+        let stamp = v.mix_stamp().unwrap();
+        assert_eq!(v.log_mix(&results, stamp).unwrap(), passed);
     }
 
     /// Takes a new video through story and sound to the shots.
@@ -651,13 +659,19 @@ mod tests {
         };
         let mut all: Vec<Outcome> = SOUND_CHECKS.iter().map(|n| pass(n, true)).collect();
         all[1].passed = false;
-        assert!(!v.check_measured(MIX, &all).unwrap());
+        let stamp = v.mix_stamp().unwrap();
+        assert!(!v.log_mix(&all, stamp.clone()).unwrap());
         // One left out, the rest passed: still not a pass.
         all.remove(1);
-        assert!(!v.check_measured(MIX, &all).unwrap());
+        assert!(!v.log_mix(&all, stamp.clone()).unwrap());
         assert!(v.go(State::Shots).is_err());
         all.insert(1, pass("clipping", true));
-        assert!(v.check_measured(MIX, &all).unwrap());
+        // Measured on a mix since rewritten: not a pass for the new one.
+        v.write(MIX, b"RIFF2").unwrap();
+        assert!(v.log_mix(&all, stamp).unwrap());
+        assert!(v.go(State::Shots).is_err());
+        let stamp = v.mix_stamp().unwrap();
+        assert!(v.log_mix(&all, stamp).unwrap());
         // Replayed from the log, numbers and all.
         let mut v = Video::open(&dir).unwrap();
         v.go(State::Shots).unwrap();
