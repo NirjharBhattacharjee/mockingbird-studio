@@ -221,15 +221,56 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
     let made = (state == Some(State::Ready))
         .then(|| folder.join(ATTEMPTS).join(tries.to_string()).join(VIDEO));
     let recent: Vec<_> = entries.iter().rev().take(10).rev().collect();
+    let frames = if tries == 0 {
+        vec![]
+    } else {
+        frames(&folder.join(ATTEMPTS).join(tries.to_string()))
+    };
     Ok(json!({
         "job": job,
         "folder": folder,
         "state": state,
         "fix": fix,
+        "tries": tries,
+        "frames": frames,
         "video": made,
         "recent": recent,
         "log": jobs::log_tail(&id),
     }))
+}
+
+/// The most pictures [`frames`] gives.
+const FRAMES: usize = 12;
+
+/// The pictures in a try's folder and the folders under it, oldest first,
+/// the last [`FRAMES`] of them: what the making step has drawn so far.
+fn frames(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u8, found: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+        let Ok(list) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in list.flatten() {
+            let (path, Ok(meta)) = (e.path(), e.metadata()) else {
+                continue;
+            };
+            let picture = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| ["png", "jpg", "jpeg"].contains(&x.to_ascii_lowercase().as_str()));
+            if meta.is_dir() && depth > 0 {
+                walk(&path, depth - 1, found);
+            } else if meta.is_file() && picture {
+                found.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), path));
+            }
+        }
+    }
+    let mut found = vec![];
+    // ponytail: three folders deep is where mockingbird's frames land; walk
+    // further if a tool nests them deeper.
+    walk(dir, 3, &mut found);
+    found.sort();
+    let skip = found.len().saturating_sub(FRAMES);
+    found.into_iter().skip(skip).map(|(_, p)| p).collect()
 }
 
 /// The `look_setting` operation. Over MCP, switching it on is the user's
@@ -373,6 +414,35 @@ mod tests {
         for bad in ["", "wide", "16x9", "0:1", "1000:1"] {
             assert!(size(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn frames_are_a_tries_pictures_oldest_first_at_most_twelve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("shots/1")).unwrap();
+        assert!(frames(dir).is_empty());
+        assert!(frames(&dir.join("none")).is_empty());
+        std::fs::write(dir.join("plan.json"), "{}").unwrap();
+        for i in 0..14 {
+            let name = if i % 2 == 0 {
+                format!("shots/1/f{i:02}.png")
+            } else {
+                format!("f{i:02}.JPG")
+            };
+            std::fs::write(dir.join(&name), "").unwrap();
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000 + i);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(&name))
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+        let got = frames(dir);
+        assert_eq!(got.len(), FRAMES);
+        assert_eq!(got[0], dir.join("shots/1/f02.png"));
+        assert_eq!(got[FRAMES - 1], dir.join("f13.JPG"));
     }
 
     #[test]

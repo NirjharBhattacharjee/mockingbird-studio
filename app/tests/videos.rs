@@ -238,7 +238,9 @@ fn remove_asks_then_leaves_the_folder_on_disk() {
         let r = b.rect();
         r.top() < row.bottom() + 24.0 && r.bottom() > row.top() - 24.0
     });
-    remove.unwrap().click();
+    // Other tests' videos may push this card below the fold, where a
+    // pointer can't reach it.
+    remove.unwrap().click_accesskit();
     until(&mut h, "the question", |h| {
         shows(h, "Take Removed video off the list?")
     });
