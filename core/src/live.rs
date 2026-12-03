@@ -480,14 +480,16 @@ pub(crate) fn plan_tick(a: &Args, _: Via) -> Result<Value> {
 }
 
 /// A job that mustn't run during a stream and that holding the queue
-/// doesn't stop because it has already started: a post, or a render sent
-/// to the `command` backend, which may upload.
+/// doesn't stop because it has already started: a post, a render sent to
+/// the `command` backend, which may upload, or a video being made (#216).
 pub(crate) fn uploading() -> Option<String> {
     jobs::list(None)
         .into_iter()
         .find(|j| {
             j.state == JobState::Running
-                && (j.kind == "youtube" || (j.kind == "render" && j.tool == "command"))
+                && (j.kind == "youtube"
+                    || j.kind == "make"
+                    || (j.kind == "render" && j.tool == "command"))
         })
         .map(|j| {
             format!(

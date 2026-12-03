@@ -1,0 +1,377 @@
+//! `make`: one video from one recording and one line, by the harness
+//! (DECEMBER.md B10). It runs as a job, `mockingbird-studio make-run`, so it
+//! keeps going after the chat or window that started it, and `job_cancel`
+//! stops it. The video's folder is `videos/<job id>/` in Studio's home.
+//!
+//! A run is a heavy job: no run starts while a stream is live (the runner
+//! holds it, and `make` refuses), and a stream doesn't start while one runs
+//! ([`crate::live::uploading`]).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use studio_harness::agent::{Agent, Cancel};
+use studio_harness::checks::{Asked, Mockingbird};
+use studio_harness::making::{LookSetting, VIDEO};
+use studio_harness::redo::{self, Makers};
+use studio_harness::story::{Brief, Length};
+use studio_harness::video::{ATTEMPTS, Event, LOG, State, Video, read_log};
+
+use crate::jobs;
+use crate::live;
+use crate::ops::Args;
+use crate::project::{Result, Via};
+use crate::store;
+
+/// The frame rate a hit's distance from its cut is counted in.
+// ponytail: fixed at mockingbird's default; take it from the brief if a
+// layout ever needs another.
+const FPS: f64 = 30.0;
+/// How long one step's agent run may take unless `[make] minutes` says.
+const MINUTES: u64 = 30;
+const LENGTH: &str = "30-60";
+const LAYOUT: &str = "16:9";
+const KIND: &str = "make";
+
+/// "Studio picks the look": the user's switch, in Studio's own settings,
+/// outside every video's folder.
+pub fn look_file() -> PathBuf {
+    store::home().join("look.json")
+}
+
+fn video_dir(id: &str) -> PathBuf {
+    store::home().join("videos").join(id)
+}
+
+/// `[make]` in config.toml.
+struct Conf {
+    agent: Vec<String>,
+    minutes: u64,
+    plugin: PathBuf,
+    ffmpeg: PathBuf,
+}
+
+fn conf() -> Result<Conf> {
+    let c = store::read_config()?;
+    let make = c.rest.get("make");
+    let get = |k: &str| make.and_then(|m| m.get(k));
+    let path = store::config_path();
+    let agent = match get("agent") {
+        Some(v) => v
+            .as_array()
+            .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_string)).collect())
+            .filter(|a: &Vec<String>| a.first().is_some_and(|w| !w.is_empty()))
+            .ok_or("[make] agent should be the agent CLI's words, such as [\"claude\"]")?,
+        // The CLI the morning scan runs; Studio gives it its own flags.
+        None => crate::scan::command(&c)?.into_iter().take(1).collect(),
+    };
+    if agent.is_empty() {
+        return Err(format!(
+            "no agent CLI: set [make] agent = [\"claude\"] in {}",
+            path.display()
+        ));
+    }
+    let minutes = match get("minutes") {
+        None => MINUTES,
+        Some(v) => v
+            .as_integer()
+            .filter(|m| *m > 0)
+            .ok_or("[make] minutes should be a whole number of minutes, 1 or more")?
+            as u64,
+    };
+    let plugin = get("plugin")
+        .and_then(|p| p.as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| {
+            format!(
+                "set [make] plugin to mockingbird's plugin folder, a full path, in {}",
+                path.display()
+            )
+        })?;
+    let ffmpeg = PathBuf::from(get("ffmpeg").and_then(|f| f.as_str()).unwrap_or("ffmpeg"));
+    Ok(Conf {
+        agent,
+        minutes,
+        plugin,
+        ffmpeg,
+    })
+}
+
+/// The pixel size a layout asks for, from the shape it starts with: 1080 on
+/// the short side, so 16:9 is 1920x1080 and 9:16 is 1080x1920.
+fn size(layout: &str) -> Result<(u32, u32)> {
+    let bad = || format!("layout {layout:?} should start with its shape, such as 16:9 or 9:16");
+    let shape = layout.split([',', ' ']).next().unwrap_or_default();
+    let (w, h) = shape.split_once(':').ok_or_else(bad)?;
+    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=100).contains(n));
+    let (Some(w), Some(h)) = (side(w), side(h)) else {
+        return Err(bad());
+    };
+    // Even, as encoders want.
+    let long = |a: u32, b: u32| (1080 * a / b).div_ceil(2) * 2;
+    Ok(if w >= h {
+        (long(w, h), 1080)
+    } else {
+        (1080, long(h, w))
+    })
+}
+
+/// `30-60` is 30 to 60 seconds; `60` is at most a minute.
+fn length(s: &str) -> Result<Length> {
+    let bad =
+        || format!("length {s:?} should be seconds, such as 30-60, or 60 for at most a minute");
+    let num = |t: &str| t.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let (min_s, max_s) = match s.split_once('-') {
+        Some((a, b)) => (num(a), num(b)),
+        None => (Some(1.0), num(s)),
+    };
+    match (min_s, max_s) {
+        (Some(min_s), Some(max_s)) if 0.0 < min_s && min_s <= max_s => Ok(Length { min_s, max_s }),
+        _ => Err(bad()),
+    }
+}
+
+fn look() -> Option<LookSetting> {
+    serde_json::from_slice(&std::fs::read(look_file()).ok()?).ok()
+}
+
+/// The `make` operation: checks what it can now, then queues the run.
+pub(crate) fn make(a: &Args, _: Via) -> Result<Value> {
+    if let Some(why) = live::held() {
+        return Err(format!(
+            "no video is made during a stream or a preview: {why}"
+        ));
+    }
+    let given = a.text("recording");
+    let recording = Path::new(&given)
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_file())
+        .ok_or(format!("recording: {given} isn't a file"))?;
+    let line = a.text("line").trim().to_string();
+    if line.contains('\n') {
+        return Err("line: one line saying what the video should be".into());
+    }
+    let layout = a.opt("layout").unwrap_or(LAYOUT.into());
+    size(&layout)?;
+    let length = length(&a.opt("length").unwrap_or(LENGTH.into()))?;
+    conf()?;
+    if !look().is_some_and(|l| l.studio_picks) {
+        return Err(
+            "\"Studio picks the look\" is off, and only you approve a video's look: switch it on with look_setting on=yes, then make the video".into(),
+        );
+    }
+    let brief = Brief {
+        line,
+        recording,
+        length,
+        layout,
+    };
+    let brief = serde_json::to_string(&brief).expect("a brief always serialises");
+    let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
+    let job = jobs::queue(
+        KIND,
+        "harness",
+        vec![exe.to_string_lossy().into_owned(), "make-run".into()],
+        None,
+        None,
+        Default::default(),
+        Some(brief),
+    )?;
+    let folder = video_dir(&job.id);
+    Ok(json!({"job": job, "folder": folder}))
+}
+
+/// The `make_status` operation: the job, and the video's step from its log.
+pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
+    let id = a.text("id");
+    let job = jobs::read(&id)?;
+    if job.kind != KIND {
+        return Err(format!("job {id} is a {} job, not a make", job.kind));
+    }
+    jobs::wake(std::slice::from_ref(&job));
+    let folder = video_dir(&id);
+    // No log yet: not started.
+    let (entries, _) = read_log(&folder.join(LOG)).unwrap_or_default();
+    let (mut state, mut fix, mut tries) = (None, None, 0);
+    for e in &entries {
+        match &e.event {
+            Event::State { to, fix: f } => (state, fix) = (Some(*to), f.clone()),
+            Event::Try { n } => tries = *n,
+            _ => {}
+        }
+    }
+    let made = (state == Some(State::Ready))
+        .then(|| folder.join(ATTEMPTS).join(tries.to_string()).join(VIDEO));
+    let recent: Vec<_> = entries.iter().rev().take(10).rev().collect();
+    Ok(json!({
+        "job": job,
+        "folder": folder,
+        "state": state,
+        "fix": fix,
+        "video": made,
+        "recent": recent,
+        "log": jobs::log_tail(&id),
+    }))
+}
+
+/// The `look_setting` operation. Over MCP, switching it on is the user's
+/// approval, so it needs their words, as `approve` does.
+pub(crate) fn look_setting(a: &Args, via: Via) -> Result<Value> {
+    let Some(on) = a.opt("on") else {
+        return Ok(json!(look().unwrap_or(LookSetting {
+            studio_picks: false,
+            at_ms: 0,
+            via: None,
+            note: None,
+        })));
+    };
+    let on = match on.as_str() {
+        "yes" => true,
+        "no" => false,
+        _ => return Err("on: yes or no".into()),
+    };
+    let note = a.opt("note").filter(|n| !n.trim().is_empty());
+    if on && via == Via::Mcp && note.is_none() {
+        return Err(
+            "switch it on only when the person said yes in this chat, and put their words in note"
+                .into(),
+        );
+    }
+    let via = json!(via);
+    let saved =
+        LookSetting::save_by(&look_file(), on, via.as_str(), note.as_deref()).map_err(|e| e.0)?;
+    Ok(json!(saved))
+}
+
+static TERM: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn term(_: libc::c_int) {
+    TERM.store(true, Ordering::SeqCst);
+}
+
+/// `mockingbird-studio make-run`, as the runner starts it for a make job.
+/// The runner's SIGTERM (job_cancel) cancels the run, which stops the agent
+/// and everything it started.
+pub fn run() -> ExitCode {
+    match run_job() {
+        Ok(made) => {
+            println!("made {}", made.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("make: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_job() -> Result<PathBuf> {
+    let id =
+        std::env::var("MOCKINGBIRD_STUDIO_JOB").map_err(|_| "make-run runs only as a make job")?;
+    let job = jobs::read(&id)?;
+    let brief = job.args.ok_or("the make job has no brief")?;
+    let mut video = Video::create(&video_dir(&id), brief.as_bytes()).map_err(|e| e.0)?;
+    let cancel = Cancel::default();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGTERM, term as libc::sighandler_t) };
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        while !TERM.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.cancel();
+    });
+    let made = makers(&brief, &mut video, &cancel);
+    if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
+        let _ = video.cancel();
+        return Err("cancelled".into());
+    }
+    match made {
+        Ok(_) => Ok(video
+            .dir()
+            .join(ATTEMPTS)
+            .join(video.tries().to_string())
+            .join(VIDEO)),
+        Err(e) => {
+            if !matches!(video.state(), State::Failed | State::Cancelled) {
+                let _ = video.fail(&e);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Makes the video with the configured agent and mockingbird. False if it
+/// was cancelled.
+fn makers(brief: &str, video: &mut Video, cancel: &Cancel) -> Result<bool> {
+    let c = conf()?;
+    let brief: Brief = serde_json::from_str(brief).map_err(|e| format!("the brief: {e}"))?;
+    let (width, height) = size(&brief.layout)?;
+    let asked = Asked {
+        width,
+        height,
+        min_s: brief.length.min_s,
+        max_s: brief.length.max_s,
+    };
+    let program = crate::mockingbird::program()?;
+    let mut tools = Mockingbird::start(Path::new(&program), &c.ffmpeg)?;
+    let mut meter = Mockingbird::start(Path::new(&program), &c.ffmpeg)?;
+    let agent = Agent {
+        command: c.agent,
+        mockingbird: vec![program, "mcp".into()],
+        limit: Duration::from_secs(c.minutes * 60),
+    };
+    let mut k = Makers {
+        agent: &agent,
+        tools: &mut tools,
+        meter: &mut meter,
+        plugin: &c.plugin,
+        setting: &look_file(),
+        asked: &asked,
+        fps: FPS,
+    };
+    let made = redo::whole(&mut k, video, cancel).map_err(|e| e.0)?;
+    Ok(made.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layout_gives_its_size() {
+        assert_eq!(size("16:9").unwrap(), (1920, 1080));
+        assert_eq!(size("9:16, face above the screen").unwrap(), (1080, 1920));
+        assert_eq!(size("1:1").unwrap(), (1080, 1080));
+        assert_eq!(size("4:5").unwrap(), (1080, 1350));
+        for bad in ["", "wide", "16x9", "0:1", "1000:1"] {
+            assert!(size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_length_is_a_range_or_a_most() {
+        assert_eq!(
+            length("30-60").unwrap(),
+            Length {
+                min_s: 30.0,
+                max_s: 60.0
+            }
+        );
+        assert_eq!(
+            length("60").unwrap(),
+            Length {
+                min_s: 1.0,
+                max_s: 60.0
+            }
+        );
+        for bad in ["", "x", "60-30", "0-5", "inf"] {
+            assert!(length(bad).is_err(), "{bad}");
+        }
+    }
+}

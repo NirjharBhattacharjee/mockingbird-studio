@@ -19,7 +19,7 @@ fn build() -> Command {
     let mut cli = Command::new("mockingbird-studio")
         .about("Run the studio's operations from a terminal. With no command, open the window.")
         .after_help(
-            "Not operations:\n  mcp     Serve MCP over stdio, for Claude Desktop.\n  setup   Add that server to Claude Desktop's config, after you say yes.\n  runner  Run queued jobs (started by the app).",
+            "Not operations:\n  mcp     Serve MCP over stdio, for Claude Desktop.\n  setup   Add that server to Claude Desktop's config, after you say yes.\n  runner  Run queued jobs (started by the app).\n  make-run  Make a video for a make job (started by the runner).",
         )
         .subcommand_required(true);
     for op in OPS {
@@ -30,10 +30,10 @@ fn build() -> Command {
                 .help("Print one line of JSON."),
         );
         for a in op.args.iter().filter(|a| a.kind != ArgKind::Secret) {
-            let mut arg = Arg::new(a.name)
-                .long(command_name(a.name))
-                .help(a.help)
-                .required(a.required);
+            let mut arg = Arg::new(a.name).help(a.help).required(a.required);
+            if !a.positional {
+                arg = arg.long(command_name(a.name));
+            }
             match a.kind {
                 ArgKind::TextList => arg = arg.action(ArgAction::Append).num_args(1..),
                 ArgKind::Flag => arg = arg.action(ArgAction::SetTrue),
