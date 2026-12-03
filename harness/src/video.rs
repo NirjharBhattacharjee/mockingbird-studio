@@ -12,12 +12,13 @@
 //! someone types into the file.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::write_atomic;
 
@@ -276,7 +277,15 @@ impl Video {
     /// new one. The sound map and the mix are written only in the sound step:
     /// a bad picture never changes the mix.
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        if (name == SOUND || name == MIX) && self.state != State::Sound {
+        plain_name(name)?;
+        if name.eq_ignore_ascii_case(LOG) {
+            return Err(Error(format!(
+                "{LOG} is the harness's own record and is only appended to. Write the step's file under another name."
+            )));
+        }
+        if (name.eq_ignore_ascii_case(SOUND) || name.eq_ignore_ascii_case(MIX))
+            && self.state != State::Sound
+        {
             return Err(Error(format!(
                 "{name} is written only in the sound step, and the video is in {}. Send the video back to the sound step to change it.",
                 self.state
@@ -329,7 +338,12 @@ impl Video {
             ));
         }
         // D12: no frame is drawn before the mix passes its checks.
-        if matches!(to, State::Shots | State::Making) {
+        // Checked on every move past the sound step: the agent has file tools
+        // on this folder, so the mix may change behind the harness's back.
+        if matches!(
+            to,
+            State::Shots | State::Making | State::Checking | State::Ready
+        ) {
             let Some(passed) = &self.mix_passed else {
                 return Err(Error(format!(
                     "No shot is planned or drawn before the mix passes its checks. Check {MIX} and log a passed check first."
@@ -408,22 +422,18 @@ impl Video {
         })
     }
 
-    /// The size and modified time of the mix and the sound map: any write
-    /// changes it, whoever made it.
-    // ponytail: a rewrite of the same size within one tick of the file
-    // system's clock (a second on FAT) keeps the stamp; hash the files if
-    // that ever matters.
+    /// The SHA-256 of the mix and of the sound map: any change to either
+    /// changes it, whoever made it and whatever its file times say.
     fn mix_stamp(&self) -> Result<String> {
         let mut stamp = String::new();
         for name in [MIX, SOUND] {
             let path = self.dir.join(name);
-            let meta = fs::metadata(&path).map_err(|e| io_error(&path, e))?;
-            let modified = meta
-                .modified()
-                .map_err(|e| io_error(&path, e))?
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            stamp += &format!("{name} {} {modified};", meta.len());
+            let mut hash = Sha256::new();
+            File::open(&path)
+                .and_then(|mut f| io::copy(&mut f, &mut hash))
+                .map_err(|e| io_error(&path, e))?;
+            let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            stamp += &format!("{name} sha256 {hex};");
         }
         Ok(stamp)
     }
@@ -475,6 +485,25 @@ impl Video {
             } if what == MIX => self.mix_passed = stamp.clone().filter(|_| *passed),
             _ => {}
         }
+    }
+}
+
+/// Refuses a name that isn't one plain file in the video's folder: no
+/// folder, no `..`, no absolute path, nothing a file system could read as
+/// another name (Windows drops a trailing dot, APFS folds Unicode case).
+fn plain_name(name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if plain {
+        Ok(())
+    } else {
+        Err(Error(format!(
+            "{name:?} isn't a plain file name. Name a file in the video's folder with letters, digits, dots, dashes and underscores only."
+        )))
     }
 }
 
@@ -607,6 +636,69 @@ mod tests {
             v.go(State::Shots).unwrap();
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_mix_changed_behind_the_harness_stops_the_video_after_sound() {
+        let dir = folder("behind");
+        let mut v = to_shots(&dir);
+        v.write(PLAN, b"{}").unwrap();
+        v.go(State::Making).unwrap();
+        v.new_try().unwrap();
+        // The agent overwrites the mix with its file tools: same size, and
+        // its old modified time put back.
+        let mix = dir.join(MIX);
+        let modified = fs::metadata(&mix).unwrap().modified().unwrap();
+        fs::write(&mix, b"RIFX").unwrap();
+        File::options()
+            .write(true)
+            .open(&mix)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let err = v.go(State::Checking).unwrap_err();
+        assert!(err.0.contains("changed after the mix passed"), "{err}");
+        // The checked mix, put back byte for byte, passes again.
+        fs::write(&mix, b"RIFF").unwrap();
+        v.go(State::Checking).unwrap();
+        v.write(VERDICT, b"{}").unwrap();
+        fs::write(&mix, b"RIFX").unwrap();
+        assert!(v.go(State::Ready).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_takes_only_a_plain_name_in_the_folder() {
+        let dir = folder("names");
+        let mut v = to_shots(&dir);
+        let outside = std::env::temp_dir().join("studio-harness-escape.json");
+        let outside = outside.to_str().unwrap();
+        for name in [
+            "./mix.wav",
+            "Mix.wav",
+            "MIX.WAV",
+            "Sound.JSON",
+            "\u{17f}ound.json",
+            "mix.wav.",
+            outside,
+            "../plan.json",
+            "attempts/1/plan.json",
+            "attempts\\1\\plan.json",
+            "C:plan.json",
+            "mix.wav:stream",
+            "..",
+            ".",
+            "",
+            "log.jsonl",
+            "LOG.jsonl",
+        ] {
+            assert!(v.write(name, b"bad").is_err(), "{name:?} was written");
+        }
+        assert_eq!(fs::read(dir.join(MIX)).unwrap(), b"RIFF");
+        assert!(!Path::new(outside).exists());
+        v.write(PLAN, b"{}").unwrap();
+        v.go(State::Making).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
