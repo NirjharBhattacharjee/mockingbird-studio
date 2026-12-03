@@ -4,18 +4,21 @@
 //! `mockingbird-studio encoder` is the encoder process (process.rs).
 //! `mockingbird-studio encoder --bench <minutes>` is E-S1's measure: it
 //! captures, composites both built-in layouts, encodes each with
-//! VideoToolbox and throws the output away. No sound, no file, no network.
+//! VideoToolbox and throws the output away. With `--chat`, a chat message a
+//! second pops up. No sound, no network.
 
 mod camera;
 mod capture;
 mod compose;
 mod encode;
 mod pipeline;
+mod popups;
 mod process;
 mod record;
 mod send;
 mod sound;
 mod test_source;
+pub mod text;
 
 use std::ffi::c_void;
 use std::process::ExitCode;
@@ -28,13 +31,14 @@ use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use encode::FPS;
 use pipeline::Pipeline;
 
-const USAGE: &str = "usage: mockingbird-studio encoder [--bench <minutes> [--source display|test]]";
+const USAGE: &str =
+    "usage: mockingbird-studio encoder [--bench <minutes> [--source display|test] [--chat]]";
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.is_empty() {
         return process::run();
     }
-    match parse(args).and_then(|(minutes, test)| bench(minutes, test)) {
+    match parse(args).and_then(|(minutes, test, chat)| bench(minutes, test, chat)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -43,12 +47,17 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-/// `(minutes, test source)` from the arguments.
-fn parse(args: &[String]) -> Result<(u64, bool), String> {
+/// `(minutes, test source, chat)` from the arguments.
+fn parse(args: &[String]) -> Result<(u64, bool, bool), String> {
     let mut minutes = None;
     let mut test = false;
+    let mut chat = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        if a == "--chat" {
+            chat = true;
+            continue;
+        }
         match (a.as_str(), it.next().map(String::as_str)) {
             ("--bench", Some(m)) => minutes = m.parse().ok().filter(|&m| m > 0),
             ("--source", Some("display")) => test = false,
@@ -56,7 +65,7 @@ fn parse(args: &[String]) -> Result<(u64, bool), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    minutes.map(|m| (m, test)).ok_or(USAGE.into())
+    minutes.map(|m| (m, test, chat)).ok_or(USAGE.into())
 }
 
 /// Where the picture comes from.
@@ -227,7 +236,15 @@ fn thermal() -> (u8, &'static str) {
     }
 }
 
-fn bench(minutes: u64, test: bool) -> Result<(), String> {
+/// What the bench's chat says, over and over.
+const BENCH_CHAT: [&str; 3] = [
+    "ভাই এটা কিভাবে করলেন? স্ক্রিপ্ট আর ক্ষমতা দুটোই দেখান",
+    "how does the cut know where the sentence ends?",
+    "this is so good 🎉🔥 can you share the repo? 👀",
+];
+
+/// With `chat`, a message a second goes through the pop-ups as on a stream.
+fn bench(minutes: u64, test: bool, chat: bool) -> Result<(), String> {
     let screen = studio_core::sources::MAIN_DISPLAY;
     let source = Source::start((!test).then_some(screen), None)?;
     let both = studio_core::platform::layouts_of(&Default::default())?;
@@ -238,6 +255,17 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
         let f = source.frame(0);
         pipeline.warm(&f, Some(&f))
     })?;
+    let folder = std::env::temp_dir().join(format!("encoder-bench-{}", std::process::id()));
+    let popups = match chat {
+        true => {
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let settings = || Some(studio_core::chat::Popups::of(&Default::default()));
+            let d = popups::Drawer::start(&folder, &pipeline.layouts, settings);
+            Some(d)
+        }
+        false => None,
+    };
+    let (mut said, mut redrawn, mut slowest) = (0usize, 0u64, Duration::ZERO);
     let (helper_pids, missing) = helpers();
     println!(
         "E-S1 bench: {minutes} min from {}, horizontal 1920×1080 and vertical 1080×1920 at {FPS} fps",
@@ -291,8 +319,17 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
             minute_late += skip;
             n += skip;
         } else {
+            if popups.is_some() && start.elapsed().as_secs() >= said as u64 {
+                say(&folder, said).map_err(|e| format!("can't write the bench's chat: {e}"))?;
+                said += 1;
+            }
             let began = Instant::now();
             autoreleasepool(|_| -> Result<(), String> {
+                if let Some(drawn) = popups.as_ref().and_then(popups::Drawer::latest) {
+                    pipeline.set_chat(drawn);
+                    redrawn += 1;
+                    slowest = slowest.max(began.elapsed());
+                }
                 let f = source.frame(n);
                 if let Some((done, _)) = pipeline.frame(n, &f, Some(&f), false)?
                     && is_late(done)
@@ -361,7 +398,26 @@ fn bench(minutes: u64, test: bool) -> Result<(), String> {
         (helpers_cpu(&helper_pids) - helpers0) / wall,
         hottest.max(minute_hottest).1,
     );
+    if chat {
+        println!(
+            "chat: {said} messages, pop-ups drawn again {redrawn} times, {:.2} ms of a slot at most",
+            slowest.as_secs_f64() * 1000.0
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
     Ok(())
+}
+
+/// Adds the bench's message `n` to the chat in `folder`.
+fn say(folder: &std::path::Path, n: usize) -> std::io::Result<()> {
+    use std::io::Write;
+    let text = BENCH_CHAT[n % BENCH_CHAT.len()];
+    let line = serde_json::json!({"id": n.to_string(), "author": "rifat", "text": text});
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join(studio_core::chat::FILE))?;
+    f.write_all(format!("{line}\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -374,8 +430,11 @@ mod tests {
 
     #[test]
     fn bench_arguments() {
-        assert_eq!(parse(&args("--bench 30")), Ok((30, false)));
-        assert_eq!(parse(&args("--bench 2 --source test")), Ok((2, true)));
+        assert_eq!(parse(&args("--bench 30")), Ok((30, false, false)));
+        assert_eq!(
+            parse(&args("--bench 2 --chat --source test")),
+            Ok((2, true, true))
+        );
         assert!(parse(&args("")).is_err());
         assert!(parse(&args("--bench 0")).is_err());
         assert!(parse(&args("--bench 5 --source camera")).is_err());
