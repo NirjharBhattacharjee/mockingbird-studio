@@ -190,16 +190,32 @@ pub fn run(
     inputs: &[&Path],
     cancel: &Cancel,
 ) -> Result<Outcome> {
+    let folder = video.dir().to_path_buf();
+    run_in(agent, video, &folder, task, data, inputs, cancel)
+}
+
+/// [`run`], with `folder` as the agent's folder in place of the video's, so
+/// it sees only what's put there. Its progress still goes into the video's
+/// log.
+pub fn run_in(
+    agent: &Agent,
+    video: &mut Video,
+    folder: &Path,
+    task: &Step,
+    data: &[(&str, &str)],
+    inputs: &[&Path],
+    cancel: &Cancel,
+) -> Result<Outcome> {
     let step = video.state();
     let unopened = |e: io::Error| {
         Error(format!(
             "Couldn't open the video's folder {}: {e}. Check it's there, then run the step again.",
-            video.dir().display()
+            folder.display()
         ))
     };
     // Paths are joined to `base` and compared with `dir`: on Windows a
     // canonical path is verbatim (\\?\), and `..` joined to one isn't undone.
-    let base = std::path::absolute(video.dir()).map_err(unopened)?;
+    let base = std::path::absolute(folder).map_err(unopened)?;
     let dir = base.canonicalize().map_err(unopened)?;
     if let Some(found) = instructions_in(&dir).map_err(|e| {
         Error(format!(
@@ -901,6 +917,14 @@ pub(crate) mod tests {
             .collect();
         let seen = json!({"args": args, "prompt": input, "env": env});
         fs::write("seen.json", seen.to_string()).unwrap();
+        if let Some(reply) = mode.strip_prefix("say=") {
+            // Replies with `reply`, using the tools Studio's flags give it.
+            let files = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
+            init(&files.split(',').collect::<Vec<_>>());
+            say(json!({"type": "result", "is_error": false, "result": reply,
+                "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}));
+            std::process::exit(0);
+        }
         if let Some(call) = mode.strip_prefix("call=") {
             // Makes one tool call, then finishes.
             init(&good);
