@@ -134,7 +134,7 @@ impl Plan {
 }
 
 /// Every time in the mix where a sound starts or stops.
-fn sounds(map: &SoundMap) -> Vec<f64> {
+pub(crate) fn sounds(map: &SoundMap) -> Vec<f64> {
     let m = &map.music;
     let mut t = vec![m.start, m.stop];
     for v in &map.voice {
@@ -160,7 +160,8 @@ silences and the hits a picture must land on. The sound is fixed: fit the pictur
 the shots one after another from 0 to the sound's `length`, each with what's on screen, when \
 it's done (something a person or a measurement can check in the drawn shot), and `lands_on`, \
 the time within the shot of the sound it lands on: when a voice piece, effect, hit, silence or \
-the music starts or stops. Start a shot on every hit, landing on it. You may look at stills \
+the music starts or stops. Start a shot on every hit, landing on it. When the data has `keep`, \
+those shots are already made: keep each exactly as it is and plan the rest around them. You may look at stills \
 from the recording with mockingbird's frames tool. Draw nothing, make no sound, and ask no one \
 anything: when unsure, choose, and give the reason in `decisions`. Reply with one JSON object \
 and nothing else, in this shape: {\"shots\": [{\"from\": 0.0, \"to\": 5.1, \"picture\": \
@@ -172,9 +173,15 @@ and nothing else, in this shape: {\"shots\": [{\"from\": 0.0, \"to\": 5.1, \"pic
 
 /// Plans the shots once the mix has passed its checks. On success
 /// `plan.json` is written and the video stays in the shots step, for the
-/// picture maker. `None` if it was cancelled; the video's state is then the
-/// caller's to change, as it is after an error.
-pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<Plan>> {
+/// picture maker. A plan without every shot in `keep`, unchanged, is
+/// refused: those are already made. `None` if it was cancelled; the video's
+/// state is then the caller's to change, as it is after an error.
+pub fn plan(
+    agent: &Agent,
+    video: &mut Video,
+    cancel: &Cancel,
+    keep: &[Shot],
+) -> Result<Option<Plan>> {
     let state = video.state();
     if state != State::Shots {
         return Err(Error(format!(
@@ -190,7 +197,8 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
     let recording = brief.recording.display().to_string();
     let told = serde_json::to_string(&story).expect("a story always serialises");
     let sound = serde_json::to_string(&map).expect("a sound map always serialises");
-    let data = [
+    let kept = serde_json::to_string(keep).expect("shots always serialise");
+    let mut data = vec![
         ("line", brief.line.as_str()),
         ("recording", recording.as_str()),
         ("length", length.as_str()),
@@ -198,6 +206,9 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
         ("story", told.as_str()),
         ("sound", sound.as_str()),
     ];
+    if !keep.is_empty() {
+        data.push(("keep", kept.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
@@ -206,7 +217,15 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
     // The agent has file tools on the folder: the mix may have changed
     // during the run.
     video.mix_ok()?;
-    let shots = from_reply::<Plan>(&reply).and_then(|p| p.check(&map).map(|()| p));
+    let shots = from_reply::<Plan>(&reply)
+        .and_then(|p| p.check(&map).map(|()| p))
+        .and_then(|p| match keep.iter().find(|k| !p.shots.contains(k)) {
+            Some(k) => Err(format!(
+                "it changes the shot from {} to {} s, which is already made and kept",
+                k.from, k.to
+            )),
+            None => Ok(p),
+        });
     video.check(PLAN, shots.is_ok())?;
     let shots = shots.map_err(|why| {
         Error(format!(
@@ -261,29 +280,33 @@ mod tests {
     fn shots_are_planned_only_on_a_passed_mix_and_written() {
         let (mut v, recording) = at_mix("ok", &shots().to_string());
         // Still in the sound step, and the mix not passed.
-        let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+        let err = plan(&agent(), &mut v, &Cancel::default(), &[]).unwrap_err();
         assert!(err.0.contains("the video is in the sound step"), "{err}");
         check_mix(&mut v, true);
         v.go(State::Shots).unwrap();
         // The mix changed behind the harness after the video moved on.
         fs::write(v.dir().join(MIX), b"RIFF2").unwrap();
-        let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+        let err = plan(&agent(), &mut v, &Cancel::default(), &[]).unwrap_err();
         assert!(err.0.contains("changed after the mix passed"), "{err}");
         assert!(!v.dir().join(PLAN).exists());
         fs::write(v.dir().join(MIX), b"RIFF").unwrap();
 
-        let planned = plan(&agent(), &mut v, &Cancel::default()).unwrap().unwrap();
+        let planned = plan(&agent(), &mut v, &Cancel::default(), &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(serde_json::to_value(&planned).unwrap(), shots());
         fs::remove_file(v.dir().join(PLAN)).unwrap();
 
         // The mix changed during the run: no plan.
         fs::write(v.dir().join("touch.txt"), MIX).unwrap();
-        let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+        let err = plan(&agent(), &mut v, &Cancel::default(), &[]).unwrap_err();
         assert!(err.0.contains("changed after the mix passed"), "{err}");
         assert!(!v.dir().join(PLAN).exists());
         fs::remove_file(v.dir().join("touch.txt")).unwrap();
         fs::write(v.dir().join(MIX), b"RIFF").unwrap();
-        let planned = plan(&agent(), &mut v, &Cancel::default()).unwrap().unwrap();
+        let planned = plan(&agent(), &mut v, &Cancel::default(), &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(Plan::read(&v).unwrap(), planned);
         assert_eq!(planned.shots[1].done_when, "the stale entry is circled");
         // The sound map went in as data, with only this step's tools.
@@ -337,7 +360,7 @@ mod tests {
             let (mut v, recording) = at_mix(&format!("bad-{name}"), &reply);
             check_mix(&mut v, true);
             v.go(State::Shots).unwrap();
-            let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+            let err = plan(&agent(), &mut v, &Cancel::default(), &[]).unwrap_err();
             assert!(
                 err.0.starts_with("The agent's shots can't be used: "),
                 "{name}: {err}"

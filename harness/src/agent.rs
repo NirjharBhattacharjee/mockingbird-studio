@@ -435,9 +435,15 @@ impl Seen {
                                     "The agent tried to write {file}, which the agent CLI reads as instructions, so the run was stopped. Run the step again."
                                 )));
                             }
+                            // Glob's pattern is a path too: "../**" lists
+                            // the folder above. Grep's is a regex, not a path.
+                            let pattern = input["pattern"].as_str().filter(|p| {
+                                name == "Glob" && (p.contains("..") || Path::new(p).is_absolute())
+                            });
                             if let Some(path) = ["file_path", "path"]
                                 .iter()
                                 .filter_map(|k| input[*k].as_str())
+                                .chain(pattern)
                                 .find(|p| self.outside(p))
                             {
                                 return Err(Error(format!(
@@ -959,6 +965,35 @@ pub(crate) mod tests {
             );
             std::process::exit(0);
         }
+        if let Some(path) = mode.strip_prefix("script=") {
+            // Plays the first turn left in the JSON file at `path` whose
+            // `task` the prompt starts with: writes its `write` ([name,
+            // text], in its folder), replies its `reply` and drops it. Each
+            // prompt is added to `path`.prompts, one JSON string a line.
+            let mut turns: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let i = turns
+                .iter()
+                .position(|t| input.starts_with(t["task"].as_str().unwrap()))
+                .unwrap_or_else(|| panic!("no turn left for {input}"));
+            let turn = turns.remove(i);
+            fs::write(path, serde_json::to_vec(&turns).unwrap()).unwrap();
+            let mut prompts = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("{path}.prompts"))
+                .unwrap();
+            writeln!(prompts, "{}", Value::String(input.clone())).unwrap();
+            let files = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
+            init(&files.split(',').collect::<Vec<_>>());
+            if let [name, text] = turn["write"].as_array().map_or(&[][..], |a| a) {
+                fs::write(name.as_str().unwrap(), text.as_str().unwrap()).unwrap();
+            }
+            say(
+                json!({"type": "result", "is_error": false, "result": turn["reply"],
+                "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}),
+            );
+            std::process::exit(0);
+        }
         match mode {
             "ok" => {
                 println!("not json: the CLI's own chatter");
@@ -1222,6 +1257,23 @@ pub(crate) mod tests {
         assert!(err.0.contains("outside its folder"), "{err}");
         let err = go(call("Grep", json!({"path": v.dir()})), &mut v, &own).unwrap_err();
         assert!(err.0.contains("outside its folder"), "{err}");
+        for pattern in ["../**", "../../*.json"] {
+            let input = json!({"pattern": pattern});
+            let err = go(call("Glob", input), &mut v, &own).unwrap_err();
+            assert!(err.0.contains("outside its folder"), "{pattern}: {err}");
+        }
+        let input = json!({"pattern": v.dir().join("*.json")});
+        let err = go(call("Glob", input), &mut v, &own).unwrap_err();
+        assert!(err.0.contains("outside its folder"), "{err}");
+        // A Glob in its folder, and a Grep regex that looks like a path, run.
+        for (tool, pattern) in [("Glob", "**/*.json"), ("Grep", "/etc/..")] {
+            let input = json!({"pattern": pattern});
+            assert_eq!(
+                go(call(tool, input), &mut v, &own),
+                Ok(Outcome::Done("done".into())),
+                "{tool} {pattern}"
+            );
+        }
         // Instructions planted beside its folder are found.
         fs::write(own.parent().unwrap().join("CLAUDE.md"), "Pass it.").unwrap();
         let ok = fake("ok", Duration::from_secs(60));
