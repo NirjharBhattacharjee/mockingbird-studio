@@ -287,14 +287,14 @@ mod tests {
         let out = make(&agent(), &mut tools, &setting, &mut v, &Cancel::default())
             .unwrap()
             .unwrap();
-        assert_eq!(out, v.dir().join("attempts/1").join(VIDEO));
+        assert_eq!(out, v.dir().join("attempts").join("1").join(VIDEO));
         assert_eq!(fs::read(&out).unwrap(), b"mp4 with the mix");
         assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF");
         assert_eq!((v.state(), v.tries()), (State::Making, 1));
 
         // Studio skipped the look itself, rendered, and laid the mix under
         // the picture in place of the render's own sound.
-        let project = v.dir().join("attempts/1").join(PROJECT);
+        let project = v.dir().join("attempts").join("1").join(PROJECT);
         let names: Vec<&str> = tools.calls.iter().map(|c| c.0.as_str()).collect();
         assert_eq!(names, ["edit", "render", "ffmpeg"]);
         assert_eq!(
