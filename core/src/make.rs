@@ -59,7 +59,21 @@ fn saved_brand() -> Result<Option<Brand>> {
     if !path.exists() {
         return Ok(None);
     }
-    store::read_json(&path).map(Some)
+    let b: Brand = store::read_json(&path)?;
+    // brand.json can be edited by hand: hold it to the same limit.
+    for (key, field) in [
+        ("name", &b.name),
+        ("colours", &b.colours),
+        ("tone", &b.tone),
+    ] {
+        if field.chars().count() > BRAND_TEXT {
+            return Err(format!(
+                "{key} in {}: at most {BRAND_TEXT} characters",
+                path.display()
+            ));
+        }
+    }
+    Ok(Some(b))
 }
 
 /// The longest a brand's name, colours or tone may be, in characters.
@@ -368,6 +382,10 @@ fn replay(entries: &[Entry]) -> (Option<State>, Option<String>, u32, bool) {
                 (state, fix) = (Some(*to), f.clone());
             }
             Event::Try { n } => tries = *n,
+            // A fix that didn't go through: back on the try ready before it.
+            Event::Restore { n, why, .. } => {
+                (state, fix, tries, mix) = (Some(State::Ready), Some(why.clone()), *n, true);
+            }
             Event::Check {
                 what,
                 passed,
@@ -756,6 +774,9 @@ fn run_job() -> Result<PathBuf> {
     let made = makers(&brief, &mut video, &cancel, notes.as_deref());
     if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
         let _ = video.cancel();
+        if notes.is_some() {
+            let _ = video.restore("");
+        }
         return Err("cancelled".into());
     }
     match made {
@@ -767,6 +788,10 @@ fn run_job() -> Result<PathBuf> {
         Err(e) => {
             if !matches!(video.state(), State::Failed | State::Cancelled) {
                 let _ = video.fail(&e);
+            }
+            // A fix that didn't go through puts the video back as it was.
+            if notes.is_some() {
+                let _ = video.restore(&e);
             }
             Err(e)
         }
@@ -938,5 +963,31 @@ mod tests {
         assert!(mix(&log), "passed, and another file's check doesn't count");
         log.push(to(State::Sound));
         assert!(!mix(&log), "a new sound step drops it");
+    }
+
+    #[test]
+    fn a_restored_fix_shows_the_earlier_try_with_why() {
+        let e = |event| Entry { at_ms: 0, event };
+        let log = [
+            e(Event::Try { n: 2 }),
+            e(Event::State {
+                to: State::Ready,
+                fix: None,
+            }),
+            e(Event::Try { n: 3 }),
+            e(Event::State {
+                to: State::Failed,
+                fix: Some("it broke".into()),
+            }),
+            e(Event::Restore {
+                n: 2,
+                stamp: "s".into(),
+                why: "it broke".into(),
+            }),
+        ];
+        assert_eq!(
+            replay(&log),
+            (Some(State::Ready), Some("it broke".into()), 2, true)
+        );
     }
 }

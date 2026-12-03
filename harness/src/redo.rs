@@ -208,7 +208,7 @@ pub fn notes(
     rest.push((from, map.length));
     rest.retain(|(a, b)| b - a >= SHORTEST);
     let fix = Fixing {
-        before: video.tries(),
+        before: video.on(),
         rest,
     };
     let json = serde_json::to_vec_pretty(notes).expect("notes always serialise");
@@ -550,9 +550,10 @@ fn events(video: &Video) -> Result<Vec<Event>> {
 /// The log since the video was last ready: a fix's own.
 fn since_ready(video: &Video) -> Result<Vec<Event>> {
     let mut all = events(video)?;
-    let ready = all
-        .iter()
-        .rposition(|e| matches!(e, Event::State { to, .. } if *to == State::Ready));
+    let ready = all.iter().rposition(|e| {
+        matches!(e, Event::State { to, .. } if *to == State::Ready)
+            || matches!(e, Event::Restore { .. })
+    });
     Ok(all.split_off(ready.map_or(0, |i| i + 1)))
 }
 
@@ -1209,6 +1210,22 @@ mod tests {
         assert!(err.0.contains("kept in attempts/1/video.mp4"), "{err}");
         // No shots planned, no try made after the sound's.
         assert_eq!((v.state(), v.tries()), (State::Failed, 2));
+        // C5a: put back on the video before the fix, with why.
+        assert_ne!(
+            fs::read(v.dir().join(SOUND)).unwrap(),
+            map().to_string().as_bytes()
+        );
+        v.restore(&err.0).unwrap();
+        assert_eq!((v.state(), v.on()), (State::Ready, 1));
+        assert_eq!(v.fix(), Some(err.0.as_str()));
+        assert_eq!(
+            fs::read(v.dir().join(SOUND)).unwrap(),
+            map().to_string().as_bytes()
+        );
+        assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF");
+        v.mix_ok().unwrap();
+        // The next fix has its own tries again.
+        assert!(mix_checks(&v).unwrap().is_empty());
         done(v, recording);
     }
 

@@ -171,6 +171,11 @@ impl Home {
                 ui.label(RichText::new(word).color(colour));
                 ui.label(RichText::new(ago).color(theme::DIM));
             });
+            // Ready again after a fix that didn't go through: say why.
+            if let (Some("ready"), Some(fix)) = (v["state"].as_str(), v["fix"].as_str()) {
+                let why = format!("The last fix didn't go through: {fix}");
+                ui.label(RichText::new(sentence(&why)).color(theme::LIVE));
+            }
         });
         clicked
     }
