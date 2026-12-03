@@ -190,6 +190,7 @@ impl SoundMap {
             .map(|w| w[1].at)
             .collect();
         Planned {
+            music: true,
             cuts,
             effects: self
                 .effects
