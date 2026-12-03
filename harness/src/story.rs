@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
+use crate::checks::Kept;
 use crate::video::{BRIEF, Error, Result, STORY, State, Video};
 
 /// What the person making the video asked for: `brief.json`.
@@ -134,6 +135,8 @@ pub(crate) fn text(what: &str, s: &str) -> std::result::Result<(), String> {
 
 impl Story {
     /// Reads the video's `story.json`, written by the story step.
+    // Not checked again: only the harness writes it, after `check`. If a
+    // later step gives the agent Write, run `check` here too.
     pub fn read(video: &Video) -> Result<Story> {
         let path = video.dir().join(STORY);
         let bytes = fs::read(&path).map_err(|e| {
@@ -148,6 +151,20 @@ impl Story {
                 path.display()
             ))
         })
+    }
+
+    /// The stretches of the recording it keeps, with their words, for the
+    /// measured checks.
+    pub fn kept(&self) -> Vec<Kept> {
+        self.beats
+            .iter()
+            .flat_map(|b| &b.words)
+            .map(|w| Kept {
+                from: w.from,
+                to: w.to,
+                text: w.text.clone(),
+            })
+            .collect()
     }
 
     /// Checks the story against its rules and the brief. Says what's wrong.

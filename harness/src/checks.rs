@@ -152,7 +152,8 @@ pub struct Sound {
     pub true_peak: f64,
     pub sample_peak: f64,
     /// How far under the voice the sound between phrases sits, in dB:
-    /// infinite with nothing between phrases, None with no speech.
+    /// infinite with nothing between phrases, NaN with no pause between
+    /// phrases to measure, None with no speech.
     pub under_voice: Option<f64>,
 }
 
@@ -198,9 +199,12 @@ pub trait Meter {
 
 /// What the sound map plans, as far as the checks need it: the times the
 /// voice is cut, each effect's time and sound, the planned silences and the
-/// hits a picture must land on. All in seconds of the mix.
+/// hits a picture must land on, and whether music plays under the voice.
+/// All in seconds of the mix.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Planned {
+    #[serde(default)]
+    pub music: bool,
     #[serde(default)]
     pub cuts: Vec<f64>,
     #[serde(default)]
@@ -304,6 +308,26 @@ pub fn sound(m: &mut dyn Meter, mix: &Path, plan: &Planned, l: &Limits) -> Vec<O
                 "nothing between phrases".into(),
             )
         },
+        // Nonstop talk: no pause to hear the music in.
+        Some(d) if d.is_nan() => {
+            if plan.music {
+                Outcome::unmeasured(
+                    "voice over music",
+                    "no pause between phrases to hear the music in".into(),
+                )
+            } else {
+                Outcome {
+                    measured: None,
+                    ..Outcome::new(
+                        "voice over music",
+                        true,
+                        0.0,
+                        l.voice_over_music,
+                        "no music planned".into(),
+                    )
+                }
+            }
+        }
         Some(d) => Outcome::new(
             "voice over music",
             d >= l.voice_over_music,
@@ -593,7 +617,7 @@ pub struct Mockingbird {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next: u64,
-    ffmpeg: PathBuf,
+    pub(crate) ffmpeg: PathBuf,
 }
 
 impl Mockingbird {
@@ -660,7 +684,7 @@ impl Mockingbird {
     }
 
     /// A tool's text answer.
-    fn tool(&mut self, name: &str, args: Value) -> Result<String, String> {
+    pub(crate) fn tool(&mut self, name: &str, args: Value) -> Result<String, String> {
         let r = self.request("tools/call", json!({"name": name, "arguments": args}))?;
         let text = r["content"][0]["text"]
             .as_str()
@@ -773,13 +797,12 @@ fn parse_sound(text: &str) -> Result<Sound, String> {
         lufs,
         true_peak,
         sample_peak: after(text, "sample peak:").unwrap_or(true_peak),
-        // With speech, no "between phrases" line or "far under" means
-        // nothing sits between phrases.
+        // With speech: "far under" means nothing sits between phrases; no
+        // "between phrases" line means no pause to measure.
         under_voice: text.contains("% of it").then(|| {
             text.lines()
                 .find(|l| l.starts_with("between phrases:"))
-                .and_then(|l| after(l, ","))
-                .unwrap_or(f64::INFINITY)
+                .map_or(f64::NAN, |l| after(l, ",").unwrap_or(f64::INFINITY))
         }),
     })
 }
@@ -940,6 +963,7 @@ mod tests {
             }],
             silences: vec![(30.0, 31.0)],
             hits: vec![],
+            music: true,
         };
         let mut f = Fake {
             spans: vec![(20.0, 20.4, -15.0, -6.0), (30.0, 31.0, -70.0, -65.0)],
@@ -962,6 +986,7 @@ mod tests {
             }],
             silences: vec![(30.0, 31.0)],
             hits: vec![],
+            music: true,
         };
         let mut f = Fake {
             whole: Sound {
@@ -1170,6 +1195,21 @@ mod tests {
         )[2];
         assert!(v.passed && v.measured.is_none(), "{v:?}");
         assert_eq!(v.detail, "nothing between phrases");
+        // Nonstop talk: no pause, so music under it can't be heard.
+        let s = parse_sound("loudness: -14.0 LUFS integrated, range 2.0 LU, true peak -1.5 dBTP\nsample peak: -1.6 dBFS\nspeech: 100% of it, at -16.0 dBFS\n").unwrap();
+        assert!(s.under_voice.unwrap().is_nan());
+        let mut nonstop = Fake {
+            whole: s,
+            ..Fake::default()
+        };
+        let music = Planned {
+            music: true,
+            ..Planned::default()
+        };
+        let v = &sound(&mut nonstop, Path::new(MIX), &music, &LIMITS)[2];
+        assert!(!v.passed && v.measured.is_none(), "{v:?}");
+        let v = &sound(&mut nonstop, Path::new(MIX), &Planned::default(), &LIMITS)[2];
+        assert!(v.passed, "{v:?}");
         let s = parse_sound("loudness: -32.2 LUFS integrated, range 0.0 LU, true peak -28.5 dBTP\nsample peak: -28.5 dBFS\nspeech: none\n").unwrap();
         assert_eq!(s.under_voice, None);
         assert!(parse_sound("no such file").is_err());

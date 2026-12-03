@@ -12,9 +12,12 @@
 //! Agents can measure sound but not hear it, so the map's `taste` is
 //! always `unverified`: whether it feels right is the person's call.
 
+use std::fs;
+
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
+use crate::checks::{self, Planned};
 use crate::story::{Brief, Decision, Story, from_reply, text};
 use crate::video::{Error, Result, SOUND, State, Video};
 
@@ -156,6 +159,52 @@ const EPS: f64 = 0.01;
 const MAX_ITEMS: usize = 2000;
 
 impl SoundMap {
+    /// Reads the video's `sound.json`, written by the sound step after its
+    /// check.
+    pub fn read(video: &Video) -> Result<SoundMap> {
+        let path = video.dir().join(SOUND);
+        let bytes = fs::read(&path).map_err(|e| {
+            Error(format!(
+                "{} can't be read: {e}. Direct the sound first.",
+                path.display()
+            ))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error(format!(
+                "{} can't be used: {e}. Direct the sound again.",
+                path.display()
+            ))
+        })
+    }
+
+    /// What the measured checks plan against, in seconds of the mix: a cut
+    /// wherever two voice pieces are joined with no breath between, each
+    /// effect, each silence and each hit. A piece that starts or ends at a
+    /// breath isn't a cut: the voice stops there on purpose, so the 0.4 s
+    /// either side always differ (52.9 LU measured on a real mix).
+    pub fn planned(&self) -> Planned {
+        let cuts = self
+            .voice
+            .windows(2)
+            .filter(|w| w[0].breath <= EPS)
+            .map(|w| w[1].at)
+            .collect();
+        Planned {
+            music: true,
+            cuts,
+            effects: self
+                .effects
+                .iter()
+                .map(|e| checks::Effect {
+                    at: e.at,
+                    sound: name(&e.sound),
+                })
+                .collect(),
+            silences: self.silence.iter().map(|s| (s.from, s.to)).collect(),
+            hits: self.hits.iter().map(|h| h.at).collect(),
+        }
+    }
+
     /// Checks the map against its rules, the story and the brief. Says
     /// what's wrong.
     pub fn check(&self, story: &Story, brief: &Brief) -> std::result::Result<(), String> {
@@ -345,6 +394,15 @@ impl SoundMap {
     }
 }
 
+/// mockingbird's name for a generator or an effect, its file's name: the
+/// lowercase name.
+pub(crate) fn name(v: &impl Serialize) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .expect("a unit variant serialises to its name")
+}
+
 /// The sound step's agent: its task, and tools to read the folder and
 /// measure the recording. Nothing that writes, draws or makes sound.
 pub const STEP: Step = Step {
@@ -421,7 +479,7 @@ pub fn direct(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::tests::fake;
     use crate::video::{Entry, Event, LOG, STORY, read_log};
@@ -457,7 +515,7 @@ mod tests {
 
     /// The story's 20 s of words in 23 s: a breath after the hook, and
     /// the second stretch cut in two.
-    fn map() -> Value {
+    pub(crate) fn map() -> Value {
         json!({
             "length": 23.0,
             "feeling": [
@@ -482,7 +540,7 @@ mod tests {
 
     /// A video in the sound step, with its story, whose fake agent
     /// replies with `reply`.
-    fn at_sound(test: &str, reply: &str) -> (Video, PathBuf) {
+    pub(crate) fn at_sound(test: &str, reply: &str) -> (Video, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "studio-harness-sound-{test}-{}",
             std::process::id()
@@ -500,7 +558,7 @@ mod tests {
         (v, recording)
     }
 
-    fn done(v: Video, recording: PathBuf) {
+    pub(crate) fn done(v: Video, recording: PathBuf) {
         fs::remove_dir_all(v.dir()).unwrap();
         fs::remove_dir_all(recording.parent().unwrap()).unwrap();
     }
@@ -691,6 +749,34 @@ mod tests {
             assert_eq!(v.state(), State::Sound, "{name}");
             done(v, recording);
         }
+    }
+
+    #[test]
+    fn the_checks_plan_against_the_maps_cuts_effects_silences_and_hits() {
+        let m: SoundMap = serde_json::from_value(map()).unwrap();
+        let p = m.planned();
+        // Each piece has a breath after it: no joins.
+        assert_eq!(p.cuts, Vec::<f64>::new());
+        assert_eq!(
+            p.effects,
+            [checks::Effect {
+                at: 5.1,
+                sound: "whoosh".into()
+            }]
+        );
+        assert_eq!((p.silences, p.hits), (vec![(4.5, 5.0)], vec![5.1]));
+        // A cut where two pieces are joined with no breath.
+        let mut edge = map();
+        edge["voice"][0]["at"] = json!(0.0);
+        edge["voice"][2]["breath"] = json!(0.0);
+        edge["length"] = json!(21.4);
+        edge["voice"][1]["at"] = json!(4.0);
+        edge["voice"][0]["breath"] = json!(0.0);
+        edge["voice"][1]["breath"] = json!(0.0);
+        edge["voice"][2]["at"] = json!(12.0);
+        edge["length"] = json!(20.0);
+        let m: SoundMap = serde_json::from_value(edge).unwrap();
+        assert_eq!(m.planned().cuts, [4.0, 12.0]);
     }
 
     #[test]
