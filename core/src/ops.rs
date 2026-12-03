@@ -883,7 +883,7 @@ pub const OPS: &[Op] = &[
     },
     Op {
         name: "make_notes",
-        help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. Fix notes records the hand-off and nothing more: the video isn't made again yet. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
+        help: "A made video's notes, each pinned to a moment and about its sound or its picture, and each Fix notes. With text, about and at (and to for a stretch) it adds one; with remove it takes one off, unless it was handed over; with fix=yes it hands every note not yet handed over to be fixed, written with the time, where from and the person's words. Only lists them with none of these. Every answer carries the video's id. Notes are added only once the video is ready. They're kept in Studio's own notes folder, outside the video's folder where the agent writes. Fix notes records the hand-off and nothing more: the video isn't made again yet. Over MCP, add only notes the person gave in this chat, and fix only when they asked, with their words in note.",
         args: &[
             req("id", Text, "The make job's id."),
             opt("text", Text, "A note to add: what to change."),

@@ -287,7 +287,7 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     };
     assert_eq!(
         ok(&home, &["make-notes", "--id", "a1"]),
-        json!({"notes": [], "fixes": []})
+        json!({"id": "a1", "notes": [], "fixes": []})
     );
     let e = add("b2", &["--about", "sound", "--at", "3"]).unwrap_err();
     assert!(e.contains("wait until it's ready"), "{e}");
@@ -369,7 +369,10 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     // Kept in Studio's own home, outside the video's folder the agent writes.
     let saved: Value =
         serde_json::from_slice(&fs::read(home.join("notes").join("a1.json")).unwrap()).unwrap();
-    assert_eq!(saved, v);
+    assert_eq!(
+        (&saved["notes"], &saved["fixes"]),
+        (&v["notes"], &v["fixes"])
+    );
     assert!(
         !home
             .join("videos/a1")

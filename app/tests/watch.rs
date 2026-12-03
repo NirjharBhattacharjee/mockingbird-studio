@@ -68,7 +68,7 @@ fn notes(name: &str, args: &Value) -> Result<Value, String> {
     assert_eq!(args["id"], "w1");
     SENT.lock().unwrap().push(args.clone());
     let mut n = NOTES.lock().unwrap();
-    let n = n.get_or_insert_with(|| json!({"notes": [], "fixes": []}));
+    let n = n.get_or_insert_with(|| json!({"id": "w1", "notes": [], "fixes": []}));
     if let Some(text) = args["text"].as_str() {
         let id = n["notes"].as_array().unwrap().len() as u64 + 1;
         let mut note = json!({
@@ -177,7 +177,7 @@ fn slow(name: &str, _: &Value) -> Result<Value, String> {
             while *SLOW.lock().unwrap() {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Ok(json!({"notes": [], "fixes": []}))
+            Ok(json!({"id": "w3", "notes": [], "fixes": []}))
         }
         _ => base("w3", name),
     }
@@ -217,7 +217,7 @@ fn snapshots_watch() {
             json!({"id": id, "step": step, "at": at, "text": text,
                 "created": "2026-12-04T10:03:00Z", "round": 1, "state": "open"})
         };
-        let mut v = json!({"notes": [
+        let mut v = json!({"id": "w4", "notes": [
             note(1, "sound", 3.0, "Music too loud under the voice"),
             note(2, "picture", 12.0, "Cut this shot, it's blurry"),
             note(3, "picture", 31.0, "Hold the title a second longer"),

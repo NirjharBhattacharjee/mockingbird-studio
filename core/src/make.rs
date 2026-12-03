@@ -249,7 +249,8 @@ pub(crate) fn status(a: &Args, _: Via) -> Result<Value> {
 pub(crate) fn list(_: &Args, _: Via) -> Result<Value> {
     let mut makes: Vec<_> = jobs::list(None)
         .into_iter()
-        .filter(|j| j.kind == KIND)
+        // Only ids jobs::read would take become a path.
+        .filter(|j| j.kind == KIND && jobs::valid_id(&j.id))
         .collect();
     jobs::wake(&makes);
     makes.reverse();
@@ -336,7 +337,7 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
     };
     let asks = [a.has("text"), a.has("remove"), fix];
     match asks.iter().filter(|x| **x).count() {
-        0 => return Ok(json!(read()?)),
+        0 => return Ok(with_id(json!(read()?), &id)),
         1 => {}
         _ => return Err("one change at a time: text, remove or fix".into()),
     }
@@ -405,8 +406,15 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
             n.notes.push(note);
         }
         store::write_json(&path, &n)?;
-        Ok(json!(n))
+        Ok(with_id(json!(n), &id))
     })
+}
+
+/// `make_notes`'s answer with the video's id, so a reply can't be taken
+/// for another video's.
+fn with_id(mut v: Value, id: &str) -> Value {
+    v["id"] = json!(id);
+    v
 }
 
 /// A new note from `make_notes`'s text, about, at and to.

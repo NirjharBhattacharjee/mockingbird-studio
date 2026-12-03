@@ -52,6 +52,7 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
         match r.result {
             Ok(v) => {
                 state.videos = v["videos"].as_array().cloned();
+                state.forget_failed();
                 state.failed = None;
             }
             Err(e) => state.failed = Some(e),
@@ -172,6 +173,19 @@ impl Home {
             });
         });
         clicked
+    }
+
+    /// Pictures that couldn't be read are tried again: one may have been
+    /// read while it was still being written.
+    fn forget_failed(&mut self) {
+        let mut pictures = self.pictures.lock().unwrap();
+        pictures.retain(|p, t| {
+            let failed = t.is_none();
+            if failed {
+                self.started.remove(p);
+            }
+            !failed
+        });
     }
 
     /// `path`'s thumbnail once it's decoded, off the UI thread.

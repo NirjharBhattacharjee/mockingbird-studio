@@ -105,6 +105,19 @@ impl Backend {
         });
     }
 
+    /// This backend with a channel of its own: the replies to calls already
+    /// sent go nowhere, whether they're answers or refusals.
+    pub fn fresh(&self) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            ctx: self.ctx.clone(),
+            dispatch: self.dispatch,
+            tx,
+            rx,
+            pages: self.pages.clone(),
+        }
+    }
+
     /// The replies that have come in since the last call.
     pub fn replies(&self) -> Vec<Reply> {
         self.rx.try_iter().collect()

@@ -128,10 +128,9 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
 pub fn follow(ctx: &eframe::egui::Context, id: &str) {
     let page = page::<NewVideo>(ctx);
     let mut page = page.lock().unwrap();
-    // Answers about the video followed before aren't this one's.
-    page.backend.replies();
-    // ponytail: an answer still in flight for the last video can land here;
-    // `status` checks its id, the notes would need one in `make_notes`.
+    // Answers and refusals about the video followed before, still on their
+    // way, aren't this one's: they go to the old channel.
+    page.backend = page.backend.fresh();
     page.state = NewVideo {
         job: Some(id.to_string()),
         look: page.state.look,
@@ -143,6 +142,11 @@ impl NewVideo {
     /// A refusal is also a toast (see [`page`]).
     fn take(&mut self, to: &str, result: Result<Value, String>) {
         if matches!(to, "notes" | "note_add" | "notes_set") {
+            if let Ok(v) = &result
+                && v["id"].as_str() != self.job.as_deref()
+            {
+                return;
+            }
             return self.watch.take(to, result);
         }
         if matches!(to, "make" | "look_on") {

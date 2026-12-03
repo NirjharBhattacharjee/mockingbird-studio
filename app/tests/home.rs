@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use mockingbird_studio::ui::{App, Page};
+use mockingbird_studio::ui::{App, Page, keys, settings};
 use serde_json::{Value, json};
 
 fn open(dispatch: fn(&str, &Value) -> Result<Value, String>, scale: f32) -> Harness<'static, App> {
@@ -47,7 +47,7 @@ fn picture() -> &'static PathBuf {
 }
 
 /// A made video `w1` with a picture, and `r1` still making, newer.
-fn two(name: &str, _: &Value) -> Result<Value, String> {
+fn two(name: &str, args: &Value) -> Result<Value, String> {
     let job = |id: &str, state: &str, line: &str| {
         json!({
             "id": id, "kind": "make", "state": state,
@@ -64,7 +64,7 @@ fn two(name: &str, _: &Value) -> Result<Value, String> {
              "video": "/home/videos/w1/attempts/1/video.mp4"},
         ]}),
         "look_setting" => json!({"studio_picks": true}),
-        "make_notes" => json!({"notes": [], "fixes": []}),
+        "make_notes" => json!({"id": args["id"], "notes": [], "fixes": []}),
         "make_status" => json!({
             "job": job("w1", "done", "A tip on cutting pauses"), "state": "ready",
             "tries": 1, "frames": [], "recent": [],
@@ -175,6 +175,111 @@ fn home_shows_it_is_reading_until_the_list_comes() {
     h.run_steps(2);
     h.get_by_label("Reading your videos…");
     until(&mut h, "the videos", |h| shows(h, "Why the build broke"));
+}
+
+/// Two made videos: `a1` and `b1`.
+fn made(name: &str, args: &Value) -> Result<Value, String> {
+    let id = args["id"].as_str().unwrap_or_default();
+    Ok(match name {
+        "make_list" => json!({"videos": [
+            {"id": "b1", "line": "Video B", "job": "done", "state": "ready",
+             "created": "2026-12-04T11:00:00Z", "video": "/home/videos/b1/video.mp4"},
+            {"id": "a1", "line": "Video A", "job": "done", "state": "ready",
+             "created": "2026-12-04T10:00:00Z", "video": "/home/videos/a1/video.mp4"},
+        ]}),
+        "make_status" => json!({
+            "job": {"id": id, "kind": "make", "state": "done",
+                    "created": "2026-12-04T10:00:00Z"},
+            "state": "ready", "tries": 1, "frames": [], "recent": [],
+            "video": format!("/home/videos/{id}/video.mp4"),
+        }),
+        "make_notes" => json!({"id": id, "notes": [], "fixes": []}),
+        _ => json!({}),
+    })
+}
+
+/// Opens Video A, and while its notes are on their way, Video B: what A's
+/// answer said mustn't show on B.
+fn switch_while_a_answers(
+    dispatch: fn(&str, &Value) -> Result<Value, String>,
+) -> Harness<'static, App> {
+    let mut h = open(dispatch, 1.0);
+    until(&mut h, "the videos", |h| shows(h, "Video A"));
+    h.get_by_label("Video A").click_accesskit();
+    until(&mut h, "A's Watch", |h| shows(h, "Reading the notes…"));
+    h.get_by_label("🏠  Home").click_accesskit();
+    until(&mut h, "Home", |h| shows(h, "Video B"));
+    h.get_by_label("Video B").click_accesskit();
+    until(&mut h, "B's notes", |h| {
+        shows(h, "No notes yet. Press n to pin one where the video is.")
+    });
+    // A's answer comes in after this.
+    let end = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+        h.step();
+    }
+    h.get_by_label("No notes yet. Press n to pin one where the video is.");
+    h
+}
+
+#[test]
+fn notes_for_the_last_video_arriving_late_are_dropped() {
+    fn late(name: &str, args: &Value) -> Result<Value, String> {
+        if name == "make_notes" && args["id"] == "a1" {
+            std::thread::sleep(Duration::from_millis(500));
+            return Ok(json!({"id": "a1", "fixes": [], "notes": [
+                {"id": 1, "step": "sound", "at": 1.0, "text": "A's note",
+                 "created": "2026-12-04T10:03:00Z", "round": 1, "state": "open"},
+            ]}));
+        }
+        made(name, args)
+    }
+    let h = switch_while_a_answers(late);
+    assert!(!shows(&h, "A's note"));
+}
+
+#[test]
+fn a_refusal_for_the_last_video_arriving_late_is_dropped() {
+    fn refused(name: &str, args: &Value) -> Result<Value, String> {
+        if name == "make_notes" && args["id"] == "a1" {
+            std::thread::sleep(Duration::from_millis(500));
+            return Err("A's notes are broken".into());
+        }
+        made(name, args)
+    }
+    let h = switch_while_a_answers(refused);
+    assert!(!shows(&h, "Couldn't read the notes: A's notes are broken."));
+}
+
+#[test]
+fn the_clip_keys_register_while_the_window_opens_on_home() {
+    fn live(name: &str, _: &Value) -> Result<Value, String> {
+        Ok(match name {
+            "stream_status" => json!({
+                "project": "/streams/s",
+                "live": {"state": "live", "started": "2026-12-04T10:00:00Z"},
+                "plan": [],
+            }),
+            "live_settings" => json!({
+                "folder": "/streams",
+                "keys": {"1": "Ctrl+Alt+1", "3": "Ctrl+Alt+3", "5": "Ctrl+Alt+5"},
+                "encoder": "obs",
+            }),
+            "make_list" => json!({"videos": []}),
+            _ => json!({}),
+        })
+    }
+    let mut h = open(live, 1.0);
+    until(&mut h, "the live settings", |h| {
+        settings::with(&h.ctx, |s, _| s.live.is_object())
+    });
+    until(&mut h, "the clip keys", |h| {
+        keys::with(&h.ctx, |k| !k.on.is_empty())
+    });
+    assert_eq!(h.state().page, Page::Home);
+    let on: Vec<&str> = keys::with(&h.ctx, |k| k.on.iter().map(|(m, _)| *m).collect());
+    assert_eq!(on, ["1", "3", "5"]);
 }
 
 /// Home's images for the PR, at 2x, into `target/snapshots/`.

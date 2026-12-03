@@ -93,10 +93,15 @@ fn save(job: &Job) -> Result<()> {
     store::write(&job_dir(&job.id).join("job.toml"), job)
 }
 
+/// Whether `id` is one this module could have made: hex digits and `-`.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 /// A job by id. Ids are made here, so anything else is refused before it
 /// becomes a path.
 pub fn read(id: &str) -> Result<Job> {
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    if !valid_id(id) {
         return Err(format!("no job {id:?}"));
     }
     let path = job_dir(id).join("job.toml");
