@@ -372,6 +372,7 @@ mod tests {
         .unwrap();
         LookSetting::save(&setting, false).unwrap();
         let off = "\"Studio picks the look\" is off";
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut cases = vec![
             (v.dir().with_extension("never-set.json"), off),
             (setting.clone(), off),
