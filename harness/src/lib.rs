@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod checks;
+pub mod making;
 pub mod mix;
 pub mod picture;
 pub mod sound;

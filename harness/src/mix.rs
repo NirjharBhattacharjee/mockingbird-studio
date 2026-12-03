@@ -200,11 +200,7 @@ pub fn make(
     let answer = tools
         .tool("render", json!({"project": path(&project), "sound": true}))
         .map_err(failed)?;
-    let rendered = answer
-        .split(" (")
-        .next()
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.starts_with(&work) && p.is_file())
+    let rendered = rendered(&answer, &work)
         .ok_or_else(|| failed(format!("mockingbird's render answered {answer:?}")))?;
     video.progress(State::Sound, "mix rendered")?;
     let wav = work.join("mix.wav");
@@ -251,6 +247,16 @@ pub fn make(
         )));
     }
     Ok(times)
+}
+
+/// The file mockingbird's `render` answered with, if it's one inside
+/// `within`: its answer is the path, then the length in brackets.
+pub(crate) fn rendered(answer: &str, within: &Path) -> Option<PathBuf> {
+    answer
+        .split(" (")
+        .next()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.starts_with(within) && p.is_file())
 }
 
 /// A check's result in a sentence's words: its name, number, limit and
