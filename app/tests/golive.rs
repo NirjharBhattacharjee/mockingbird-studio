@@ -718,6 +718,8 @@ fn a_key_set_while_reconnecting_is_used_on_the_next_try() {
     h.end();
     let log = fs::read_to_string(h.root.join("encoder/log.txt")).unwrap();
     assert!(!log.contains("SECRET"), "{log}");
+}
+
 /// Issue #225: mid-stream, a key the Keychain can't read doesn't stop the
 /// encoder starting again. Its output fails and says why; the stream records.
 #[test]
@@ -741,9 +743,9 @@ fn an_unreadable_key_doesnt_stop_a_restart() {
 }
 
 /// Issue #225: an encoder that goes live just after the restart stopped
-/// waiting for it is kept: it's listed, and the platforms are saved. A
-/// stand-in holds the encoder's lock, stays in its preview through the
-/// wait, and goes live once it's told to stop.
+/// waiting for it is kept: it's listed, the platforms are saved, and it's
+/// never sent a stop. A stand-in holds the encoder's lock, stays in its
+/// preview through record's 5 second wait, and goes live a moment after.
 #[test]
 fn an_encoder_live_just_after_the_wait_is_kept() {
     let (url, _conns) = ingest(|_, _| Rules::default());
@@ -757,16 +759,21 @@ fn an_encoder_live_just_after_the_wait_is_kept() {
     let lock = fs::File::create(dir.join("lock")).unwrap();
     lock.lock().unwrap();
     fs::write(dir.join("lock"), std::process::id().to_string()).unwrap();
+    let sent = |name: &str| {
+        fs::read_dir(dir.join("commands")).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(name))
+        })
+    };
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|t| {
         t.spawn(|| {
-            let mut live = false;
+            let mut recorded: Option<std::time::Instant> = None;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                live = live
-                    || fs::read_dir(dir.join("commands")).is_ok_and(|d| {
-                        d.flatten()
-                            .any(|e| e.file_name().to_string_lossy().ends_with("-stop.json"))
-                    });
+                if recorded.is_none() && sent("-record.json") {
+                    recorded = Some(std::time::Instant::now());
+                }
+                let live = recorded.is_some_and(|r| r.elapsed() > Duration::from_millis(5600));
                 let mut s = json!({
                     "state": if live { "live" } else { "preview" },
                     "pid": std::process::id(),
@@ -774,16 +781,18 @@ fn an_encoder_live_just_after_the_wait_is_kept() {
                 });
                 if live {
                     s["recording"] = json!({"folder": h.project, "path": "late.mp4"});
+                    s["outputs"] = json!([{"platform": "b", "state": "connecting"}]);
                 }
                 fs::write(dir.join("status.json.tmp"), s.to_string()).unwrap();
                 fs::rename(dir.join("status.json.tmp"), dir.join("status.json")).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(100));
             }
         });
         let v = h.start(&["--platforms", "b"]);
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         let v = v.unwrap();
         assert_eq!(v["restarted"], true, "{v}");
+        assert!(!sent("-stop.json"), "a stop was sent");
         assert!(h.toml().contains("platforms = [\"b\"]"), "{}", h.toml());
         assert!(h.toml().contains("late.mp4"), "{}", h.toml());
     });
