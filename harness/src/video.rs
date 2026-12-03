@@ -6,6 +6,10 @@
 //! the new one. On a restart, [`Video::open`] replays the log and the video
 //! carries on from the step it was in; steps already logged as finished
 //! aren't run again.
+//!
+//! Replay believes the log: a hand-edited `log.jsonl` is taken at its word.
+//! The rules in [`Video::go`] hold for what the harness logs, not for what
+//! someone types into the file.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -124,7 +128,14 @@ pub enum Event {
     /// A new try, made in `attempts/<n>/`.
     Try { n: u32 },
     /// A measured check. `what` names the file it checked, such as `mix.wav`.
-    Check { what: String, passed: bool },
+    /// A passed check of the mix carries the stamp of the mix and the sound
+    /// map it passed with.
+    Check {
+        what: String,
+        passed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stamp: Option<String>,
+    },
     /// What a step cost.
     Usage {
         step: State,
@@ -161,8 +172,9 @@ pub struct Video {
     state: State,
     fix: Option<String>,
     tries: u32,
-    /// A passed check of the mix since the sound step last started.
-    mix_passed: bool,
+    /// The stamp of the mix that passed its checks since the sound step last
+    /// started, if one did.
+    mix_passed: Option<String>,
     /// A try started since the making step last started.
     tried: bool,
 }
@@ -184,7 +196,7 @@ impl Video {
             state: State::Queued,
             fix: None,
             tries: 0,
-            mix_passed: false,
+            mix_passed: None,
             tried: false,
         };
         video.log(Event::State {
@@ -198,6 +210,12 @@ impl Video {
     /// crash cut short, and carries on from the step it was in.
     pub fn open(dir: &Path) -> Result<Video> {
         let path = dir.join(LOG);
+        if !path.exists() {
+            return Err(Error(format!(
+                "No video in {}. Create one, or pick the right folder.",
+                dir.display()
+            )));
+        }
         let (entries, good) = read_log(&path)?;
         let len = fs::metadata(&path).map_err(|e| io_error(&path, e))?.len();
         if good < len {
@@ -212,7 +230,7 @@ impl Video {
             state: State::Queued,
             fix: None,
             tries: 0,
-            mix_passed: false,
+            mix_passed: None,
             tried: false,
         };
         for entry in &entries {
@@ -255,8 +273,15 @@ impl Video {
     }
 
     /// Writes one of the folder's files so a crash leaves the old one or the
-    /// new one.
+    /// new one. The sound map and the mix are written only in the sound step:
+    /// a bad picture never changes the mix.
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        if (name == SOUND || name == MIX) && self.state != State::Sound {
+            return Err(Error(format!(
+                "{name} is written only in the sound step, and the video is in {}. Send the video back to the sound step to change it.",
+                self.state
+            )));
+        }
         let path = self.dir.join(name);
         write_atomic(&path, bytes).map_err(|e| io_error(&path, e))
     }
@@ -265,6 +290,10 @@ impl Video {
     pub fn new_try(&mut self) -> Result<PathBuf> {
         let n = self.tries + 1;
         let dir = self.dir.join(ATTEMPTS).join(n.to_string());
+        // A crash before the try was logged leaves its folder: start it empty.
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+        }
         fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
         self.log(Event::Try { n })?;
         Ok(dir)
@@ -280,7 +309,7 @@ impl Video {
                 match from.next() {
                     [] => "Start it again in a new folder.".to_string(),
                     next => format!(
-                        "From {from} it goes to {}, failed or cancelled.",
+                        "From {from} it goes to {}; fail() or cancel() stops it.",
                         next.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
                     ),
                 }
@@ -300,10 +329,17 @@ impl Video {
             ));
         }
         // D12: no frame is drawn before the mix passes its checks.
-        if matches!(to, State::Shots | State::Making) && !self.mix_passed {
-            return Err(Error(format!(
-                "No shot is planned or drawn before the mix passes its checks. Check {MIX} and log a passed check first."
-            )));
+        if matches!(to, State::Shots | State::Making) {
+            let Some(passed) = &self.mix_passed else {
+                return Err(Error(format!(
+                    "No shot is planned or drawn before the mix passes its checks. Check {MIX} and log a passed check first."
+                )));
+            };
+            if *passed != self.mix_stamp()? {
+                return Err(Error(format!(
+                    "{MIX} or {SOUND} changed after the mix passed its checks. Check {MIX} again first."
+                )));
+            }
         }
         self.log(Event::State { to, fix: None })
     }
@@ -333,8 +369,68 @@ impl Video {
         self.log(Event::State { to, fix })
     }
 
-    /// Appends one line to `log.jsonl` and flushes it to disk.
-    pub fn log(&mut self, event: Event) -> Result<()> {
+    /// Logs a choice an agent or the harness made, and why.
+    pub fn decision(&mut self, what: &str, why: &str) -> Result<()> {
+        self.log(Event::Decision {
+            what: what.into(),
+            why: why.into(),
+        })
+    }
+
+    /// Logs a measured check of one of the folder's files. A passed check of
+    /// the mix holds only for the mix and sound map it was made on.
+    pub fn check(&mut self, what: &str, passed: bool) -> Result<()> {
+        let stamp = if what == MIX && passed {
+            Some(self.mix_stamp()?)
+        } else {
+            None
+        };
+        self.log(Event::Check {
+            what: what.into(),
+            passed,
+            stamp,
+        })
+    }
+
+    /// Logs what a step cost.
+    pub fn usage(
+        &mut self,
+        step: State,
+        seconds: f64,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Result<()> {
+        self.log(Event::Usage {
+            step,
+            seconds,
+            input_tokens,
+            output_tokens,
+        })
+    }
+
+    /// The size and modified time of the mix and the sound map: any write
+    /// changes it, whoever made it.
+    // ponytail: a rewrite of the same size within one tick of the file
+    // system's clock (a second on FAT) keeps the stamp; hash the files if
+    // that ever matters.
+    fn mix_stamp(&self) -> Result<String> {
+        let mut stamp = String::new();
+        for name in [MIX, SOUND] {
+            let path = self.dir.join(name);
+            let meta = fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+            let modified = meta
+                .modified()
+                .map_err(|e| io_error(&path, e))?
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            stamp += &format!("{name} {} {modified};", meta.len());
+        }
+        Ok(stamp)
+    }
+
+    /// Appends one line to `log.jsonl` and flushes it to disk. Private: state
+    /// changes and tries go through [`Video::go`] and [`Video::new_try`].
+    fn log(&mut self, event: Event) -> Result<()> {
         let path = self.dir.join(LOG);
         let at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -361,7 +457,7 @@ impl Video {
         match event {
             Event::State { to, fix } => {
                 match to {
-                    State::Sound => self.mix_passed = false,
+                    State::Sound => self.mix_passed = None,
                     State::Making => self.tried = false,
                     _ => {}
                 }
@@ -372,7 +468,11 @@ impl Video {
                 self.tries = *n;
                 self.tried = true;
             }
-            Event::Check { what, passed } if what == MIX => self.mix_passed = *passed,
+            Event::Check {
+                what,
+                passed,
+                stamp,
+            } if what == MIX => self.mix_passed = stamp.clone().filter(|_| *passed),
             _ => {}
         }
     }
@@ -415,11 +515,7 @@ mod tests {
     }
 
     fn check_mix(v: &mut Video, passed: bool) {
-        v.log(Event::Check {
-            what: MIX.into(),
-            passed,
-        })
-        .unwrap();
+        v.check(MIX, passed).unwrap();
     }
 
     /// Takes a new video through story and sound to the shots.
@@ -490,13 +586,86 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_check_holds_only_for_the_mix_it_checked() {
+        for name in [MIX, SOUND] {
+            let dir = folder("stamp");
+            let mut v = Video::create(&dir, b"{}").unwrap();
+            v.go(State::Story).unwrap();
+            v.write(STORY, b"{}").unwrap();
+            v.go(State::Sound).unwrap();
+            v.write(SOUND, b"{}").unwrap();
+            v.write(MIX, b"RIFF").unwrap();
+            check_mix(&mut v, true);
+            v.write(name, b"RIFF, made again").unwrap();
+            let err = v.go(State::Shots).unwrap_err();
+            assert_eq!(
+                err.0,
+                "mix.wav or sound.json changed after the mix passed its checks. Check mix.wav again first."
+            );
+            assert!(Video::open(&dir).unwrap().go(State::Shots).is_err());
+            check_mix(&mut v, true);
+            v.go(State::Shots).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_mix_and_sound_map_are_written_only_in_the_sound_step() {
+        let dir = folder("sound-only");
+        let mut v = Video::create(&dir, b"{}").unwrap();
+        v.go(State::Story).unwrap();
+        let err = v.write(SOUND, b"{}").unwrap_err();
+        assert_eq!(
+            err.0,
+            "sound.json is written only in the sound step, and the video is in story. Send the video back to the sound step to change it."
+        );
+        drop(v);
+        let mut v = to_shots(&folder("sound-only-2"));
+        assert!(v.write(MIX, b"RIFF").is_err());
+        assert!(v.write(SOUND, b"{}").is_err());
+        v.write(PLAN, b"{}").unwrap();
+        v.go(State::Making).unwrap();
+        assert!(v.write(MIX, b"RIFF").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(v.dir()).unwrap();
+    }
+
+    #[test]
+    fn a_try_left_by_a_crash_starts_empty() {
+        let dir = folder("try");
+        let mut v = to_shots(&dir);
+        v.write(PLAN, b"{}").unwrap();
+        v.go(State::Making).unwrap();
+        // The process died after making attempts/1/ and before logging it.
+        let left = dir.join(ATTEMPTS).join("1");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("half.mp4"), b"cut sh").unwrap();
+        assert_eq!(v.new_try().unwrap(), left);
+        assert_eq!(fs::read_dir(&left).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn opening_a_folder_with_no_video_says_so() {
+        let dir = folder("none");
+        let err = Video::open(&dir).unwrap_err();
+        assert_eq!(
+            err.0,
+            format!(
+                "No video in {}. Create one, or pick the right folder.",
+                dir.display()
+            )
+        );
+    }
+
+    #[test]
     fn illegal_changes_are_refused_with_what_to_do() {
         let dir = folder("illegal");
         let mut v = Video::create(&dir, b"{}").unwrap();
         let err = v.go(State::Shots).unwrap_err();
         assert_eq!(
             err.0,
-            "A video can't go from queued to shots. From queued it goes to story, failed or cancelled."
+            "A video can't go from queued to shots. From queued it goes to story; fail() or cancel() stops it."
         );
         assert!(v.go(State::Failed).is_err(), "failing goes through fail()");
         v.go(State::Story).unwrap();
@@ -547,13 +716,7 @@ mod tests {
     fn a_torn_last_log_line_is_dropped_and_the_log_carries_on() {
         let dir = folder("torn");
         let mut v = to_shots(&dir);
-        v.log(Event::Usage {
-            step: State::Sound,
-            seconds: 12.5,
-            input_tokens: 900,
-            output_tokens: 300,
-        })
-        .unwrap();
+        v.usage(State::Sound, 12.5, 900, 300).unwrap();
         drop(v);
         // The process dies halfway through logging the move to making.
         let log = dir.join(LOG);
