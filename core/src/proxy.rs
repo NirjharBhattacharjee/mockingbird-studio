@@ -178,6 +178,14 @@ fn ffprobe(bin: &Path, file: &Path, timeout: Duration) -> Option<Value> {
     serde_json::from_slice(&out).ok()
 }
 
+/// `file`'s length in seconds, read by ffprobe in 10 seconds at most.
+/// `None` without ffprobe or when it can't read the file.
+pub(crate) fn duration(file: &Path) -> Option<f64> {
+    let bin = find("ffprobe", &mut vec![])?;
+    let probe = ffprobe(&bin, file, Duration::from_secs(10))?;
+    probe["format"]["duration"].as_str()?.parse().ok()
+}
+
 /// Records each audio and video output's `duration`, in seconds. Returns
 /// the paths the player can't play. Without ffprobe, or for a file it can't
 /// read in 10 seconds, nothing is recorded and the submit goes on.

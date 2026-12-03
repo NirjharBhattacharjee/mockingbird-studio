@@ -242,3 +242,139 @@ fn a_make_that_cant_start_mockingbird_fails_saying_so() {
         "{s}"
     );
 }
+
+/// A make job `id` whose video's log says it got to `state`, written by
+/// hand: no agent runs.
+fn made(home: &Path, id: &str, state: &str) {
+    let job = home.join("jobs").join(id);
+    fs::create_dir_all(&job).unwrap();
+    fs::write(
+        job.join("job.toml"),
+        format!(
+            "id = {id:?}\nkind = \"make\"\ntool = \"harness\"\ncommand = [\"x\"]\nstate = \"done\"\ncreated = \"2026-12-04T10:00:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    let video = home.join("videos").join(id);
+    fs::create_dir_all(&video).unwrap();
+    fs::write(
+        video.join("log.jsonl"),
+        format!(
+            "{{\"at_ms\":1,\"kind\":\"state\",\"to\":\"queued\"}}\n{{\"at_ms\":2,\"kind\":\"try\",\"n\":1}}\n{{\"at_ms\":3,\"kind\":\"state\",\"to\":{state:?}}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
+    let home = home("notes");
+    made(&home, "a1", "ready");
+    made(&home, "b2", "making");
+    // An ffprobe that says every video is 10 seconds long.
+    let probe = home.join("ffprobe");
+    script(&probe, r#"echo '{"format":{"duration":"10.000"}}'"#);
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!("ffprobe = {probe:?}\n{config}"),
+    )
+    .unwrap();
+    let add = |id: &str, more: &[&str]| {
+        let mut args = vec!["make-notes", "--id", id, "--text", "Music too loud"];
+        args.extend(more);
+        cli(&home, &args)
+    };
+    assert_eq!(
+        ok(&home, &["make-notes", "--id", "a1"]),
+        json!({"notes": [], "fixes": []})
+    );
+    let e = add("b2", &["--about", "sound", "--at", "3"]).unwrap_err();
+    assert!(e.contains("wait until it's ready"), "{e}");
+    let e = add("a1", &["--about", "colour", "--at", "3"]).unwrap_err();
+    assert!(e.contains("sound or picture"), "{e}");
+    let e = add("a1", &["--about", "sound"]).unwrap_err();
+    assert!(e.contains("at:"), "{e}");
+    let e = add("a1", &["--about", "sound", "--at", "5", "--to", "4"]).unwrap_err();
+    assert!(e.contains("after at"), "{e}");
+    for past in [&["--at", "12"][..], &["--at", "8", "--to", "11"]] {
+        let e = add("a1", &[&["--about", "sound"][..], past].concat()).unwrap_err();
+        assert!(e.contains("past the video's end (10.0 s)"), "{e}");
+    }
+    let e = err(&home, &["make-notes", "--id", "nope"]);
+    assert!(e.contains("no job"), "{e}");
+
+    add("a1", &["--about", "sound", "--at", "3.5", "--to", "6"]).unwrap();
+    let v = ok(
+        &home,
+        &[
+            "make-notes",
+            "--id",
+            "a1",
+            "--text",
+            "Cut this shot",
+            "--about",
+            "picture",
+            "--at",
+            "9",
+        ],
+    );
+    let notes = v["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        (&notes[0]["step"], &notes[0]["at"], &notes[0]["to"]),
+        (&json!("sound"), &json!(3.5), &json!(6.0))
+    );
+    assert_eq!(
+        (&notes[1]["id"], &notes[1]["round"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(notes[1]["via"], "cli");
+    let v = ok(&home, &["make-notes", "--id", "a1", "--remove", "2"]);
+    assert_eq!(v["notes"].as_array().unwrap().len(), 1);
+
+    // Over MCP, Fix notes is the person's ask: their words, or no hand-off.
+    let mut c = Client::start(&home);
+    let r = c.request(
+        "tools/call",
+        json!({"name": "make_notes", "arguments": {"id": "a1", "remove": 1.5}}),
+    );
+    assert!(r.to_string().contains("remove: a note's id"), "{r}");
+    let r = c.request(
+        "tools/call",
+        json!({"name": "make_notes", "arguments": {"id": "a1", "fix": "yes"}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let (v, _) = c.call(
+        "make_notes",
+        json!({"id": "a1", "fix": "yes", "note": "fix the music note"}),
+    );
+    let fix = &v["fixes"][0];
+    assert_eq!(
+        (&fix["notes"], &fix["via"], &fix["note"]),
+        (&json!([1]), &json!("mcp"), &json!("fix the music note"))
+    );
+    assert!(
+        fix["at"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .is_ok()
+    );
+    let e = err(&home, &["make-notes", "--id", "a1", "--remove", "1"]);
+    assert!(e.contains("handed over"), "{e}");
+    let e = err(&home, &["make-notes", "--id", "a1", "--fix", "yes"]);
+    assert!(e.contains("no notes to fix"), "{e}");
+
+    // Kept in Studio's own home, outside the video's folder the agent writes.
+    let saved: Value =
+        serde_json::from_slice(&fs::read(home.join("notes").join("a1.json")).unwrap()).unwrap();
+    assert_eq!(saved, v);
+    assert!(
+        !home
+            .join("videos/a1")
+            .read_dir()
+            .unwrap()
+            .any(|e| { e.unwrap().file_name() != "log.jsonl" })
+    );
+}

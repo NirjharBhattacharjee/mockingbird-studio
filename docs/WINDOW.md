@@ -285,6 +285,17 @@ its folder, and links to Activity. With "Studio picks the look" off, the
 page says so and offers to switch it on (`look_setting`). A refusal shows
 under the form as a sentence.
 
+### Watch
+
+Once a make is ready, the page plays it in the shared player, with its
+notes beside it. `n` pins a note where the video is (`i` and `o` mark a
+stretch), the note says whether it's about the sound or the picture, and
+Enter adds it. Fix notes hands every note not yet handed over to be fixed.
+All of it goes through `make_notes`, which keeps the notes and each
+hand-off, with its time, in Studio's own `notes/` folder, outside the
+video's folder where the agent writes. Fix notes records the hand-off
+only; making the video again from the notes is C5.
+
 ### Videos
 
 The original pipeline, with the same features as the old Projects view.

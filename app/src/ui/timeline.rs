@@ -1,5 +1,5 @@
-//! The player's controls, the strip and the notes panel, shared by Review
-//! and (M7-7a) a video's step page. Nothing here calls an operation: the
+//! The player's controls, the strip and the notes panel, shared by Review,
+//! (M7-7a) a video's step page and Watch. Nothing here calls an operation: the
 //! page writes what [`Marks::panel`] hands back with `note_add`, and the
 //! `redo` [`send_back`] hands back.
 
@@ -321,6 +321,19 @@ impl Marks {
         }
     }
 
+    /// The note's words, given the focus after n.
+    pub fn field(&mut self, ui: &mut Ui, hint: &str) -> egui::Response {
+        let field = ui.add(
+            TextEdit::singleline(&mut self.text)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY),
+        );
+        if std::mem::take(&mut self.focus) {
+            field.request_focus();
+        }
+        field
+    }
+
     /// The notes on this file, each time a button that seeks; what i and o
     /// marked; the three usual notes and a free one. Returns where to seek
     /// and the note to write.
@@ -363,14 +376,7 @@ impl Marks {
         if let Some(hint) = self.hint {
             ui.label(RichText::new(hint).color(theme::WARN));
         }
-        let field = ui.add(
-            TextEdit::singleline(&mut self.text)
-                .hint_text("What to change")
-                .desired_width(f32::INFINITY),
-        );
-        if std::mem::take(&mut self.focus) {
-            field.request_focus();
-        }
+        let field = self.field(ui, "What to change");
         let typed = self.text.trim().to_string();
         let said = |words: &str| {
             [words, &typed]
