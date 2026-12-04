@@ -511,3 +511,168 @@ fn make_list_is_every_make_newest_first_with_a_picture() {
     let (v, _) = c.call("make_list", json!({}));
     assert_eq!(v["videos"], list);
 }
+
+#[test]
+fn blind_pairs_hide_which_is_which_until_the_choice_and_report_it() {
+    let home = home("pairs");
+    let serve = |id: &str, prompt: &str| {
+        made(&home, id, "ready");
+        let dir = home.join("videos").join(id);
+        let mut log = fs::read_to_string(dir.join("log.jsonl")).unwrap();
+        log += &format!(
+            "{{\"at_ms\":4,\"kind\":\"progress\",\"step\":\"story\",\"what\":\"x\",\"role\":\"story\",\"prompt\":{prompt:?}}}\n"
+        );
+        fs::write(dir.join("log.jsonl"), log).unwrap();
+        fs::create_dir_all(dir.join("attempts/1")).unwrap();
+        fs::write(dir.join("attempts/1/video.mp4"), id).unwrap();
+    };
+    serve("a1", "v1");
+    assert_eq!(
+        ok(&home, &["pairs", "next"]),
+        json!({"pair": null, "made": 1})
+    );
+    serve("b2", "v2");
+
+    let p = ok(&home, &["pairs", "next"]);
+    let pair = p["pair"].as_str().unwrap().to_string();
+    let (a, b) = (p["a"].as_str().unwrap(), p["b"].as_str().unwrap());
+    // Neither the reply nor the files' names say which video is which.
+    let said = p.to_string();
+    assert!(!said.contains("a1") && !said.contains("b2"), "{said}");
+    assert_eq!(
+        a,
+        home.join("pairs")
+            .join(&pair)
+            .join("A.mp4")
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(
+        b,
+        home.join("pairs")
+            .join(&pair)
+            .join("B.mp4")
+            .to_str()
+            .unwrap()
+    );
+    let a_is = fs::read_to_string(a).unwrap();
+    assert_eq!(
+        fs::read_to_string(b).unwrap(),
+        if a_is == "a1" { "b2" } else { "a1" }
+    );
+    // Asked again before a choice: the same pair, not a new shuffle.
+    assert_eq!(ok(&home, &["pairs", "next"]), p);
+
+    let e = err(
+        &home,
+        &[
+            "pairs", "choose", "--pair", &pair, "--pick", "A", "--by", "Sam",
+        ],
+    );
+    assert!(e.contains("reason"), "{e}");
+    let e = err(
+        &home,
+        &[
+            "pairs", "choose", "--pair", "nope", "--pick", "A", "--reason", "x", "--by", "Sam",
+        ],
+    );
+    assert!(e.contains("isn't the one open"), "{e}");
+    let c = ok(
+        &home,
+        &[
+            "pairs",
+            "choose",
+            "--pair",
+            &pair,
+            "--pick",
+            "a",
+            "--reason",
+            "Tighter cut",
+            "--by",
+            "Sam",
+        ],
+    );
+    let saved = &c["saved"];
+    assert_eq!(
+        (&saved["pick"], &saved["reason"], &saved["by"]),
+        (&json!("A"), &json!("Tighter cut"), &json!("Sam"))
+    );
+    assert_eq!(saved["a"]["video"], a_is);
+    assert!(saved["at"].as_str().is_some());
+    assert!(!home.join("pairs").join(&pair).exists());
+    let e = err(
+        &home,
+        &[
+            "pairs", "choose", "--pair", &pair, "--pick", "B", "--reason", "x", "--by", "Sam",
+        ],
+    );
+    assert!(e.contains("no pair is open"), "{e}");
+
+    // A second pair, a tie by someone else.
+    let p = ok(&home, &["pairs", "next"]);
+    let pair = p["pair"].as_str().unwrap();
+    ok(
+        &home,
+        &[
+            "pairs", "choose", "--pair", pair, "--pick", "tie", "--reason", "Same", "--by", "Ana",
+        ],
+    );
+
+    let r = ok(&home, &["pairs", "report"]);
+    assert_eq!(
+        (
+            &r["pairs"],
+            &r["people"],
+            &r["a_wins"],
+            &r["b_wins"],
+            &r["ties"]
+        ),
+        (&json!(2), &json!(2), &json!(1), &json!(0), &json!(1))
+    );
+    let (won, lost) = if a_is == "a1" {
+        ("a1", "b2")
+    } else {
+        ("b2", "a1")
+    };
+    let (v1, v2) = if a_is == "a1" {
+        ("v1", "v2")
+    } else {
+        ("v2", "v1")
+    };
+    let row = |list: &Value, key: &str, want: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x[key] == want)
+            .cloned()
+            .unwrap()
+    };
+    let tally = |x: Value| (x["wins"].clone(), x["losses"].clone(), x["ties"].clone());
+    assert_eq!(
+        tally(row(&r["videos"], "video", won)),
+        (json!(1), json!(0), json!(1))
+    );
+    assert_eq!(
+        tally(row(&r["videos"], "video", lost)),
+        (json!(0), json!(1), json!(1))
+    );
+    assert_eq!(
+        tally(row(&r["prompts"], "version", v1)),
+        (json!(1), json!(0), json!(1))
+    );
+    assert_eq!(
+        tally(row(&r["prompts"], "version", v2)),
+        (json!(0), json!(1), json!(1))
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("pairs.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    // The same over MCP.
+    let mut c = Client::start(&home);
+    let (v, _) = c.call("pairs", json!({"action": "report"}));
+    assert_eq!(v, r);
+}
