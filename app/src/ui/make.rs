@@ -90,6 +90,9 @@ pub struct NewVideo {
     fixing: bool,
     /// The mix, once it passed its checks (C4a).
     mix: Playhead,
+    /// `run_report`'s answer once the make ended, and whether it was asked.
+    run: Option<Value>,
+    run_asked: bool,
 }
 
 /// Where a followed make is.
@@ -131,6 +134,16 @@ pub fn show(ui: &mut Ui) -> Option<Go> {
         if state.status_failed.is_none() {
             ui.ctx().request_repaint_after(POLL);
         }
+    }
+    // Its run, read once it ends; a fix that starts reads it again after.
+    if state.phase() == Phase::Running {
+        state.run_asked = false;
+    } else if let Some(id) = &state.job
+        && state.status.is_some()
+        && !state.run_asked
+    {
+        state.run_asked = true;
+        backend.quiet("run_report", json!({"id": id}), "run");
     }
     // A job that ended takes its mix's player with it: no Pause shows then.
     if state.phase() != Phase::Running && state.mix.path().is_some() {
@@ -210,6 +223,7 @@ impl NewVideo {
                     });
             }
             ("jobs", _) => {}
+            ("run", Ok(v)) => self.run = Some(v),
             ("make", Ok(v)) => {
                 self.job = v["job"]["id"].as_str().map(str::to_string);
                 // Shown at once, before the first make_status answers.
@@ -264,7 +278,11 @@ impl NewVideo {
 
     fn ui(&mut self, ui: &mut Ui, send: &mut dyn FnMut(&str, Value, &'static str)) -> Option<Go> {
         if self.job.is_some() {
-            return self.making(ui, send);
+            // Scrolls, so an open Run section fits under a ready video.
+            return ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| self.making(ui, send))
+                .inner;
         }
         // With the brand asked, the form can be taller than the window.
         ScrollArea::vertical()
@@ -522,6 +540,15 @@ impl NewVideo {
                 go = Some(Go::Activity);
             }
         });
+        // Below the buttons, so its arrival doesn't move them.
+        if phase != Phase::Running
+            && let Some(run) = &self.run
+        {
+            ui.add_space(theme::GAP);
+            ui.collapsing("Run: time and usage per step", |ui| {
+                run_table(ui, &run["runs"][0]["run"])
+            });
+        }
         go
     }
 
@@ -680,6 +707,72 @@ fn took(s: &Value, phase: &Phase) -> Option<String> {
     };
     let secs = end.duration_since(started).as_secs_f64();
     Some(format!("{word} {}", clock(secs)))
+}
+
+/// One run from `run_report`: each step's time and what its agent runs
+/// reported, then the totals and the times to the first mix, the first
+/// frame and the finished video. What wasn't reported says so.
+fn run_table(ui: &mut Ui, run: &Value) {
+    let time = |v: &Value| v.as_f64().map_or("not yet".to_string(), clock);
+    ui.label(
+        RichText::new(format!(
+            "First mix {}   First frame {}   Finished {}",
+            time(&run["first_mix"]),
+            time(&run["first_frame"]),
+            time(&run["finished"])
+        ))
+        .color(theme::DIM),
+    );
+    ui.add_space(4.0);
+    let row = |ui: &mut Ui, name: &str, c: &Value| {
+        ui.label(name);
+        ui.label(RichText::new(clock(c["seconds"].as_f64().unwrap_or(0.0))).monospace());
+        let runs = c["runs"].as_u64().unwrap_or(0);
+        ui.label(RichText::new(runs.to_string()).monospace());
+        for (key, usd) in [
+            ("input_tokens", false),
+            ("output_tokens", false),
+            ("cost_usd", true),
+        ] {
+            let text = match (runs, c[key].as_f64()) {
+                (0, _) => "–".to_string(),
+                (_, None) => "not reported".to_string(),
+                (_, Some(n)) if usd => format!("${n:.2}"),
+                (_, Some(n)) => format!("{n}"),
+            };
+            ui.label(RichText::new(text).monospace());
+        }
+        ui.end_row();
+    };
+    eframe::egui::Grid::new("run")
+        .num_columns(6)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for h in [
+                "Step",
+                "Time",
+                "Agent runs",
+                "Tokens in",
+                "Tokens out",
+                "Cost",
+            ] {
+                ui.label(RichText::new(h).color(theme::DIM));
+            }
+            ui.end_row();
+            for s in run["steps"].as_array().into_iter().flatten() {
+                let name = s["step"].as_str().unwrap_or_default();
+                let word = match name {
+                    "queued" => "Waiting",
+                    "redoing" => "Fixing",
+                    _ => STEPS
+                        .iter()
+                        .find(|(n, ..)| *n == name)
+                        .map_or(name, |(_, w, _)| w),
+                };
+                row(ui, word, s);
+            }
+            row(ui, "Total", &run["total"]);
+        });
 }
 
 /// A row of choices, one picked, each reachable with Tab.

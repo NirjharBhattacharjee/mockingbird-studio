@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use studio_harness::checks::{Blank, LIMITS, Meter, Picture, Planned, Sound, Word};
-use studio_harness::video::{MIX, SOUND, STORY, State, Video};
+use studio_harness::video::{MIX, SOUND, STORY, Spent, State, Video};
 
 /// Answers one measurement of the whole mix.
 struct Fake(f64);
@@ -45,7 +45,7 @@ fn the_public_api_cant_reach_the_shots_without_a_passed_mix() {
     v.write(SOUND, b"{}").unwrap();
     v.write(MIX, b"RIFF").unwrap();
     v.decision("skip the checks", "in a hurry").unwrap();
-    v.usage(State::Sound, None, 1.0, 1, 1).unwrap();
+    v.usage(State::Sound, None, 1.0, Spent::default()).unwrap();
     v.check(STORY, true).unwrap();
     v.check(MIX, false).unwrap();
     for to in [State::Shots, State::Making, State::Checking, State::Ready] {

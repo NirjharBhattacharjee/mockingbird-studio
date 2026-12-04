@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::video::{Error, LOG, Result, State, Video};
+use crate::video::{Error, LOG, Result, Spent, State, Video};
 
 /// The built-in tools a step may give the agent. `--restricted` keeps them
 /// inside the video's folder.
@@ -312,6 +312,7 @@ pub fn run_in(
             .collect(),
         init: false,
         result: None,
+        spent: Spent::default(),
     };
     let mut stopped = loop {
         match lines.recv_timeout(TICK) {
@@ -345,7 +346,16 @@ pub fn run_in(
         }
     }
     let status = child.wait();
-    match stopped {
+    // Every run's wall time is logged, however it ended. The run's own
+    // error comes first.
+    let version = task.version();
+    let logged = video.usage(
+        step,
+        Some((task.role, &version)),
+        started.elapsed().as_secs_f64(),
+        seen.spent,
+    );
+    let outcome = match stopped {
         Some(Stop::Cancelled) => Ok(Outcome::Cancelled),
         Some(Stop::Late) => Err(Error(format!(
             "The agent took longer than {} on the {step} step and was stopped. Run the step again, or give it more time.",
@@ -353,7 +363,8 @@ pub fn run_in(
         ))),
         Some(Stop::Refused(e)) => Err(e),
         None => ended(status, seen, &last_line(&errs), step, name),
-    }
+    };
+    outcome.and_then(|o| logged.map(|()| o))
 }
 
 enum Stop {
@@ -375,6 +386,8 @@ struct Seen {
     init: bool,
     /// Its result: whether it's an error, and its words.
     result: Option<(bool, String)>,
+    /// What its result said it used.
+    spent: Spent,
 }
 
 impl Seen {
@@ -515,17 +528,15 @@ impl Seen {
                 Ok(())
             }
             Some("result") => {
-                let u = &v["usage"];
-                let tokens = |k: &str| u[k].as_u64().unwrap_or(0);
-                video.usage(
-                    step,
-                    by,
-                    v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-                    tokens("input_tokens")
-                        + tokens("cache_creation_input_tokens")
-                        + tokens("cache_read_input_tokens"),
-                    tokens("output_tokens"),
-                )?;
+                let n = |k: &str| v["usage"][k].as_u64();
+                // The cache counts are left out when nothing was cached.
+                let cached = n("cache_creation_input_tokens").unwrap_or(0)
+                    + n("cache_read_input_tokens").unwrap_or(0);
+                self.spent = Spent {
+                    input_tokens: n("input_tokens").map(|i| i + cached),
+                    output_tokens: n("output_tokens"),
+                    cost_usd: v["total_cost_usd"].as_f64(),
+                };
                 let text = v["result"].as_str().unwrap_or("").trim().to_string();
                 self.result = Some((v["is_error"] == true, text));
                 Ok(())
@@ -1051,7 +1062,7 @@ pub(crate) mod tests {
                     {"type": "tool_use", "name": "mcp__mockingbird__transcribe", "input": {}}]}}));
                 say(
                     json!({"type": "result", "subtype": "success", "is_error": false,
-                    "result": "story.json written", "duration_ms": 1500,
+                    "result": "story.json written", "duration_ms": 1500, "total_cost_usd": 0.25,
                     "usage": {"input_tokens": 100, "cache_read_input_tokens": 5, "output_tokens": 20}}),
                 );
             }
@@ -1209,7 +1220,13 @@ pub(crate) mod tests {
         }
 
         let (entries, _) = read_log(&v.dir().join(LOG)).unwrap();
-        let logged: Vec<_> = entries.into_iter().map(|e| e.event).skip(2).collect();
+        let mut logged: Vec<_> = entries.into_iter().map(|e| e.event).skip(2).collect();
+        // Its wall time, as the harness timed it, not what the agent said.
+        let Some(Event::Usage { seconds, .. }) = logged.last_mut() else {
+            panic!("no usage: {logged:?}")
+        };
+        assert!(*seconds > 0.0 && *seconds != 1.5, "{seconds}");
+        *seconds = 0.0;
         let progress = |what: &str| Event::Progress {
             step: State::Story,
             what: what.into(),
@@ -1226,13 +1243,36 @@ pub(crate) mod tests {
                     step: State::Story,
                     role: Some("story".into()),
                     prompt: Some(STEP.version()),
-                    seconds: 1.5,
-                    input_tokens: 105,
-                    output_tokens: 20
+                    seconds: 0.0,
+                    input_tokens: Some(105),
+                    output_tokens: Some(20),
+                    cost_usd: Some(0.25),
                 },
             ]
         );
         fs::remove_dir_all(v.dir()).unwrap();
+    }
+
+    #[test]
+    fn a_run_that_reports_no_usage_logs_its_time_and_nothing_made_up() {
+        for mode in ["noresult", "refused"] {
+            let mut v = video(&format!("unreported-{mode}"));
+            let agent = fake(mode, Duration::from_secs(60));
+            assert!(run(&agent, &mut v, &STEP, &[], &[], &Cancel::default()).is_err());
+            let (entries, _) = read_log(&v.dir().join(LOG)).unwrap();
+            match &entries.last().unwrap().event {
+                Event::Usage {
+                    step: State::Story,
+                    seconds,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
+                    ..
+                } => assert!(*seconds > 0.0),
+                e => panic!("{mode}: {e:?}"),
+            }
+            fs::remove_dir_all(v.dir()).unwrap();
+        }
     }
 
     fn call(name: &str, input: Value) -> Agent {

@@ -676,3 +676,52 @@ fn blind_pairs_hide_which_is_which_until_the_choice_and_report_it() {
     let (v, _) = c.call("pairs", json!({"action": "report"}));
     assert_eq!(v, r);
 }
+
+#[test]
+fn run_report_shows_a_run_and_compares_two_without_guessing() {
+    let home = home("run-report");
+    let log = |id: &str, usage: &str| {
+        made(&home, id, "story");
+        let dir = home.join("videos").join(id);
+        let mut log = fs::read_to_string(dir.join("log.jsonl")).unwrap();
+        log += &format!(
+            "{{\"at_ms\":2003,\"kind\":\"usage\",\"step\":\"story\",\"seconds\":2.0{usage}}}\n{{\"at_ms\":4003,\"kind\":\"state\",\"to\":\"ready\"}}\n"
+        );
+        fs::write(dir.join("log.jsonl"), log).unwrap();
+    };
+    // One agent reported its usage; the other didn't.
+    log(
+        "a1",
+        ",\"input_tokens\":120,\"output_tokens\":30,\"cost_usd\":0.5",
+    );
+    log("b2", "");
+
+    let v = ok(&home, &["run-report", "--id", "a1", "--other", "b2"]);
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    let (a, b) = (&runs[0], &runs[1]);
+    assert_eq!(a["id"], "a1");
+    assert_eq!(b["id"], "b2");
+    assert_eq!(a["run"]["finished"], 4.002);
+    assert_eq!(a["run"]["first_mix"], Value::Null);
+    let story = &a["run"]["steps"][1];
+    assert_eq!(story["step"], "story");
+    assert_eq!(story["seconds"], 4.0);
+    assert_eq!(story["runs"], 1);
+    assert_eq!(story["input_tokens"], 120);
+    assert_eq!(a["run"]["total"]["cost_usd"], 0.5);
+    let story = &b["run"]["steps"][1];
+    assert_eq!(story["runs"], 1);
+    assert_eq!(
+        story["input_tokens"],
+        Value::Null,
+        "not reported, not guessed"
+    );
+    assert_eq!(b["run"]["total"]["output_tokens"], Value::Null);
+
+    // The same over MCP.
+    let mut c = Client::start(&home);
+    let (one, _) = c.call("run_report", json!({"id": "a1"}));
+    assert_eq!(one["runs"], json!([a]));
+    assert!(err(&home, &["run-report", "--id", "../x"]).contains("isn't a video's id"));
+}

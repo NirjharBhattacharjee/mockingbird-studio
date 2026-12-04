@@ -28,6 +28,8 @@ use crate::story::{Brief, brand_data};
 use crate::video::{ATTEMPTS, Error, MIX, Result, State, Video};
 use crate::write_atomic;
 
+/// The progress logged once mockingbird has rendered a try's picture.
+pub const PICTURE_RENDERED: &str = "picture rendered";
 /// The made video, in its try's folder.
 pub const VIDEO: &str = "video.mp4";
 /// The agent's mockingbird project, in its try's folder.
@@ -256,7 +258,7 @@ pub fn make(
         .map_err(failed)?;
     let picture = rendered(&answer, &dir)
         .ok_or_else(|| failed(format!("mockingbird's render answered {answer:?}")))?;
-    video.progress(State::Making, "picture rendered", None)?;
+    video.progress(State::Making, PICTURE_RENDERED, None)?;
     let out = dir.join(VIDEO);
     tools
         .ffmpeg(&[

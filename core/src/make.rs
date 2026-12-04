@@ -25,6 +25,7 @@ use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
 use studio_harness::prompts;
 use studio_harness::redo::{self, About, Makers};
+use studio_harness::run;
 use studio_harness::story::{Brand, Brief, Length};
 use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
 
@@ -139,6 +140,22 @@ pub(crate) fn prompt_compare(a: &Args, _: Via) -> Result<Value> {
         "videos": logs.len(),
         "versions": prompts::compare(&role, &[&x, &y], &logs),
     }))
+}
+
+/// The `run_report` operation: one video's run, or two side by side.
+pub(crate) fn run_report(a: &Args, _: Via) -> Result<Value> {
+    let one = |id: String| -> Result<Value> {
+        if !jobs::valid_id(&id) {
+            return Err(format!("{id:?} isn't a video's id"));
+        }
+        let (entries, _) = read_log(&video_dir(&id).join(LOG)).map_err(|e| e.0)?;
+        Ok(json!({"id": id, "run": run::report(&entries)}))
+    };
+    let mut runs = vec![one(a.text("id"))?];
+    if let Some(other) = a.opt("other") {
+        runs.push(one(other)?);
+    }
+    Ok(json!({"runs": runs}))
 }
 
 fn video_dir(id: &str) -> PathBuf {

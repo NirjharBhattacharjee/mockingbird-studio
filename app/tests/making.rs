@@ -204,6 +204,57 @@ fn a_failed_video_says_what_to_do() {
     h.get_by_label("Make another");
 }
 
+static RUN_ASKED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// j8 ended; `run_report` gives its run, the sound step's agent not having
+/// reported its output tokens or cost.
+fn ran(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "make_status" => failed(name, args).map(|mut s| {
+            s["job"] = job("j8", "failed");
+            s
+        }),
+        "run_report" => {
+            RUN_ASKED.lock().unwrap().push(args.clone());
+            let cost = |s: f64, runs: u32, i: Value, o: Value, usd: Value| json!({"seconds": s, "runs": runs, "input_tokens": i, "output_tokens": o, "cost_usd": usd});
+            let step = |name: &str, c: Value| {
+                let mut c = c;
+                c["step"] = json!(name);
+                c
+            };
+            Ok(json!({"runs": [{"id": "j8", "run": {
+                "steps": [
+                    step("queued", cost(1.0, 0, json!(null), json!(null), json!(null))),
+                    step("story", cost(42.0, 1, json!(12000), json!(800), json!(0.5))),
+                    step("sound", cost(65.0, 1, json!(9000), json!(null), json!(null))),
+                ],
+                "first_mix": 100.0, "first_frame": null, "finished": null,
+                "total": cost(108.0, 2, json!(21000), json!(null), json!(null)),
+            }}]}))
+        }
+        _ => base(name, json!([job("j8", "running")])),
+    }
+}
+
+#[test]
+fn an_ended_make_shows_its_run_and_what_wasnt_reported() {
+    let mut h = open(ran, 1.0);
+    until(&mut h, "the run", |h| {
+        shows(h, "Run: time and usage per step")
+    });
+    assert_eq!(*RUN_ASKED.lock().unwrap(), [json!({"id": "j8"})]);
+    h.get_by_label("Run: time and usage per step").click();
+    until(&mut h, "the table", |h| shows(h, "Tokens in"));
+    h.get_by_label("First mix 1:40   First frame not yet   Finished not yet");
+    h.get_by_label("Waiting");
+    h.get_by_label("Story");
+    h.get_by_label("12000");
+    h.get_by_label("$0.50");
+    h.get_by_label("Total");
+    h.get_by_label("1:48");
+    assert_eq!(h.query_all_by_label("not reported").count(), 4);
+}
+
 fn unreadable(name: &str, _: &Value) -> Result<Value, String> {
     match name {
         "make_status" => Err("no job \"j3\"".into()),
@@ -406,4 +457,46 @@ fn snapshots_making() {
     let mut h = open(unreadable, 2.0);
     until(&mut h, "the error", |h| shows(h, "Try again"));
     snap(&mut h, "error");
+}
+
+/// The Run section for the PR: closed under a ready video, and open under
+/// a failed one.
+#[cfg(feature = "snapshots")]
+#[test]
+fn snapshots_run() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/snapshots");
+    std::fs::create_dir_all(dir).unwrap();
+    let snap = |h: &mut Harness<App>, name: &str| {
+        h.run_steps(3);
+        h.state_mut().toasts.clear();
+        h.run_steps(1);
+        h.render()
+            .unwrap()
+            .save(format!("{dir}/run-{name}.png"))
+            .unwrap();
+    };
+    fn ready_ran(name: &str, a: &Value) -> Result<Value, String> {
+        match name {
+            "run_report" => ran(name, a),
+            _ => ready(name, a),
+        }
+    }
+    let mut h = open(ready_ran, 2.0);
+    until(&mut h, "the run", |h| {
+        shows(h, "Run: time and usage per step")
+    });
+    snap(&mut h, "ready");
+    h.get_by_label("Run: time and usage per step")
+        .click_accesskit();
+    until(&mut h, "the table", |h| shows(h, "Tokens in"));
+    h.get_by_label("Total").scroll_to_me();
+    snap(&mut h, "ready-open");
+    let mut h = open(ran, 2.0);
+    until(&mut h, "the run", |h| {
+        shows(h, "Run: time and usage per step")
+    });
+    h.get_by_label("Run: time and usage per step")
+        .click_accesskit();
+    until(&mut h, "the table", |h| shows(h, "Tokens in"));
+    snap(&mut h, "open");
 }
