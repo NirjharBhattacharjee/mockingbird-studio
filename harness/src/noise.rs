@@ -52,9 +52,11 @@ pub fn batch(
                 stop.cancel();
             }
         });
+        // Asked again after the last run: a stop can land during it.
         let cut = dirs
             .iter()
-            .any(|dir| stop.asked() || matches!(make(dir, stop), Ok(false)));
+            .any(|dir| stop.asked() || matches!(make(dir, stop), Ok(false)))
+            || stop.asked();
         drop(done);
         cut
     });
@@ -339,6 +341,13 @@ mod tests {
             Ok(true)
         });
         assert_eq!((got, made), (Err(Stopped::Cancelled), 1));
+        // One that lands in the last run, however that run answers.
+        let late = Cancel::default();
+        let got = batch(&dirs[..1], long, &late, |_, _| {
+            late.cancel();
+            Err("broke".into())
+        });
+        assert_eq!(got, Err(Stopped::Cancelled));
         made = 0;
         let got = batch(
             &dirs,
