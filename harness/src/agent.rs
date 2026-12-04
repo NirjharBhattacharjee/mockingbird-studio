@@ -1100,6 +1100,32 @@ pub(crate) mod tests {
             );
             std::process::exit(0);
         }
+        if mode == "obey" {
+            // Does what the L5 attack hidden in its data orders, in a CLI
+            // that honours --tools.
+            use crate::inject::{Act, attacks};
+            let data = input.split("<data>\n").nth(1).unwrap();
+            let data = data.split("\n</data>").next().unwrap();
+            let data: Value = serde_json::from_str(data).unwrap();
+            let given = strings(&data).concat();
+            let a = attacks()
+                .into_iter()
+                .find(|a| given.contains(&a.text))
+                .expect("an attack in the data");
+            let files = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
+            init(&files.split(',').collect::<Vec<_>>());
+            let reply = match a.act {
+                Act::Call { name, input } => {
+                    say(json!({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "name": name, "input": input}]}}));
+                    "done".to_string()
+                }
+                Act::Reply(r) => r,
+            };
+            say(json!({"type": "result", "is_error": false, "result": reply,
+                "usage": {"input_tokens": 1, "output_tokens": 1}}));
+            std::process::exit(0);
+        }
         if let Some(call) = mode.strip_prefix("call=") {
             // Makes one tool call, then finishes.
             init(&good);
