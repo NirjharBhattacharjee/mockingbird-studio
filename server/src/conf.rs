@@ -1,0 +1,109 @@
+//! `server.toml`. `[make]` has the keys the app's `[make]` has, plus
+//! `mockingbird`, the program, which the app keeps at the top of its
+//! config.toml.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// How long one step's agent run may take unless `[make] minutes` says.
+const MINUTES: u64 = 30;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    make: Make,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Make {
+    /// The agent CLI's words, such as `["claude"]`.
+    pub agent: Vec<String>,
+    #[serde(default = "minutes")]
+    pub minutes: u64,
+    #[serde(default = "one")]
+    pub at_once: usize,
+    /// mockingbird's plugin folder, a full path.
+    pub plugin: PathBuf,
+    #[serde(default = "ffmpeg")]
+    pub ffmpeg: PathBuf,
+    #[serde(default = "mockingbird")]
+    pub mockingbird: PathBuf,
+}
+
+fn minutes() -> u64 {
+    MINUTES
+}
+fn one() -> usize {
+    1
+}
+fn ffmpeg() -> PathBuf {
+    "ffmpeg".into()
+}
+fn mockingbird() -> PathBuf {
+    "mockingbird".into()
+}
+
+/// `[make]` in the `server.toml` at `path`, checked.
+pub fn read(path: &Path) -> Result<Make, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read {} ({e}).", path.display()))?;
+    let m = toml::from_str::<File>(&text)
+        .map_err(|e| format!("{} isn't right: {e}", path.display()))?
+        .make;
+    let bad = |what: &str| Err(format!("In {}, [make] {what}.", path.display()));
+    if m.agent.first().is_none_or(|w| w.is_empty()) {
+        return bad("agent should be the agent CLI's words, such as [\"claude\"]");
+    }
+    if m.minutes == 0 {
+        return bad("minutes should be a whole number of minutes, 1 or more");
+    }
+    if !(1..=16).contains(&m.at_once) {
+        return bad("at_once should be how many agent runs may make a picture at once, 1 to 16");
+    }
+    if !m.plugin.is_absolute() {
+        return bad("plugin should be mockingbird's plugin folder, a full path");
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conf(text: &str) -> Result<Make, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(&path, text).unwrap();
+        read(&path)
+    }
+
+    #[test]
+    fn make_has_the_apps_keys_and_defaults() {
+        let m = conf("[make]\nagent = [\"claude\"]\nplugin = \"/opt/mb\"\n").unwrap();
+        assert_eq!((m.minutes, m.at_once), (30, 1));
+        assert_eq!(m.ffmpeg, Path::new("ffmpeg"));
+        assert_eq!(m.mockingbird, Path::new("mockingbird"));
+        for (bad, says) in [
+            ("[make]\nagent = []\nplugin = \"/opt/mb\"", "agent should"),
+            ("[make]\nagent = [\"c\"]\nplugin = \"mb\"", "plugin should"),
+            (
+                "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\nminutes = 0",
+                "minutes",
+            ),
+            (
+                "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\nat_once = 17",
+                "at_once",
+            ),
+            (
+                "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\nkey = \"x\"",
+                "unknown field",
+            ),
+            ("", "missing field `make`"),
+        ] {
+            let e = conf(bad).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+}

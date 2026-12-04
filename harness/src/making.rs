@@ -96,7 +96,7 @@ impl LookSetting {
 
     /// The setting at `path`, if it's on. Refuses a file in the video's
     /// folder: the agent can write there.
-    fn on(path: &Path, video: &Video) -> Result<LookSetting> {
+    pub fn on(path: &Path, video: &Video) -> Result<LookSetting> {
         let off = Error(
             "\"Studio picks the look\" is off, and only you approve a video's look, so nothing was made. Switch on \"Studio picks the look\" in Studio's settings, then make the video again."
                 .into(),
