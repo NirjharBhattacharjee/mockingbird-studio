@@ -4266,6 +4266,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "studio-server"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "studio-harness",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -46,6 +46,13 @@ jobs:
       - run: cargo fmt --check -p studio-harness
       - run: cargo clippy --locked -p studio-harness --all-targets -- -D warnings
       - run: cargo test --locked -p studio-harness
+      # The cloud worker (docs/CLOUD.md) runs on Linux; it isn't built for Windows.
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check -p studio-server
+      - if: runner.os == 'Linux'
+        run: cargo clippy --locked -p studio-server --all-targets -- -D warnings
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p studio-server
 
   # The one required check. A job skipped because a job it needs failed counts
   # as passing, so this runs always and fails unless both passed.
