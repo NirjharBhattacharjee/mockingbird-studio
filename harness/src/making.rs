@@ -368,31 +368,33 @@ fn in_parts(
     }
     let inputs: Vec<&Path> = known.iter().map(PathBuf::as_path).collect();
     let stop = cancel.child();
-    let shared = Mutex::new(&mut *video);
-    let ended: Vec<_> = thread::scope(|s| {
-        let runs: Vec<_> = jobs
-            .iter()
-            .map(|(folder, shots, part)| {
-                let project = path(&folder.join(PROJECT));
-                let (shared, stop, inputs) = (&shared, &stop, &inputs);
-                s.spawn(move || {
-                    let mut data = data.to_vec();
-                    data.extend([
-                        ("shots", shots.as_str()),
-                        ("project", project.as_str()),
-                        ("part", part.as_str()),
-                    ]);
-                    let out = run_shared(agent, shared, folder, &STEP, &data, inputs, stop);
-                    if !matches!(out, Ok(Outcome::Done(_))) {
-                        stop.cancel();
-                    }
-                    out
+    // The lock lives only in this block: the video is used again after it.
+    let ended: Vec<_> = {
+        let shared = Mutex::new(&mut *video);
+        thread::scope(|s| {
+            let runs: Vec<_> = jobs
+                .iter()
+                .map(|(folder, shots, part)| {
+                    let project = path(&folder.join(PROJECT));
+                    let (shared, stop, inputs) = (&shared, &stop, &inputs);
+                    s.spawn(move || {
+                        let mut data = data.to_vec();
+                        data.extend([
+                            ("shots", shots.as_str()),
+                            ("project", project.as_str()),
+                            ("part", part.as_str()),
+                        ]);
+                        let out = run_shared(agent, shared, folder, &STEP, &data, inputs, stop);
+                        if !matches!(out, Ok(Outcome::Done(_))) {
+                            stop.cancel();
+                        }
+                        out
+                    })
                 })
-            })
-            .collect();
-        runs.into_iter().map(|r| r.join()).collect()
-    });
-    drop(shared);
+                .collect();
+            runs.into_iter().map(|r| r.join()).collect()
+        })
+    };
     let mut cancelled = false;
     for out in ended {
         match out.unwrap_or_else(|p| std::panic::resume_unwind(p))? {
