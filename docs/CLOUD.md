@@ -281,6 +281,12 @@ part of the required `checks` job: it's a slow suite.
 Done when: a green run is linked with its timings, and a second run shows
 the cache was used. Whatever Chrome needed to start on the runner is
 written into this document.
+Chrome on the runner: nothing beyond the installer. `models pull chrome`
+fetches the pinned `chrome-headless-shell` for linux64, mockingbird starts
+it with `--no-sandbox`, and `ubuntu-latest` already has the libraries it
+loads. The installer runs from a clone at the pinned tag, so it stays on
+that tag rather than moving to the latest release. The Ubuntu packages
+are `ffmpeg` and `espeak-ng`; git, curl and unzip are already there.
 
 **D2a The store, people and the first routes.** `serve`, the database,
 `user add` and `user remove`, the bearer check, `POST /videos`,
