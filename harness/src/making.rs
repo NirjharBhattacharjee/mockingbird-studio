@@ -183,6 +183,8 @@ pub fn make(
     if !redo.is_empty()
         && let Some(last) = (1..video.tries())
             .rev()
+            // A fix that was put back isn't built on.
+            .filter(|n| !video.undone(*n))
             .map(|n| video.dir().join(ATTEMPTS).join(n.to_string()).join(PROJECT))
             .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
     {

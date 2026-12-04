@@ -74,7 +74,13 @@ pub fn sound(
             return give_up(
                 video,
                 format!(
-                    "The mix still fails after {TRIES} tries: {why}. Listen to {MIX} and direct the sound yourself, or start the video again with another line."
+                    "The mix still fails after {TRIES} tries: {why}. {}",
+                    next(
+                        video,
+                        &format!(
+                            "Listen to {MIX} and direct the sound yourself, or start the video again with another line."
+                        )
+                    )?
                 ),
             );
         }
@@ -208,7 +214,7 @@ pub fn notes(
     rest.push((from, map.length));
     rest.retain(|(a, b)| b - a >= SHORTEST);
     let fix = Fixing {
-        before: video.tries(),
+        before: video.on(),
         rest,
     };
     let json = serde_json::to_vec_pretty(notes).expect("notes always serialise");
@@ -274,7 +280,7 @@ pub fn notes(
             return give_up(
                 video,
                 format!(
-                    "The new sound changes more than the notes: {}. Nothing was drawn. The video before the fix is kept in {ATTEMPTS}/{}/{VIDEO}; start the video again with another line.",
+                    "The new sound changes more than the notes: {}. Nothing was drawn, and the video is back as it was before the fix ({ATTEMPTS}/{}/{VIDEO}). Pin the notes on the sound more narrowly, then fix them again.",
                     past.join("; "),
                     fix.before
                 ),
@@ -372,7 +378,7 @@ pub fn check(
                     return give_up(
                         video,
                         format!(
-                            "The fix changed the video outside the notes: {}. The video before the fix is kept in {was}; watch the two, then start the video again with another line.",
+                            "The fix changed the video outside the notes: {}. The video is back as it was before the fix ({was}); add a note saying more, then fix it again.",
                             what.join("; ")
                         ),
                     );
@@ -439,7 +445,13 @@ pub fn check(
                 return give_up(
                     video,
                     format!(
-                        "The picture still fails after {TRIES} tries: {what}. Watch {made} and make those shots yourself, or start the video again with another line."
+                        "The picture still fails after {TRIES} tries: {what}. {}",
+                        next(
+                            video,
+                            &format!(
+                                "Watch {made} and make those shots yourself, or start the video again with another line."
+                            )
+                        )?
                     ),
                 );
             }
@@ -550,10 +562,32 @@ fn events(video: &Video) -> Result<Vec<Event>> {
 /// The log since the video was last ready: a fix's own.
 fn since_ready(video: &Video) -> Result<Vec<Event>> {
     let mut all = events(video)?;
-    let ready = all
-        .iter()
-        .rposition(|e| matches!(e, Event::State { to, .. } if *to == State::Ready));
+    let ready = all.iter().rposition(|e| {
+        matches!(e, Event::State { to, .. } if *to == State::Ready)
+            || matches!(e, Event::Restore { .. })
+    });
     Ok(all.split_off(ready.map_or(0, |i| i + 1)))
+}
+
+/// What to do after a piece ran out of tries: in a fix, the video goes back
+/// as it was before it; otherwise `then`.
+fn next(video: &Video, then: &str) -> Result<String> {
+    let fixing = events(video)?.iter().any(|e| {
+        matches!(
+            e,
+            Event::State {
+                to: State::Ready,
+                ..
+            } | Event::Restore { .. }
+        )
+    });
+    Ok(match fixing {
+        true => {
+            "The video is back as it was before the fix; add a note saying more, then fix it again."
+                .into()
+        }
+        false => then.into(),
+    })
 }
 
 fn give_up<T>(video: &mut Video, fix: String) -> Result<T> {
@@ -1202,13 +1236,33 @@ mod tests {
         let err = got.unwrap_err();
         assert!(
             err.0.starts_with(
-                "The new sound changes more than the notes: the shot from 0 to 5.1 s. Nothing was drawn."
+                "The new sound changes more than the notes: the shot from 0 to 5.1 s. Nothing was drawn, and the video is back"
             ),
             "{err}"
         );
-        assert!(err.0.contains("kept in attempts/1/video.mp4"), "{err}");
+        assert!(
+            err.0
+                .contains("back as it was before the fix (attempts/1/video.mp4)"),
+            "{err}"
+        );
         // No shots planned, no try made after the sound's.
         assert_eq!((v.state(), v.tries()), (State::Failed, 2));
+        // C5a: put back on the video before the fix, with why.
+        assert_ne!(
+            fs::read(v.dir().join(SOUND)).unwrap(),
+            map().to_string().as_bytes()
+        );
+        v.restore(&err.0).unwrap();
+        assert_eq!((v.state(), v.on()), (State::Ready, 1));
+        assert_eq!(v.fix(), Some(err.0.as_str()));
+        assert_eq!(
+            fs::read(v.dir().join(SOUND)).unwrap(),
+            map().to_string().as_bytes()
+        );
+        assert_eq!(fs::read(v.dir().join(MIX)).unwrap(), b"RIFF");
+        v.mix_ok().unwrap();
+        // The next fix has its own tries again.
+        assert!(mix_checks(&v).unwrap().is_empty());
         done(v, recording);
     }
 
@@ -1254,7 +1308,11 @@ mod tests {
             ),
             "{err}"
         );
-        assert!(err.0.contains("kept in attempts/1/video.mp4"), "{err}");
+        assert!(
+            err.0
+                .contains("back as it was before the fix (attempts/1/video.mp4)"),
+            "{err}"
+        );
         assert_eq!(v.state(), State::Failed);
         assert!(!compared(&v)[0].1);
         done(v, recording);

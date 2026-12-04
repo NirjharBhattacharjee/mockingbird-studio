@@ -319,7 +319,7 @@ fn a_changed_title_goes_back_as_a_note_and_posts_nothing() {
 #[cfg(feature = "snapshots")]
 #[test]
 fn snapshot() {
-    use eframe::egui::{Event, Modifiers, PointerButton, pos2};
+    use eframe::egui::{Event, Modifiers, PointerButton};
     let title = "Building the clip editor live";
     let (_root, dir) = stream(title);
     let decide = json!({"project": dir, "path": "clips/01.mp4", "decision": "keep"});
