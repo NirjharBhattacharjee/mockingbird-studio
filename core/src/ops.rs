@@ -1019,6 +1019,39 @@ pub const OPS: &[Op] = &[
         run: crate::trial::reviewer_trial,
     },
     Op {
+        name: "noise",
+        help: "Measures how much making a video varies by chance (L4). start queues a noise job that makes the same brief runs times (3 unless set), one after another, each a separate video made as make makes one, in videos/<job id>-<n>/. A run that fails doesn't stop the rest. job_cancel and the batch's time limit (minutes, 120 a run unless set; [make] minutes still limits each agent step) stop the whole batch. It needs what make needs, \"Studio picks the look\" on included. Refused while a stream is live or a preview runs, and a stream doesn't start while one runs. Over MCP, start only when the person asked for it in this chat, with their words in note. report gives the job's state and error, every run (passed, failed with why, cancelled, unfinished or not_run, its tries, seconds and cost, from its video's log), the count of each, the pass rate out of all the runs, and the spread (n, low, high) of pass (1 or 0) and, over passed runs, of tries, seconds and cost. compare takes two noise jobs of the same recording, line, length and layout, id and other, and says for each measure \"no change\" unless the two spreads don't meet, each with 3 or more values; pass is also no change if any run on either side was cancelled or didn't finish.",
+        args: &[
+            pos("action", "start, report or compare."),
+            opt("recording", Text, "start: the recording, a file's path."),
+            opt(
+                "line",
+                Text,
+                "start: one line saying what the video should be.",
+            ),
+            opt("length", Text, "start: seconds, as make takes it."),
+            opt("layout", Text, "start: the shape, as make takes it."),
+            opt(
+                "runs",
+                Number,
+                "start: how many times, 1 to 20. 3 unless set.",
+            ),
+            opt(
+                "minutes",
+                Number,
+                "start: the whole batch's time limit. 120 a run unless set.",
+            ),
+            opt("id", Text, "report and compare: the noise job's id."),
+            opt("other", Text, "compare: the second noise job's id."),
+            opt(
+                "note",
+                Text,
+                "start: the person's words asking for the runs. Needed over MCP.",
+            ),
+        ],
+        run: crate::noise::noise,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1911,6 +1944,7 @@ mod tests {
                 "prompt_compare",
                 "pairs",
                 "reviewer_trial",
+                "noise",
                 "preview",
             ]
         );

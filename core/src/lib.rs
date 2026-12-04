@@ -13,6 +13,7 @@ pub mod make;
 pub mod mcp;
 pub mod mockingbird;
 pub mod niche;
+pub mod noise;
 pub mod obs;
 pub mod ops;
 pub mod output;

@@ -833,3 +833,81 @@ fn run_report_shows_a_run_and_compares_two_without_guessing() {
     assert_eq!(one["runs"], json!([a]));
     assert!(err(&home, &["run-report", "--id", "../x"]).contains("isn't a video's id"));
 }
+
+/// L4: the batch is one job over the make path. Its agent fails the first
+/// run and hangs in the second, which is cancelled with the third.
+#[test]
+fn noise_runs_are_one_job_and_every_run_is_counted() {
+    let home = home("noise");
+    ok(&home, &["look-setting", "--on", "yes"]);
+    let first = home.join("first");
+    script(
+        &home.join("agent"),
+        &format!("if mkdir {first:?} 2>/dev/null; then exit 1; fi\nexec sleep 600"),
+    );
+    let mut c = Client::start(&home);
+    let r = c.request(
+        "tools/call",
+        json!({"name": "noise", "arguments":
+            {"action": "start", "recording": rec(&home), "line": "Why the build broke"}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let start = |more: &[&str]| {
+        let r = rec(&home);
+        let args = ["noise", "start", "--recording", &r, "--line"];
+        cli(&home, &[&args[..], more].concat())
+    };
+    assert!(start(&["x", "--runs", "0"]).unwrap_err().contains("runs:"));
+    assert!(!home.join("jobs").exists());
+
+    let v = start(&["Why the build broke"]).unwrap();
+    let id = v["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["folders"].as_array().unwrap().len(), 3);
+    let report = |id: &str| ok(&home, &["noise", "report", "--id", id]);
+    let until = |done: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = report(&id);
+            if done(&r) {
+                return r;
+            }
+            assert!(Instant::now() < end, "{r}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until(&|r| r["runs"][1]["ended"] == "unfinished");
+
+    // A stream doesn't start while it runs.
+    let d = home.join("s");
+    let d = d.to_str().unwrap();
+    ok(
+        &home,
+        &[
+            "project-new",
+            "--dir",
+            d,
+            "--title",
+            "s",
+            "--workflow",
+            "live",
+        ],
+    );
+    let e = err(&home, &["stream-start", "--project", d]);
+    assert!(e.contains(&format!("noise job {id}")), "{e}");
+
+    ok(&home, &["job-cancel", "--id", &id]);
+    let r = until(&|r| r["job"] == "cancelled");
+    let ended: Vec<&Value> = r["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["ended"])
+        .collect();
+    assert_eq!(ended, ["failed", "cancelled", "not_run"], "{r}");
+    assert!(r["runs"][0]["why"].is_string(), "{r}");
+    assert_eq!(r["tally"]["runs"], 3);
+    assert_eq!(r["tally"]["pass_rate"], 0.0);
+
+    let (v, _) = c.call("noise", json!({"action": "compare", "id": id, "other": id}));
+    assert_eq!(v["compared"][0]["verdict"], "no change", "{v}");
+}

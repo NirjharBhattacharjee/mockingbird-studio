@@ -482,7 +482,7 @@ pub(crate) fn plan_tick(a: &Args, _: Via) -> Result<Value> {
 /// A job that mustn't run during a stream and that holding the queue
 /// doesn't stop because it has already started: a post, a render sent to
 /// the `command` backend, which may upload, a video being made (#216), or
-/// a reviewer trial (L3), which runs the agent and ffmpeg.
+/// a reviewer trial (L3) or noise batch (L4), which run the agent too.
 pub(crate) fn uploading() -> Option<String> {
     jobs::list(None)
         .into_iter()
@@ -491,6 +491,7 @@ pub(crate) fn uploading() -> Option<String> {
                 && (j.kind == "youtube"
                     || j.kind == "make"
                     || j.kind == "trial"
+                    || j.kind == "noise"
                     || (j.kind == "render" && j.tool == "command"))
         })
         .map(|j| {

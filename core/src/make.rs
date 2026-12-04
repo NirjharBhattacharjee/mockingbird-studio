@@ -276,16 +276,9 @@ fn look() -> Option<LookSetting> {
     serde_json::from_slice(&std::fs::read(look_file()).ok()?).ok()
 }
 
-/// The `make` operation: checks what it can now, then queues the run.
-pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
-    // Over MCP a make is the person's ask, as an approval is: their words.
-    let note = a.opt("note").filter(|n| !n.trim().is_empty());
-    if via == Via::Mcp && note.is_none() {
-        return Err(
-            "make only when the person asked for this video in this chat, and put their words in note"
-                .into(),
-        );
-    }
+/// The brief `make`'s arguments ask for, once everything that can be
+/// checked before a job is queued has been.
+pub(crate) fn brief(a: &Args) -> Result<Brief> {
     if let Some(why) = live::held() {
         return Err(format!(
             "no video is made during a stream or a preview: {why}"
@@ -298,7 +291,7 @@ pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
         .filter(|p| p.is_file())
         .ok_or(format!("recording: {given} isn't a file"))?;
     let line = a.text("line").trim().to_string();
-    if line.contains('\n') {
+    if line.is_empty() || line.contains('\n') {
         return Err("line: one line saying what the video should be".into());
     }
     let layout = a.opt("layout").unwrap_or(LAYOUT.into());
@@ -310,14 +303,27 @@ pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
             "\"Studio picks the look\" is off, and only you approve a video's look: switch it on with look_setting on=yes, then make the video".into(),
         );
     }
-    let brief = Brief {
+    Ok(Brief {
         line,
         recording,
         length,
         layout,
         brand: saved_brand()?,
         rejected: crate::feedback::rejected()?,
-    };
+    })
+}
+
+/// The `make` operation: checks what it can now, then queues the run.
+pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
+    // Over MCP a make is the person's ask, as an approval is: their words.
+    let note = a.opt("note").filter(|n| !n.trim().is_empty());
+    if via == Via::Mcp && note.is_none() {
+        return Err(
+            "make only when the person asked for this video in this chat, and put their words in note"
+                .into(),
+        );
+    }
+    let brief = brief(a)?;
     // The job keeps the brief and who asked, when and in what words.
     let args = json!({
         "brief": brief,
@@ -867,40 +873,52 @@ fn run_job() -> Result<PathBuf> {
                 .map_err(|e| e.0)?;
             (video, Some(notes))
         }
-        None => {
-            let mut video = Video::create(&video_dir(&id), brief.as_bytes()).map_err(|e| e.0)?;
-            video
-                .decision("asked for this video", &asked)
-                .map_err(|e| e.0)?;
-            (video, None)
-        }
+        None => (fresh(&video_dir(&id), &brief, &asked)?, None),
     };
-    let cancel = on_term();
-    let made = makers(&brief, &mut video, &cancel, notes.as_deref());
+    if !produce(&mut video, &brief, &on_term(), notes.as_deref())? {
+        return Err("cancelled".into());
+    }
+    Ok(video
+        .dir()
+        .join(ATTEMPTS)
+        .join(video.tries().to_string())
+        .join(VIDEO))
+}
+
+/// A new video in `dir`, queued from its brief, with who asked for it.
+pub(crate) fn fresh(dir: &Path, brief: &str, asked: &str) -> Result<Video> {
+    let mut video = Video::create(dir, brief.as_bytes()).map_err(|e| e.0)?;
+    video
+        .decision("asked for this video", asked)
+        .map_err(|e| e.0)?;
+    Ok(video)
+}
+
+/// [`makers`], with the video left cancelled or failed if it didn't go
+/// through. False if it was cancelled.
+pub(crate) fn produce(
+    video: &mut Video,
+    brief: &str,
+    cancel: &Cancel,
+    notes: Option<&[redo::Note]>,
+) -> Result<bool> {
+    let made = makers(brief, video, cancel, notes);
     if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
         let _ = video.cancel();
         if notes.is_some() {
-            restore(&mut video, "");
+            restore(video, "");
         }
-        return Err("cancelled".into());
+        return Ok(false);
     }
-    match made {
-        Ok(_) => Ok(video
-            .dir()
-            .join(ATTEMPTS)
-            .join(video.tries().to_string())
-            .join(VIDEO)),
-        Err(e) => {
-            if !matches!(video.state(), State::Failed | State::Cancelled) {
-                let _ = video.fail(&e);
-            }
-            // A fix that didn't go through puts the video back as it was.
-            if notes.is_some() {
-                restore(&mut video, &e);
-            }
-            Err(e)
+    made.inspect_err(|e| {
+        if !matches!(video.state(), State::Failed | State::Cancelled) {
+            let _ = video.fail(e);
         }
-    }
+        // A fix that didn't go through puts the video back as it was.
+        if notes.is_some() {
+            restore(video, e);
+        }
+    })
 }
 
 /// Puts a fix that didn't go through back on the video before it, or logs

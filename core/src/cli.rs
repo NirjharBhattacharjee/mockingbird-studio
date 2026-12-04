@@ -19,7 +19,7 @@ fn build() -> Command {
     let mut cli = Command::new("mockingbird-studio")
         .about("Run the studio's operations from a terminal. With no command, open the window.")
         .after_help(
-            "Not operations:\n  mcp     Serve MCP over stdio, for Claude Desktop.\n  setup   Add that server to Claude Desktop's config, after you say yes.\n  runner  Run queued jobs (started by the app).\n  make-run  Make a video for a make job (started by the runner).\n  trial-run  Try the reviewer for a trial job (started by the runner).",
+            "Not operations:\n  mcp     Serve MCP over stdio, for Claude Desktop.\n  setup   Add that server to Claude Desktop's config, after you say yes.\n  runner  Run queued jobs (started by the app).\n  make-run  Make a video for a make job (started by the runner).\n  trial-run  Try the reviewer for a trial job (started by the runner).\n  noise-run  Make one brief several times for a noise job (started by the runner).",
         )
         .subcommand_required(true);
     for op in OPS {

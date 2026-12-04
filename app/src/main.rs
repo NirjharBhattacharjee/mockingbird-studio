@@ -9,6 +9,7 @@ fn main() -> ExitCode {
         Some("runner") => studio_core::jobs::run_runner(),
         Some("make-run") => studio_core::make::run(),
         Some("trial-run") => studio_core::trial::run(),
+        Some("noise-run") => studio_core::noise::run(),
         Some("setup") => studio_core::setup::run(&args[1..]),
         Some("mockingbird-call") => studio_core::mockingbird::run_call(&args[1..]),
         Some("prep") => studio_core::prep::run(&args[1..]),
