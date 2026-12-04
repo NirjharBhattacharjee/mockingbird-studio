@@ -164,7 +164,7 @@ pub(crate) fn run_report(a: &Args, _: Via) -> Result<Value> {
     Ok(json!({"runs": runs}))
 }
 
-fn video_dir(id: &str) -> PathBuf {
+pub(crate) fn video_dir(id: &str) -> PathBuf {
     store::home().join("videos").join(id)
 }
 
@@ -176,15 +176,15 @@ pub fn notes_file(id: &str) -> PathBuf {
 }
 
 /// `[make]` in config.toml.
-struct Conf {
+pub(crate) struct Conf {
     agent: Vec<String>,
     minutes: u64,
     at_once: usize,
     plugin: PathBuf,
-    ffmpeg: PathBuf,
+    pub(crate) ffmpeg: PathBuf,
 }
 
-fn conf() -> Result<Conf> {
+pub(crate) fn conf() -> Result<Conf> {
     let c = store::read_config()?;
     let make = c.rest.get("make");
     let get = |k: &str| make.and_then(|m| m.get(k));
@@ -803,6 +803,21 @@ extern "C" fn term(_: libc::c_int) {
     TERM.store(true, Ordering::SeqCst);
 }
 
+/// A cancel the runner's SIGTERM (job_cancel) asks, for a job's process.
+pub(crate) fn on_term() -> Cancel {
+    let cancel = Cancel::default();
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGTERM, term as libc::sighandler_t) };
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        while !TERM.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.cancel();
+    });
+    cancel
+}
+
 /// `mockingbird-studio make-run`, as the runner starts it for a make job.
 /// The runner's SIGTERM (job_cancel) cancels the run, which stops the agent
 /// and everything it started.
@@ -860,16 +875,7 @@ fn run_job() -> Result<PathBuf> {
             (video, None)
         }
     };
-    let cancel = Cancel::default();
-    // SAFETY: the handler only stores to an atomic.
-    unsafe { libc::signal(libc::SIGTERM, term as libc::sighandler_t) };
-    let flag = cancel.clone();
-    std::thread::spawn(move || {
-        while !TERM.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        flag.cancel();
-    });
+    let cancel = on_term();
     let made = makers(&brief, &mut video, &cancel, notes.as_deref());
     if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
         let _ = video.cancel();
@@ -938,6 +944,16 @@ fn handed(id: &str, n: &Value) -> Result<Vec<redo::Note>> {
         .collect()
 }
 
+/// The agent CLI `[make]` configures, with mockingbird's MCP server.
+pub(crate) fn agent(c: &Conf) -> Result<Agent> {
+    Ok(Agent {
+        command: c.agent.clone(),
+        mockingbird: vec![crate::mockingbird::program()?, "mcp".into()],
+        limit: Duration::from_secs(c.minutes * 60),
+        at_once: c.at_once,
+    })
+}
+
 /// Makes the video with the configured agent and mockingbird, or with
 /// `notes`, makes again only what they're on. False if it was cancelled.
 fn makers(
@@ -958,12 +974,7 @@ fn makers(
     let program = crate::mockingbird::program()?;
     let mut tools = Mockingbird::start(Path::new(&program), &c.ffmpeg)?;
     let mut meter = Mockingbird::start(Path::new(&program), &c.ffmpeg)?;
-    let agent = Agent {
-        command: c.agent,
-        mockingbird: vec![program, "mcp".into()],
-        limit: Duration::from_secs(c.minutes * 60),
-        at_once: c.at_once,
-    };
+    let agent = agent(&c)?;
     let mut k = Makers {
         agent: &agent,
         tools: &mut tools,

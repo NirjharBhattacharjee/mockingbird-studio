@@ -12,6 +12,7 @@ pub mod review;
 pub mod run;
 pub mod sound;
 pub mod story;
+pub mod trial;
 pub mod video;
 
 use std::fs::{self, File};
