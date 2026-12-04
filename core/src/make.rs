@@ -302,6 +302,7 @@ pub(crate) fn make(a: &Args, via: Via) -> Result<Value> {
         length,
         layout,
         brand: saved_brand()?,
+        rejected: crate::feedback::rejected()?,
     };
     // The job keeps the brief and who asked, when and in what words.
     let args = json!({
@@ -606,6 +607,15 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                     store::write_json(&path, &n)?;
                     let mut v = answer(&n, &id);
                     v["job"] = json!(job);
+                    // Each handed note is kept as feedback too (L13).
+                    let fix = &n.fixes[n.fixes.len() - 1];
+                    for x in n.notes.iter().filter(|x| fix.notes.contains(&x.id)) {
+                        let kind = crate::feedback::Kind::Note;
+                        if let Err(e) = crate::feedback::add(kind, &x.step, &x.text, via, Some(&id))
+                        {
+                            v["feedback_error"] = json!(e);
+                        }
+                    }
                     Ok(v)
                 }
                 Err(e) => {

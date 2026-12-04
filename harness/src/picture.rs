@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
 use crate::sound::SoundMap;
-use crate::story::{Brief, Decision, Story, from_reply, text};
+use crate::story::{Brief, Decision, Story, from_reply, rejected_data, repeats, text};
 use crate::video::{Error, PLAN, Result, State, Video};
 
 /// `plan.json`. Unknown fields are refused, so a plan can't carry sound.
@@ -195,6 +195,10 @@ pub fn plan(
     if !keep.is_empty() {
         data.push(("keep", kept.as_str()));
     }
+    let rejected = rejected_data(&brief, STEP.role);
+    if let Some(r) = &rejected {
+        data.push(("rejected", r.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
@@ -205,6 +209,7 @@ pub fn plan(
     video.mix_ok()?;
     let shots = from_reply::<Plan>(&reply)
         .and_then(|p| p.check(&map).map(|()| p))
+        .and_then(|p| repeats(&brief, STEP.role, &p).map(|()| p))
         .and_then(|p| match keep.iter().find(|k| !p.shots.contains(k)) {
             Some(k) => Err(format!(
                 "it changes the shot from {} to {} s, which is already made and kept",

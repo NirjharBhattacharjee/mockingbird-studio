@@ -15,3 +15,7 @@ or music, and ask no one anything: when unsure, choose, and give the reason in
 ```json
 {"title": "...", "beats": [{"name": "...", "purpose": "what this beat does for the viewer", "words": [{"from": 12.3, "to": 15.9, "text": "the words said between those seconds"}]}], "decisions": [{"what": "...", "why": "..."}]}
 ```
+
+When the data has `rejected`, the person turned those choices down in earlier
+videos: propose none of them again, in any field. A reply that repeats one is
+refused.

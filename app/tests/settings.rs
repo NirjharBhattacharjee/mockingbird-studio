@@ -255,6 +255,30 @@ fn a_niche_and_a_feed_are_added_and_removed() {
     assert!(!fs::read_to_string(config()).unwrap().contains("ai-news"));
 }
 
+#[test]
+fn saved_feedback_is_listed_and_forgotten() {
+    let _one = setup();
+    let file = root().join("home/feedback.jsonl");
+    fs::write(
+        &file,
+        r#"{"id":4,"kind":"reject","role":"sound","text":"lofi under the hook","at":"2026-12-04T00:00:00Z","via":"cli"}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let mut h = open(backend::window);
+    go(&mut h, "Settings");
+    until(&mut h, "the feedback", |h| {
+        h.query_by_label("lofi under the hook").is_some()
+    });
+    assert!(h.query_by_label("reject · sound").is_some());
+    press(&mut h, "Forget");
+    until(&mut h, "no feedback", |h| {
+        h.query_by_label("Nothing saved yet.").is_some()
+    });
+    assert_eq!(fs::read_to_string(&file).unwrap(), "");
+}
+
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn opened(path: &Path) -> Result<(), String> {

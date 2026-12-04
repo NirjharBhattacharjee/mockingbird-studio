@@ -236,6 +236,81 @@ fn a_make_runs_as_a_job_and_cancels() {
 }
 
 #[test]
+fn feedback_is_kept_removed_and_rejections_reach_the_next_brief() {
+    let home = home("feedback");
+    assert_eq!(ok(&home, &["feedback", "list"]), json!({"feedback": []}));
+    for (args, why) in [
+        (
+            &["--kind", "dislike", "--role", "story", "--text", "x"][..],
+            "kind:",
+        ),
+        (
+            &["--kind", "reject", "--role", "colour", "--text", "x"],
+            "role:",
+        ),
+        (
+            &["--kind", "reject", "--role", "story", "--text", " "],
+            "text:",
+        ),
+    ] {
+        let e = err(&home, &[&["feedback", "add"][..], args].concat());
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(!home.join("feedback.jsonl").exists());
+
+    let add = |kind: &str, role: &str, text: &str| {
+        let args = [
+            "feedback", "add", "--kind", kind, "--role", role, "--text", text,
+        ];
+        ok(&home, &args)
+    };
+    add("reject", "sound", "lofi");
+    add("accept", "story", "The build that broke");
+    let mut c = Client::start(&home);
+    let (v, _) = c.call(
+        "feedback",
+        json!({"action": "add", "kind": "reject", "role": "story", "text": "A slow intro", "video": "v1"}),
+    );
+    let all = v["feedback"].as_array().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        (&all[2]["id"], &all[2]["via"], &all[2]["video"]),
+        (&json!(3), &json!("mcp"), &json!("v1"))
+    );
+    assert!(
+        all[2]["at"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .is_ok()
+    );
+    let v = ok(&home, &["feedback", "remove", "--id", "1"]);
+    let ids: Vec<&Value> = v["feedback"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["id"])
+        .collect();
+    assert_eq!(ids, [&json!(2), &json!(3)]);
+    assert!(err(&home, &["feedback", "remove", "--id", "1"]).contains("no feedback 1"));
+
+    // The next video's brief carries the rejections left, not the accept.
+    ok(&home, &["look-setting", "--on", "yes"]);
+    let v = ok(&home, &["make", &rec(&home), "Why the build broke"]);
+    let id = v["job"]["id"].as_str().unwrap().to_string();
+    let folder = PathBuf::from(v["folder"].as_str().unwrap());
+    wait(&home, &id, |s| s["state"] == "story");
+    let brief: Value =
+        serde_json::from_slice(&fs::read(folder.join("brief.json")).unwrap()).unwrap();
+    assert_eq!(
+        brief["rejected"],
+        json!([{"role": "story", "text": "A slow intro"}])
+    );
+    ok(&home, &["job-cancel", "--id", &id]);
+    wait(&home, &id, |s| s["job"]["state"] == "cancelled");
+}
+
+#[test]
 fn no_make_starts_while_live() {
     let home = home("live");
     ok(&home, &["look-setting", "--on", "yes"]);
@@ -411,6 +486,19 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     let args: Value = serde_json::from_str(job["args"].as_str().unwrap()).unwrap();
     assert_eq!(args["fix"], json!({"video": "a1", "n": 0}));
     assert_eq!(args["asked"]["note"], "fix the music note");
+    // The handed note is kept as feedback too.
+    let f = ok(&home, &["feedback", "list"]);
+    let f = &f["feedback"][0];
+    assert_eq!(
+        (&f["kind"], &f["role"], &f["text"], &f["via"], &f["video"]),
+        (
+            &json!("note"),
+            &json!("sound"),
+            &json!("Music too loud"),
+            &json!("mcp"),
+            &json!("a1")
+        )
+    );
     // make_status on the video follows it. This a1 has no brief, so the fix
     // fails before changing anything, and the video stays made.
     let s = wait(&home, "a1", |s| s["job"]["state"] == "failed");
