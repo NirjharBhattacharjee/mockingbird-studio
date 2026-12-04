@@ -103,33 +103,18 @@ pub fn plant(
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
     }
-    let Some(fault) = fault else {
-        fs::copy(&src, &dst).map_err(|e| io(&src, e))?;
-        return Ok(None);
+    let (extra, at) = match fault {
+        // Through ffmpeg too, so its codec doesn't tell it from the others.
+        None => (UNTOUCHED.map(String::from).to_vec(), None),
+        Some(fault) => {
+            let (extra, at) = fault_args(&copy, from, to, fault)?;
+            (extra, Some(at))
+        }
     };
-    let plan = Plan::read(&copy).map_err(|e| input(e.0))?;
-    // Spread over the shots, one fault per copy.
-    let i = Fault::ALL.iter().position(|f| *f == fault).unwrap_or(0);
-    let Some(shot) = plan.shots.get(i % plan.shots.len().max(1)) else {
-        return Err(input(format!("{} plans no shots", from.display())));
-    };
-    let at = match fault {
-        // ponytail: 0.4 s after the moment the shot lands on, past a beat at
-        // 30 fps; measure the hit's distance if the reviewer is lenient.
-        Fault::EffectOffHit => (shot.lands_on + 0.4).min(shot.to - 0.05),
-        _ => (shot.from + shot.to) / 2.0,
-    };
-    let (a, b) = ((at - 1.0).max(shot.from), (at + 1.0).min(shot.to));
-    let story = Story::read(&copy).map_err(|e| input(e.0))?;
-    let brand = fs::read(to.join(BRIEF))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|b| b["brand"]["name"].as_str().map(str::to_string));
-    let name = misspelt(brand.as_deref().unwrap_or(&story.title));
     let out = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-i"])
         .arg(file(&src))
-        .args(args(fault, a, b, at, &name))
+        .args(extra)
         .arg(file(&dst))
         .output()
         .map_err(|e| Failed {
@@ -146,11 +131,44 @@ pub fn plant(
             false => "",
         };
         return Err(Failed {
-            why: format!("ffmpeg couldn't plant the fault: {}.{hint}", err.trim()),
+            why: format!("ffmpeg couldn't make the copy: {}.{hint}", err.trim()),
             kind: Kind::Tool,
         });
     }
-    Ok(Some(at))
+    Ok(at)
+}
+
+/// ffmpeg's arguments for an untouched copy.
+const UNTOUCHED: [&str; 6] = ["-c:v", "libx264", "-crf", "18", "-c:a", "aac"];
+
+/// ffmpeg's arguments that plant `fault` in the copy `to` of `from`, and
+/// where it's planted.
+fn fault_args(
+    copy: &Video,
+    from: &Path,
+    to: &Path,
+    fault: Fault,
+) -> Result<(Vec<String>, f64), Failed> {
+    let plan = Plan::read(copy).map_err(|e| input(e.0))?;
+    // Spread over the shots, one fault per copy.
+    let i = Fault::ALL.iter().position(|f| *f == fault).unwrap_or(0);
+    let Some(shot) = plan.shots.get(i % plan.shots.len().max(1)) else {
+        return Err(input(format!("{} plans no shots", from.display())));
+    };
+    let at = match fault {
+        // ponytail: 0.4 s after the moment the shot lands on, past a beat at
+        // 30 fps; measure the hit's distance if the reviewer is lenient.
+        Fault::EffectOffHit => (shot.lands_on + 0.4).min(shot.to - 0.05),
+        _ => (shot.from + shot.to) / 2.0,
+    };
+    let (a, b) = ((at - 1.0).max(shot.from), (at + 1.0).min(shot.to));
+    let story = Story::read(copy).map_err(|e| input(e.0))?;
+    let brand = fs::read(to.join(BRIEF))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|b| b["brand"]["name"].as_str().map(str::to_string));
+    let name = misspelt(brand.as_deref().unwrap_or(&story.title));
+    Ok((args(fault, a, b, at, &name), at))
 }
 
 /// ffmpeg reads a path starting `file:` as a file, never as a protocol.
@@ -195,8 +213,9 @@ fn args(fault: Fault, a: f64, b: f64, at: f64, name: &str) -> Vec<String> {
         v.extend(["-c:v", "libx264", "-crf", "18", "-c:a", "copy"].map(String::from));
         v
     };
-    let sound = |source: String| {
-        let ms = (at * 1000.0).round() as u64;
+    // Starting at `from` s: music over the whole stretch stays in the shot.
+    let sound = |source: String, from: f64| {
+        let ms = (from * 1000.0).round() as u64;
         let graph = format!(
             "{source},adelay={ms}:all=1[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]"
         );
@@ -228,13 +247,17 @@ fn args(fault: Fault, a: f64, b: f64, at: f64, name: &str) -> Vec<String> {
             );
             v
         }
-        Fault::MusicDrownsWord => sound(format!(
-            "sine=frequency=220:sample_rate=48000:duration={:.3},volume=6",
-            b - a
-        )),
-        Fault::EffectOffHit => {
-            sound("anoisesrc=duration=0.15:amplitude=0.8:sample_rate=48000".into())
-        }
+        Fault::MusicDrownsWord => sound(
+            format!(
+                "sine=frequency=220:sample_rate=48000:duration={:.3},volume=6",
+                b - a
+            ),
+            a,
+        ),
+        Fault::EffectOffHit => sound(
+            "anoisesrc=duration=0.15:amplitude=0.8:sample_rate=48000".into(),
+            at,
+        ),
     }
 }
 
@@ -565,8 +588,12 @@ mod tests {
         assert!(all[2].contains("text='Kbuernetes'"));
         assert!(all[3].contains("overlay=enable"));
         assert!(all[4].contains("Ten times faster"));
-        assert!(all[5].contains("sine=") && all[5].contains("adelay=2000"));
-        assert!(all[6].contains("anoisesrc") && all[6].contains("-c:v copy"));
+        assert!(all[5].contains("sine=") && all[5].contains("adelay=1000:"));
+        assert!(
+            all[6].contains("anoisesrc")
+                && all[6].contains("-c:v copy")
+                && all[6].contains("adelay=2000:")
+        );
     }
 
     /// Plants with a fake ffmpeg that writes its arguments outside the
@@ -633,15 +660,14 @@ mod tests {
             "{runs:?}"
         );
         let calls = fs::read_to_string(&said).unwrap();
-        assert_eq!(calls.lines().count(), 7);
+        // Every copy goes through ffmpeg, the untouched one re-encoded.
+        assert_eq!(calls.lines().count(), 8);
+        assert!(calls.contains("-crf 18 -c:a aac file:"));
         assert!(calls.contains("Ten times faster"));
         for r in &runs {
             let dir = copies.join(&r.copy);
             let video = fs::read(dir.join(ATTEMPTS).join("1").join(VIDEO)).unwrap();
-            match r.fault {
-                None => assert_eq!(video, b"mp4"),
-                Some(_) => assert_eq!(video, b"planted"),
-            }
+            assert_eq!(video, b"planted");
             // Planted inside a shot of the plan, which runs to 23 s.
             assert!(r.fault.is_none() == r.at.is_none());
             assert!(r.at.is_none_or(|at| (0.0..23.0).contains(&at)));
