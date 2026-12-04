@@ -54,26 +54,37 @@ fn brand_file() -> PathBuf {
     store::home().join("brand.json")
 }
 
-fn saved_brand() -> Result<Option<Brand>> {
+/// The saved brand, as brand.json holds it.
+fn read_brand() -> Result<Option<Brand>> {
     let path = brand_file();
     if !path.exists() {
         return Ok(None);
     }
-    let b: Brand = store::read_json(&path)?;
-    // brand.json can be edited by hand: hold it to the same limit.
-    for (key, field) in [
-        ("name", &b.name),
-        ("colours", &b.colours),
-        ("tone", &b.tone),
-    ] {
-        if field.chars().count() > BRAND_TEXT {
-            return Err(format!(
-                "{key} in {}: at most {BRAND_TEXT} characters",
-                path.display()
-            ));
+    store::read_json(&path).map(Some)
+}
+
+/// The saved brand. brand.json can be edited by hand, so it's held to the
+/// same limit as a brand that's set.
+fn saved_brand() -> Result<Option<Brand>> {
+    let b = read_brand()?;
+    if let Some(b) = &b {
+        for (key, field) in [
+            ("name", &b.name),
+            ("colours", &b.colours),
+            ("tone", &b.tone),
+        ] {
+            within(key, field).map_err(|e| format!("{e}, in {}", brand_file().display()))?;
         }
     }
-    Ok(Some(b))
+    Ok(b)
+}
+
+/// Refuses a brand field over [`BRAND_TEXT`] characters.
+fn within(key: &str, text: &str) -> Result<()> {
+    match text.chars().count() > BRAND_TEXT {
+        true => Err(format!("{key}: at most {BRAND_TEXT} characters")),
+        false => Ok(()),
+    }
 }
 
 /// The longest a brand's name, colours or tone may be, in characters.
@@ -82,8 +93,10 @@ const BRAND_TEXT: usize = 500;
 /// The `brand` operation: reads the saved brand, after changing the fields
 /// given.
 pub(crate) fn brand(a: &Args, _: Via) -> Result<Value> {
-    let mut saved = saved_brand()?;
-    if ["name", "colours", "tone"].iter().any(|k| a.has(k)) {
+    let set = ["name", "colours", "tone"].iter().any(|k| a.has(k));
+    // A set doesn't fail on the saved brand: it's what fixes one too long.
+    let mut saved = if set { read_brand()? } else { saved_brand()? };
+    if set {
         let mut b = saved.unwrap_or_default();
         for (key, field) in [
             ("name", &mut b.name),
@@ -92,9 +105,7 @@ pub(crate) fn brand(a: &Args, _: Via) -> Result<Value> {
         ] {
             let Some(v) = a.opt(key) else { continue };
             *field = v.trim().to_string();
-            if field.chars().count() > BRAND_TEXT {
-                return Err(format!("{key}: at most {BRAND_TEXT} characters"));
-            }
+            within(key, field)?;
         }
         if b.name.is_empty() {
             return Err("a brand needs a name".into());
@@ -775,7 +786,7 @@ fn run_job() -> Result<PathBuf> {
     if TERM.load(Ordering::SeqCst) || matches!(made, Ok(false)) {
         let _ = video.cancel();
         if notes.is_some() {
-            let _ = video.restore("");
+            restore(&mut video, "");
         }
         return Err("cancelled".into());
     }
@@ -791,10 +802,18 @@ fn run_job() -> Result<PathBuf> {
             }
             // A fix that didn't go through puts the video back as it was.
             if notes.is_some() {
-                let _ = video.restore(&e);
+                restore(&mut video, &e);
             }
             Err(e)
         }
+    }
+}
+
+/// Puts a fix that didn't go through back on the video before it, or logs
+/// why it couldn't.
+fn restore(video: &mut Video, why: &str) {
+    if let Err(e) = video.restore(why) {
+        let _ = video.decision("the video before the fix wasn't put back", &e.0);
     }
 }
 

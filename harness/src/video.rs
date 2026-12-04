@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::checks::{self, Limits, Meter, Outcome, Planned, SOUND_CHECKS};
+use crate::making::{PROJECT, VIDEO};
 use crate::mix::TIMES;
 use crate::write_atomic;
 
@@ -150,6 +151,9 @@ pub enum Event {
     /// from `attempts/<n>/`, and `stamp` is the passed check they carry
     /// again. `why` is the fix's failure.
     Restore { n: u32, stamp: String, why: String },
+    /// A fix started: what try `n` was made on was kept in `attempts/<n>/`.
+    /// `stamp` hashes what's kept there, so a restore puts back only those.
+    Keep { n: u32, stamp: String },
     /// What a step cost.
     Usage {
         step: State,
@@ -370,10 +374,15 @@ impl Video {
             let dir = self.dir.join(ATTEMPTS).join(self.on.to_string());
             for name in [MIX, SOUND, PLAN, TIMES] {
                 let from = self.dir.join(name);
+                let to = dir.join(name);
                 if from.is_file() {
-                    fs::copy(&from, dir.join(name)).map_err(|e| io_error(&dir, e))?;
+                    fs::copy(&from, &to).map_err(|e| io_error(&dir, e))?;
+                } else if to.is_file() {
+                    fs::remove_file(&to).map_err(|e| io_error(&to, e))?;
                 }
             }
+            let stamp = stamp_of(&dir, &KEPT, true)?;
+            self.log(Event::Keep { n: self.on, stamp })?;
         }
         if from == State::Making && !self.tried {
             return Err(Error(
@@ -447,9 +456,17 @@ impl Video {
             mix_passed: None,
             tried: false,
         };
-        let mut ready = None;
+        let (mut ready, mut kept) = (None, None);
         for e in &entries {
             was.apply(&e.event);
+            match &e.event {
+                Event::State {
+                    to: State::Ready, ..
+                }
+                | Event::Restore { .. } => kept = None,
+                Event::Keep { n, stamp } => kept = Some((*n, stamp.clone())),
+                _ => {}
+            }
             if was.state == State::Ready {
                 ready = Some((was.on, was.mix_passed.clone()));
             }
@@ -461,22 +478,40 @@ impl Video {
             ));
         };
         let dir = self.dir.join(ATTEMPTS).join(n.to_string());
-        for name in [MIX, SOUND, PLAN, TIMES] {
-            let from = dir.join(name);
-            // Not kept: the fix failed before it changed anything. The stamp
-            // below still holds the mix to the one that passed.
-            if !from.is_file() {
-                continue;
+        // Everything is checked before anything is written: a refused
+        // restore leaves the folder as the fix left it.
+        let from = match &kept {
+            // Nothing kept: the fix failed before it changed anything.
+            None => &self.dir,
+            Some((k, _)) if *k != n => {
+                return Err(Error(format!(
+                    "The fix kept try {k}, not try {n} that was ready, so the video before the fix can't be put back. Start the video again with another line."
+                )));
             }
-            let bytes = fs::read(&from).map_err(|e| io_error(&from, e))?;
-            let to = self.dir.join(name);
-            write_atomic(&to, &bytes).map_err(|e| io_error(&to, e))?;
-        }
-        if self.mix_stamp()? != stamp {
+            Some((_, was)) if stamp_of(&dir, &KEPT, true)? != *was => {
+                return Err(Error(format!(
+                    "The files kept in {} changed after the fix started, so the video before the fix can't be put back. Start the video again with another line.",
+                    dir.display()
+                )));
+            }
+            Some(_) => &dir,
+        };
+        if stamp_of(from, &[MIX, SOUND], false)? != stamp {
             return Err(Error(format!(
-                "The {MIX} and {SOUND} kept in {} aren't the ones that passed their checks. Start the video again with another line.",
-                dir.display()
+                "The {MIX} and {SOUND} in {} aren't the ones that passed their checks. Start the video again with another line.",
+                from.display()
             )));
+        }
+        if kept.is_some() {
+            for name in [MIX, SOUND, PLAN, TIMES] {
+                let (from, to) = (dir.join(name), self.dir.join(name));
+                if from.is_file() {
+                    let bytes = fs::read(&from).map_err(|e| io_error(&from, e))?;
+                    write_atomic(&to, &bytes).map_err(|e| io_error(&to, e))?;
+                } else if to.is_file() {
+                    fs::remove_file(&to).map_err(|e| io_error(&to, e))?;
+                }
+            }
         }
         let why = match why.trim() {
             "" => "The fix was cancelled.",
@@ -603,17 +638,7 @@ impl Video {
     // the sound step (0.3 s for 120 MB in release). If mixes grow long enough
     // for that to hurt, use a faster hash; file times can't stand in for it.
     fn mix_stamp(&self) -> Result<String> {
-        let mut stamp = String::new();
-        for name in [MIX, SOUND] {
-            let path = self.dir.join(name);
-            let mut hash = Sha256::new();
-            File::open(&path)
-                .and_then(|mut f| io::copy(&mut f, &mut hash))
-                .map_err(|e| io_error(&path, e))?;
-            let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            stamp += &format!("{name} sha256 {hex};");
-        }
-        Ok(stamp)
+        stamp_of(&self.dir, &[MIX, SOUND], false)
     }
 
     /// Appends one line to `log.jsonl` and flushes it to disk. Private: state
@@ -673,6 +698,30 @@ impl Video {
             _ => {}
         }
     }
+}
+
+/// What a fix keeps of the ready try: what it was made on, and the video
+/// and project it made.
+const KEPT: [&str; 6] = [MIX, SOUND, PLAN, TIMES, VIDEO, PROJECT];
+
+/// The SHA-256 of each of `names` in `dir`. A missing file is an error, or
+/// with `missing_ok`, part of the stamp.
+fn stamp_of(dir: &Path, names: &[&str], missing_ok: bool) -> Result<String> {
+    let mut stamp = String::new();
+    for name in names {
+        let path = dir.join(name);
+        if missing_ok && !path.exists() {
+            stamp += &format!("{name} none;");
+            continue;
+        }
+        let mut hash = Sha256::new();
+        File::open(&path)
+            .and_then(|mut f| io::copy(&mut f, &mut hash))
+            .map_err(|e| io_error(&path, e))?;
+        let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        stamp += &format!("{name} sha256 {hex};");
+    }
+    Ok(stamp)
 }
 
 /// Refuses a name that isn't one plain file in the video's folder: no
@@ -825,7 +874,8 @@ pub(crate) mod tests {
         let mut v = to_shots(&dir);
         v.write(PLAN, b"{\"shots\": 1}").unwrap();
         v.go(State::Making).unwrap();
-        v.new_try().unwrap();
+        let tried = v.new_try().unwrap();
+        fs::write(tried.join(VIDEO), b"mp4").unwrap();
         v.go(State::Checking).unwrap();
         v.write(VERDICT, b"{}").unwrap();
         v.go(State::Ready).unwrap();
@@ -854,13 +904,27 @@ pub(crate) mod tests {
         }
         let log = fs::read_to_string(dir.join(LOG)).unwrap();
         assert!(log.contains("\"kind\":\"restore\",\"n\":1"), "{log}");
-        // A kept mix that isn't the one that passed isn't put back.
+        // Kept files changed after the fix started aren't put back, and the
+        // folder is left as the fix left it.
         v.go(State::Redoing).unwrap();
-        fs::write(dir.join(ATTEMPTS).join("1").join(MIX), b"RIFF3").unwrap();
+        v.write(PLAN, b"{\"shots\": 3}").unwrap();
         v.fail("The fix failed.").unwrap();
-        let err = v.restore("The fix failed.").unwrap_err();
-        assert!(err.0.contains("aren't the ones that passed"), "{err}");
-        assert_eq!(v.state(), State::Failed);
+        for name in [MIX, PLAN, VIDEO] {
+            let kept = tried.join(name);
+            let was = fs::read(&kept).unwrap();
+            fs::write(&kept, b"tampered").unwrap();
+            let err = v.restore("The fix failed.").unwrap_err();
+            assert!(
+                err.0.contains("changed after the fix started"),
+                "{name}: {err}"
+            );
+            assert_eq!(v.state(), State::Failed);
+            assert_eq!(read(PLAN), b"{\"shots\": 3}", "{name}");
+            assert_eq!(read(MIX), b"RIFF", "{name}");
+            fs::write(&kept, was).unwrap();
+        }
+        v.restore("The fix failed.").unwrap();
+        assert_eq!(read(PLAN), b"{\"shots\": 1}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
