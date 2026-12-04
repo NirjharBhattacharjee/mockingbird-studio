@@ -183,3 +183,38 @@ fn sigterm_cancels_a_hanging_agent_and_stops_its_child() {
     assert_eq!(job.video().state(), State::Cancelled);
     assert!(within(|| !alive(child)), "the agent's child outlived it");
 }
+
+#[test]
+fn a_recording_outside_the_jobs_in_folder_is_refused() {
+    let job = Job::new(true, &agent(""));
+    let outside = job.root.join("elsewhere.mov");
+    fs::write(&outside, b"").unwrap();
+    // Also through a link in in/ that leads out of it.
+    let link = job.root.join("job/in/link.mov");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    // And in/ itself, or a folder under it.
+    let folder = job.root.join("job/in/sub");
+    fs::create_dir(&folder).unwrap();
+    for recording in [&outside, &link, &job.root.join("job/in"), &folder] {
+        let brief = serde_json::json!({"line": "a short demo", "recording": recording,
+            "length": {"min_s": 30.0, "max_s": 60.0}, "layout": "16:9"});
+        fs::write(job.root.join("job/own/brief.json"), brief.to_string()).unwrap();
+        let (ok, err) = job.run();
+        assert!(!ok);
+        assert!(err.starts_with("The brief's recording "), "{err}");
+        assert!(err.trim_end().ends_with("so nothing was made."), "{err}");
+        assert!(!job.root.join("job/video").exists());
+        assert!(!job.ran());
+    }
+}
+
+#[cfg(not(feature = "fake-ai"))]
+#[test]
+fn a_build_without_the_feature_has_no_fake_agent() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mockingbird-studio-server"))
+        .arg("fake-agent")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: "));
+}
