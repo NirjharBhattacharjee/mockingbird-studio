@@ -19,3 +19,8 @@ toml = "1"
 [dev-dependencies]
 libc = "0.2"
 tempfile = "3"
+
+[features]
+# The fake AI, `fake-agent`, for tests only. Off by default; a release
+# build with it doesn't compile.
+fake-ai = []

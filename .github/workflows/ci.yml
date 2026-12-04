@@ -53,6 +53,11 @@ jobs:
         run: cargo clippy --locked -p studio-server --all-targets -- -D warnings
       - if: runner.os == 'Linux'
         run: cargo test --locked -p studio-server
+      # The fake AI, a test-only feature: its own checks, without mockingbird.
+      - if: runner.os == 'Linux'
+        run: cargo clippy --locked -p studio-server --features fake-ai --all-targets -- -D warnings
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p studio-server --features fake-ai
 
   # The one required check. A job skipped because a job it needs failed counts
   # as passing, so this runs always and fails unless both passed.
