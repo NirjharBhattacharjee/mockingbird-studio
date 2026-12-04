@@ -453,8 +453,7 @@ pub fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::tests::{made, verdict};
-    use crate::sound::tests::done;
+    use crate::review::tests::verdict;
 
     fn judged(v: Value) -> Option<Verdict> {
         Some(serde_json::from_value(v).unwrap())
@@ -575,6 +574,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn copies_are_planted_and_reviewed_and_the_original_is_unchanged() {
+        use crate::review::tests::made;
+        use crate::sound::tests::done;
         use std::os::unix::fs::PermissionsExt;
         let (v, recording) = made("trial");
         let source = v.dir().to_path_buf();
