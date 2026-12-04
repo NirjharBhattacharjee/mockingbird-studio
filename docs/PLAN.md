@@ -17,6 +17,9 @@ M8 to M14, Studio as the stream's encoder, were added on 2 December 2026
 with 34 more tasks. Their decisions and design are in
 [ENCODER.md](./ENCODER.md).
 
+Milestone D, the cloud worker, was planned on 5 December 2026 with 14
+tasks. Its design, its tasks and their order are in [CLOUD.md](./CLOUD.md).
+
 ## Rules for every task
 
 - Read README.md, AGENTS.md and DESIGN.md first. If a task seems to need
