@@ -192,7 +192,10 @@ fn a_recording_outside_the_jobs_in_folder_is_refused() {
     // Also through a link in in/ that leads out of it.
     let link = job.root.join("job/in/link.mov");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
-    for recording in [&outside, &link] {
+    // And in/ itself, or a folder under it.
+    let folder = job.root.join("job/in/sub");
+    fs::create_dir(&folder).unwrap();
+    for recording in [&outside, &link, &job.root.join("job/in"), &folder] {
         let brief = serde_json::json!({"line": "a short demo", "recording": recording,
             "length": {"min_s": 30.0, "max_s": 60.0}, "layout": "16:9"});
         fs::write(job.root.join("job/own/brief.json"), brief.to_string()).unwrap();

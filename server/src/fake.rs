@@ -109,6 +109,10 @@ fn play(mcp: &str) -> Result<String, String> {
     } else if is(picture::STEP.task) {
         json!(shots(&parse::<SoundMap>(field("sound")?)?))
     } else if is(making::STEP.task) {
+        // Checked before mockingbird starts or any tool runs.
+        if data.get("part").is_some() {
+            return Err("the fake AI makes the picture in one run: set [make] at_once = 1".into());
+        }
         make(&mut start()?, &data)?
     } else if is(review::STEP.task) {
         json!(judge(&parse::<Vec<Shot>>(field("shots")?)?))

@@ -131,3 +131,36 @@ fn the_fake_ai_makes_a_generated_recordings_video() {
         .unwrap();
     assert!((10.0..=40.0).contains(&seconds), "{seconds} s");
 }
+
+#[test]
+fn a_part_of_the_picture_is_refused_before_any_tool_runs() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let prompt = studio_harness::agent::prompt(
+        studio_harness::making::STEP.task,
+        &[("part", "1 of 2"), ("project", "/nowhere/project.json")],
+    );
+    // A mockingbird that doesn't exist: starting it would fail differently.
+    let mut run = Command::new(env!("CARGO_BIN_EXE_mockingbird-studio-server"))
+        .args(["fake-agent", "--mcp-config"])
+        .arg(r#"{"mcpServers": {"mockingbird": {"command": "/nowhere/mockingbird"}}}"#)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    run.stdin
+        .take()
+        .unwrap()
+        .write_all(prompt.as_bytes())
+        .unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    let result: serde_json::Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+    assert_eq!(result["is_error"], true);
+    assert_eq!(
+        result["result"],
+        "the fake AI makes the picture in one run: set [make] at_once = 1"
+    );
+    assert!(!said.contains("tool_use"), "{said}");
+}

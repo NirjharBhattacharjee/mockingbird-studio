@@ -73,14 +73,15 @@ fn run_job(folder: &Path, config: &Path, cancel: &Cancel) -> Result<PathBuf, Str
             own.display()
         )
     })?;
-    // The recording must be this job's own: run-job reads no other file.
+    // The recording must be a file of this job's own: run-job reads no
+    // other.
     let asked: Brief = serde_json::from_str(&brief)
         .map_err(|e| format!("The brief in {} can't be used ({e}).", own.display()))?;
     let inside = folder.join("in");
     if !asked
         .recording
         .canonicalize()
-        .is_ok_and(|r| r.starts_with(&inside))
+        .is_ok_and(|r| r.starts_with(&inside) && r.is_file())
     {
         return Err(format!(
             "The brief's recording {} isn't in {}, so nothing was made.",
