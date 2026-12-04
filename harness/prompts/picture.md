@@ -18,3 +18,7 @@ in `decisions`. Reply with one JSON object and nothing else, in this shape:
 ```json
 {"shots": [{"from": 0.0, "to": 5.1, "picture": "...", "done_when": "...", "lands_on": 0.5}], "decisions": [{"what": "...", "why": "..."}]}
 ```
+
+When the data has `rejected`, the person turned those choices down in earlier
+videos: propose none of them again, in any field. A reply that repeats one is
+refused.

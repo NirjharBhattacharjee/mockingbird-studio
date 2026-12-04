@@ -27,3 +27,7 @@ object and nothing else, in this shape:
 ```json
 {"length": 23.0, "feeling": [{"beat": "the story beat's name", "from": 0.0, "to": 5.1, "feel": "...", "change": "..."}], "voice": [{"from": 30.0, "to": 34.0, "at": 0.5, "breath": 0.6}], "music": {"generator": "lofi", "tempo": 84, "key": "A minor", "volume": 0.05, "duck": true, "start": 0.0, "stop": 23.0, "energy": [[0.0, 0.2], [5.0, 0.6]]}, "effects": [{"at": 5.1, "sound": "whoosh", "volume": 0.5, "why": "..."}], "silence": [{"from": 4.5, "to": 5.0, "why": "..."}], "hits": [{"at": 5.1, "what": "what the picture does"}], "decisions": [{"what": "...", "why": "..."}]}
 ```
+
+When the data has `rejected`, the person turned those choices down in earlier
+videos: propose none of them again, in any field. A reply that repeats one is
+refused.

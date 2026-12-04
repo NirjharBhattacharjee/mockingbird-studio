@@ -32,6 +32,18 @@ pub struct Brief {
     /// The person's brand, as they saved it when they asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<Brand>,
+    /// Choices the person turned down in earlier videos, as saved when
+    /// they asked. A proposal that repeats one is refused ([`repeats`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Rejected>,
+}
+
+/// A choice the person turned down: the role that proposed it and its text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rejected {
+    pub role: String,
+    pub text: String,
 }
 
 /// Who the videos are for: asked once and used in every brief.
@@ -133,6 +145,63 @@ const MAX_TEXT: usize = 2000;
 /// The brand as a step's agent gets it.
 pub(crate) fn brand_data(b: &Brand) -> String {
     serde_json::to_string(b).expect("a brand always serialises")
+}
+
+/// The texts rejected for `role`, as its step's agent gets them: a JSON
+/// list, or None when there are none.
+pub(crate) fn rejected_data(brief: &Brief, role: &str) -> Option<String> {
+    let texts: Vec<&str> = brief
+        .rejected
+        .iter()
+        .filter(|r| r.role == role)
+        .map(|r| r.text.as_str())
+        .collect();
+    (!texts.is_empty()).then(|| serde_json::to_string(&texts).expect("texts always serialise"))
+}
+
+/// Lower case with runs of white space made one space, trimmed.
+fn normal(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Refuses a proposal by `role` that repeats a choice rejected for that
+/// role: any text in it (a title, a beat's name, a feel, a generator, an
+/// effect's sound, a shot's picture, a decision) equal to a rejected text,
+/// ignoring case and spacing.
+// ponytail: exact match after normalising; a reworded repeat gets through.
+// Compare meaning (a judge run, or word overlap) if those come back.
+pub(crate) fn repeats<T: Serialize>(
+    brief: &Brief,
+    role: &str,
+    proposal: &T,
+) -> std::result::Result<(), String> {
+    fn texts(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(normal(s)),
+            serde_json::Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    texts(
+        &serde_json::to_value(proposal).map_err(|e| e.to_string())?,
+        &mut found,
+    );
+    match brief
+        .rejected
+        .iter()
+        .find(|r| r.role == role && found.contains(&normal(&r.text)))
+    {
+        Some(r) => Err(format!(
+            "it proposes {:?}, which the person rejected before",
+            r.text
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Reads an agent's reply: one JSON object, alone or in a code fence.
@@ -291,12 +360,18 @@ pub fn plan(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<
     if let Some(brand) = &brand {
         data.push(("brand", brand.as_str()));
     }
+    let rejected = rejected_data(&brief, STEP.role);
+    if let Some(r) = &rejected {
+        data.push(("rejected", r.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
         Outcome::Done(reply) => reply,
     };
-    let story = from_reply::<Story>(&reply).and_then(|s| s.check(&brief).map(|()| s));
+    let story = from_reply::<Story>(&reply)
+        .and_then(|s| s.check(&brief).map(|()| s))
+        .and_then(|s| repeats(&brief, STEP.role, &s).map(|()| s));
     video.check(STORY, story.is_ok())?;
     let story = story.map_err(|why| {
         Error(format!(
@@ -490,6 +565,44 @@ mod tests {
             assert!(!v.dir().join(STORY).exists());
             fs::remove_dir_all(v.dir()).unwrap();
         }
+        fs::remove_dir_all(&input).unwrap();
+    }
+
+    #[test]
+    fn a_story_that_repeats_a_rejected_choice_is_refused() {
+        let input = scratch("rejected");
+        let mut asked = brief(&input);
+        asked["rejected"] = json!([
+            {"role": "story", "text": "  The BUILD that\nbroke "},
+            {"role": "sound", "text": "unused"},
+        ]);
+        let mut v = queued("rejected", asked.clone(), &story(20.0).to_string());
+        let err = plan(&agent(), &mut v, &Cancel::default()).unwrap_err();
+        assert!(err.0.contains("which the person rejected before"), "{err}");
+        assert!(!v.dir().join(STORY).exists());
+        // The agent got its own role's rejections as data, not the others'.
+        let seen: Value =
+            serde_json::from_slice(&fs::read(v.dir().join("seen.json")).unwrap()).unwrap();
+        let prompt = seen["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(r#""rejected":"[\"  The BUILD that\\nbroke \"]""#),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("unused"));
+        fs::remove_dir_all(v.dir()).unwrap();
+
+        // Another role's rejection, or a different text, doesn't refuse it.
+        asked["rejected"] = json!([
+            {"role": "picture", "text": "The build that broke"},
+            {"role": "story", "text": "The build that broke twice"},
+        ]);
+        let mut v = queued("rejected", asked, &story(20.0).to_string());
+        assert!(
+            plan(&agent(), &mut v, &Cancel::default())
+                .unwrap()
+                .is_some()
+        );
+        fs::remove_dir_all(v.dir()).unwrap();
         fs::remove_dir_all(&input).unwrap();
     }
 

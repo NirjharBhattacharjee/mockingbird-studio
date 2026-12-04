@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod cli;
 pub mod encoder;
+pub mod feedback;
 pub mod flv;
 mod golive;
 pub mod jobs;

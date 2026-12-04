@@ -932,8 +932,34 @@ pub const OPS: &[Op] = &[
         run: crate::make::brand,
     },
     Op {
+        name: "feedback",
+        help: "The person's feedback on made videos, saved with its time in Studio's own home (feedback.jsonl), outside every video's folder: each entry's id, kind (note, accept, reject or redo), role (the harness role whose choice it is: story, sound, picture, making or review), text, at, via and video. list gives them oldest first; add saves one and remove takes one off, then both list. A reject is for the story, sound or picture role. make puts the newest 50 rejects per role into the new video's brief, and Fix notes into the fix's, and each of those roles gets its own as data: a proposal with any text equal to one of them, ignoring case and spacing, is refused. Notes handed over with make_notes fix are saved as notes. A line that can't be read is skipped.",
+        args: &[
+            pos("action", "list, add or remove."),
+            opt("kind", Text, "add: note, accept, reject or redo."),
+            opt(
+                "role",
+                Text,
+                "add: story, sound, picture, making or review.",
+            ),
+            opt(
+                "text",
+                Text,
+                "add: the choice, exactly as the video had it for a reject (such as a title, a music generator or a shot's picture), at most 500 characters.",
+            ),
+            opt("video", Text, "add: the video's id, if it's about one."),
+            opt(
+                "note",
+                Text,
+                "add: the person's words. Over MCP, add needs them: add only what the person said in this chat.",
+            ),
+            opt("id", Number, "remove: the entry's id."),
+        ],
+        run: crate::feedback::feedback,
+    },
+    Op {
         name: "run_report",
-        help: "A video's run from its log.jsonl, step by step, or two videos' side by side (runs, in the order asked). Per step, in the order they ran: its wall time in seconds, its agent runs, and the input tokens (cached ones included), output tokens and cost in US dollars those runs reported. A value an agent didn't report is null, never guessed, and so is any sum it's part of. first_mix, first_frame and finished are seconds from queued to the mix's first render, the picture's first render and the first time it was ready, null until then. total adds the steps up. A step still going counts up to the log's last line.",
+        help: "A video's run from its log.jsonl, step by step, or two videos' side by side (runs, in the order asked). Per step, in the order they ran: its wall time in seconds, its agent runs, and the input tokens (cached ones included), output tokens and cost in US dollars those runs reported. A value an agent didn't report is null, never guessed, and so is any sum it's part of. first_mix, first_frame and finished are seconds from queued to the mix's first render, the picture's first render and the first time it was ready, null until then. total adds the steps up. A step still going counts up to the log's last line. A log written before runs were logged shows 0 runs and null usage.",
         args: &[
             req("id", Text, "The video's id (its make job's)."),
             opt("other", Text, "Another video's id, to compare with."),
@@ -1850,6 +1876,7 @@ mod tests {
                 "make_notes",
                 "look_setting",
                 "brand",
+                "feedback",
                 "run_report",
                 "prompt_compare",
                 "pairs",

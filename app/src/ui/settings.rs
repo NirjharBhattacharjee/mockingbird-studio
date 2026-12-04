@@ -1,4 +1,4 @@
-//! Settings: stream, encoder, OBS, YouTube, ideas and the setup checklist. Every
+//! Settings: stream, encoder, OBS, YouTube, ideas, your feedback and the setup checklist. Every
 //! change is one operation; the page then shows what core read back.
 
 use std::collections::HashMap;
@@ -37,6 +37,8 @@ pub struct State {
     /// less than was asked.
     channel_note: Option<(String, String)>,
     pub niches: Vec<Value>,
+    /// The saved feedback, from `feedback`, oldest first.
+    feedback: Vec<Value>,
     /// The scan time as set, from `scan_time`.
     pub scan: Value,
     /// The last `go_live_check` reply, for Welcome's permission rows.
@@ -179,6 +181,7 @@ impl State {
                 self.niches = v["niches"].as_array().cloned().unwrap_or_default();
                 self.edits.clear();
             }
+            "feedback" => self.feedback = v["feedback"].as_array().cloned().unwrap_or_default(),
             "scan_time" => {
                 self.scan_time = text(&v["time"]);
                 self.scan = v;
@@ -214,6 +217,9 @@ impl State {
         if backend::opened(seen, ctx) {
             for op in ["live_settings", "youtube_status", "niches", "scan_time"] {
                 b.load(op, json!({}), op, counted);
+            }
+            if matches!(which, Which::Settings) {
+                b.load("feedback", json!({"action": "list"}), "feedback", counted);
             }
             b.load("obs_check", json!({}), "obs", counted);
             b.load("go_live_check", json!({}), "check", counted);
@@ -348,6 +354,7 @@ pub fn show(ui: &mut Ui) -> Option<Page> {
             }
             youtube(s, b, ui);
             ideas(s, b, ui);
+            feedback(s, b, ui);
             group(ui, "Setup checklist", |ui| {
                 if ui.button("Open the setup checklist").clicked() {
                     s.welcome = true;
@@ -619,6 +626,38 @@ fn ideas(s: &mut State, b: &Backend, ui: &mut Ui) {
                 b.send("niche_add", json!({"name": name}), "niche_added");
             }
         });
+    });
+}
+
+/// The saved feedback, each with Remove. A rejected choice isn't proposed
+/// in a later video.
+fn feedback(s: &mut State, b: &Backend, ui: &mut Ui) {
+    group(ui, "Your feedback", |ui| {
+        if s.feedback.is_empty() {
+            ui.label(RichText::new("Nothing saved yet.").color(theme::DIM));
+        }
+        for e in &s.feedback {
+            ui.horizontal(|ui| {
+                let kind = text(&e["kind"]);
+                let colour = match kind.as_str() {
+                    "reject" => theme::WARN,
+                    _ => theme::DIM,
+                };
+                ui.label(RichText::new(format!("{kind} · {}", text(&e["role"]))).color(colour));
+                ui.label(text(&e["text"]));
+                if ui.button("Forget").clicked() {
+                    b.send(
+                        "feedback",
+                        json!({"action": "remove", "id": e["id"]}),
+                        "feedback",
+                    );
+                }
+            });
+        }
+        ui.label(
+            RichText::new("Rejected choices aren't proposed in your next videos.")
+                .color(theme::DIM),
+        );
     });
 }
 

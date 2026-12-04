@@ -280,6 +280,7 @@ impl NewVideo {
         if self.job.is_some() {
             // Scrolls, so an open Run section fits under a ready video.
             return ScrollArea::vertical()
+                .id_salt("making")
                 .auto_shrink(false)
                 .show(ui, |ui| self.making(ui, send))
                 .inner;

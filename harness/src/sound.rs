@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, Cancel, Outcome, Step, run};
 use crate::checks::{self, Planned};
-use crate::story::{Brief, Decision, Story, from_reply, text};
+use crate::story::{Brief, Decision, Story, from_reply, rejected_data, repeats, text};
 use crate::video::{Error, Result, SOUND, State, Video};
 
 /// `sound.json`. Unknown fields are refused, so a map can't carry shots or
@@ -451,12 +451,18 @@ pub fn direct(
     if !why.is_empty() {
         data.push(("redo", why));
     }
+    let rejected = rejected_data(&brief, STEP.role);
+    if let Some(r) = &rejected {
+        data.push(("rejected", r.as_str()));
+    }
     let inputs = [brief.recording.as_path()];
     let reply = match run(agent, video, &STEP, &data, &inputs, cancel)? {
         Outcome::Cancelled => return Ok(None),
         Outcome::Done(reply) => reply,
     };
-    let map = from_reply::<SoundMap>(&reply).and_then(|m| m.check(&story, &brief).map(|()| m));
+    let map = from_reply::<SoundMap>(&reply)
+        .and_then(|m| m.check(&story, &brief).map(|()| m))
+        .and_then(|m| repeats(&brief, STEP.role, &m).map(|()| m));
     video.check(SOUND, map.is_ok())?;
     let map = map.map_err(|why| {
         Error(format!(
@@ -613,6 +619,23 @@ pub(crate) mod tests {
 
         // A bad sound goes back to the director: it can run again.
         assert!(direct(&agent(), &mut v, &Cancel::default(), "").is_ok());
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_sound_map_that_repeats_a_rejected_choice_is_refused() {
+        let (mut v, recording) = at_sound("rejected", &map().to_string());
+        let mut brief: Value =
+            serde_json::from_slice(&fs::read(v.dir().join(crate::video::BRIEF)).unwrap()).unwrap();
+        brief["rejected"] = json!([{"role": "sound", "text": "LoFi"}]);
+        v.write(crate::video::BRIEF, brief.to_string().as_bytes())
+            .unwrap();
+        let err = direct(&agent(), &mut v, &Cancel::default(), "").unwrap_err();
+        assert!(
+            err.0.contains("\"LoFi\", which the person rejected before"),
+            "{err}"
+        );
+        assert!(!v.dir().join(SOUND).exists());
         done(v, recording);
     }
 
