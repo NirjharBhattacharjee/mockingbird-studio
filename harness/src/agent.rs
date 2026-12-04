@@ -1077,7 +1077,8 @@ pub(crate) mod tests {
                 std::process::exit(0);
             }
             let shots: Vec<Value> = serde_json::from_str(data["shots"].as_str().unwrap()).unwrap();
-            let clips: Vec<Value> = shots
+            // Each part's first clip comes in with a fade.
+            let mut clips: Vec<Value> = shots
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
@@ -1085,6 +1086,7 @@ pub(crate) mod tests {
                     "from": s["from"], "to": s["to"]})
                 })
                 .collect();
+            clips[0]["transition"] = json!({"type": "fade", "duration": 0.5});
             let extra = fs::read_to_string("../../../../touch.txt").unwrap_or_default();
             let project = json!({"version": 1, "size": "1920x1080", "clips": clips,
                 "texts": [{"id": "t", "text": part, "from": 0.5, "to": 1.0}],

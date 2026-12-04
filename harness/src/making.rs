@@ -449,7 +449,8 @@ const OVER: [&str; 4] = ["texts", "inserts", "audio", "adjust"];
 /// The parts' projects, in order, as one: the first part's settings, every
 /// part's clips one after another, and what's laid over them with its part.
 /// Ids get their part's number, so none clash; what isn't tied to a clip
-/// moves to where its part's clips start.
+/// moves to where its part's clips start. The first clip has nothing to
+/// come in over, so its transition is dropped.
 fn join(parts: Vec<Value>) -> Value {
     let mut out = parts[0].clone();
     let mut clips = vec![];
@@ -465,6 +466,18 @@ fn join(parts: Vec<Value>) -> Value {
             Value::Array(a) => a,
             _ => vec![],
         };
+        // A part's first clip starts its transition's length before the
+        // clips before it end; the whole join's first clip starts at 0.
+        let first = p["clips"].get_mut(0).filter(|c| c.is_object());
+        let lead = match (k, first) {
+            (0, Some(c)) => {
+                c.as_object_mut().map(|c| c.remove("transition"));
+                0.0
+            }
+            (_, Some(c)) => c["transition"]["duration"].as_f64().unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let shift = start - lead;
         for (i, name) in OVER.iter().enumerate() {
             for mut o in list(&mut p[name]) {
                 tag(&mut o, "id");
@@ -473,7 +486,7 @@ fn join(parts: Vec<Value>) -> Value {
                 } else {
                     for t in ["from", "to", "at"] {
                         if let Some(x) = o[t].as_f64() {
-                            o[t] = json!(x + start);
+                            o[t] = json!(x + shift);
                         }
                     }
                 }
@@ -753,9 +766,13 @@ mod tests {
         assert_eq!(ids("texts"), ["1-t", "2-t"]);
         assert_eq!(ids("inserts"), ["1-i", "1-x", "2-i", "2-x"]);
         assert_eq!(j["clips"][1]["to"].as_f64().unwrap(), 23.0 - 5.1);
-        // A text not tied to a clip moves to where its part starts.
+        // A text not tied to a clip moves to where its part starts. Part
+        // 2's first clip fades in over part 1's last 0.5 s: 5.1 - 0.5 + 0.5.
         let from = j["texts"][1]["from"].as_f64().unwrap();
-        assert!((from - 5.6).abs() < 1e-9, "{from}");
+        assert!((from - 5.1).abs() < 1e-9, "{from}");
+        // The whole join's first clip has nothing to come in over.
+        assert!(j["clips"][0].get("transition").is_none(), "{j}");
+        assert_eq!(j["clips"][1]["transition"]["duration"], 0.5);
         // One tied to a clip keeps to it; a file is the part's own.
         let page = &j["inserts"][2];
         assert_eq!(page["clip"], "2-c0");

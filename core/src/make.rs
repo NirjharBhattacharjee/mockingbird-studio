@@ -43,10 +43,10 @@ const FPS: f64 = 30.0;
 const MINUTES: u64 = 30;
 /// How many agent runs make a video's picture at once unless `[make]
 /// at_once` says.
-// ponytail: 2, so two parts of the shots are made side by side; raise it
-// once run reports show more parts still save time without hitting the
-// agent's rate limits.
-const AT_ONCE: usize = 2;
+// ponytail: 1, one run for the whole picture. Each part's agent picks its
+// own look, so splitting waits for a shared look step; set `[make] at_once`
+// to try it.
+const AT_ONCE: usize = 1;
 const LENGTH: &str = "30-60";
 const LAYOUT: &str = "16:9";
 const KIND: &str = "make";
