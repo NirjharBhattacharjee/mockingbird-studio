@@ -133,7 +133,11 @@ pub fn make(
                     "key": m.key, "energy": energy(&m.energy, a, b), "out": path(&out)}),
             )
             .map_err(failed)?;
-        video.progress(State::Sound, &format!("music from {a:.2} to {b:.2} s made"))?;
+        video.progress(
+            State::Sound,
+            &format!("music from {a:.2} to {b:.2} s made"),
+            None,
+        )?;
         audio.push(
             json!({"op": "add", "type": "audio", "path": path(&out), "at": a,
             "volume": m.volume, "duck": m.duck}),
@@ -202,7 +206,7 @@ pub fn make(
         .map_err(failed)?;
     let rendered = rendered(&answer, &work)
         .ok_or_else(|| failed(format!("mockingbird's render answered {answer:?}")))?;
-    video.progress(State::Sound, "mix rendered")?;
+    video.progress(State::Sound, "mix rendered", None)?;
     let wav = work.join("mix.wav");
     tools
         .ffmpeg(&[

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use studio_harness::agent::{Agent, Cancel};
 use studio_harness::checks::{Asked, Mockingbird};
 use studio_harness::making::{LookSetting, VIDEO};
+use studio_harness::prompts;
 use studio_harness::redo::{self, About, Makers};
 use studio_harness::story::{Brand, Brief, Length};
 use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
@@ -114,6 +115,30 @@ pub(crate) fn brand(a: &Args, _: Via) -> Result<Value> {
         saved = Some(b);
     }
     Ok(json!({"brand": saved}))
+}
+
+/// The `prompt_compare` operation: two versions of a role's prompt, from the
+/// runs logged in every video's log.jsonl.
+pub(crate) fn prompt_compare(a: &Args, _: Via) -> Result<Value> {
+    let role = a.text("role");
+    let Some(step) = prompts::step(&role) else {
+        let roles: Vec<&str> = prompts::STEPS.iter().map(|s| s.role).collect();
+        return Err(format!("role: one of {}", roles.join(", ")));
+    };
+    let (x, y) = (a.text("a"), a.text("b"));
+    let logs: Vec<Vec<Entry>> = std::fs::read_dir(store::home().join("videos"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|d| read_log(&d.path().join(LOG)).ok())
+        .map(|(entries, _)| entries)
+        .collect();
+    Ok(json!({
+        "role": role,
+        "current": step.version(),
+        "videos": logs.len(),
+        "versions": prompts::compare(&role, &[&x, &y], &logs),
+    }))
 }
 
 fn video_dir(id: &str) -> PathBuf {

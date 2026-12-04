@@ -932,6 +932,16 @@ pub const OPS: &[Op] = &[
         run: crate::make::brand,
     },
     Op {
+        name: "prompt_compare",
+        help: "Two versions of a harness role's prompt side by side, from the runs logged in every video's log.jsonl. Each log line of an agent run names its role and prompt version. Per version: runs (the sample behind the numbers), videos, checks and checks_passed (checks of what a run made), verdicts, verdicts_passed and verdict_pass_rate (reviews after a run in which every shot passed), and tries (makes again after a run). current is the version built into this app.",
+        args: &[
+            req("role", Text, "story, sound, picture, making or review."),
+            req("a", Text, "A prompt version, as the log gives it."),
+            req("b", Text, "Another prompt version."),
+        ],
+        run: crate::make::prompt_compare,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1713,6 +1723,40 @@ mod tests {
     }
 
     #[test]
+    fn prompt_compare_reads_every_videos_log() {
+        let _t = setup();
+        let dir = store::home().join("videos").join("compare-test");
+        fs::create_dir_all(&dir).unwrap();
+        let line = |what: &str, prompt: &str| {
+            format!(
+                "{{\"at_ms\":1,\"kind\":\"progress\",\"step\":\"story\",\"what\":\"{what}\",\"role\":\"story\",\"prompt\":\"{prompt}\"}}\n"
+            )
+        };
+        let log = line("uses Read", "aaa")
+            + "{\"at_ms\":2,\"kind\":\"check\",\"what\":\"story.json\",\"passed\":true}\n";
+        fs::write(dir.join("log.jsonl"), log).unwrap();
+        let v = run(
+            "prompt_compare",
+            json!({"role": "story", "a": "aaa", "b": "bbb"}),
+        )
+        .unwrap();
+        assert_eq!(v["current"], studio_harness::story::STEP.version());
+        assert_eq!(v["versions"][0]["runs"], 1);
+        assert_eq!(v["versions"][0]["checks_passed"], 1);
+        assert_eq!(v["versions"][1]["runs"], 0);
+        let err = run(
+            "prompt_compare",
+            json!({"role": "x", "a": "aaa", "b": "bbb"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("story, sound, picture, making, review"),
+            "{err}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_table_has_every_operation() {
         let names: Vec<_> = OPS.iter().map(|o| o.name).collect();
         assert_eq!(
@@ -1785,6 +1829,7 @@ mod tests {
                 "make_notes",
                 "look_setting",
                 "brand",
+                "prompt_compare",
                 "preview",
             ]
         );
