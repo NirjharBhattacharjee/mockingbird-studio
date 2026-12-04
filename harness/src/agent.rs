@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::video::{Error, LOG, Result, State, Video};
 
@@ -73,7 +74,12 @@ pub struct Agent {
 /// One step's task, and the tools it gives the agent.
 #[derive(Clone, Copy, Debug)]
 pub struct Step {
-    /// Studio's own words. Nothing read from the material goes here.
+    /// The role that runs it, such as `story`. Its prompt is
+    /// `harness/prompts/<role>.md`.
+    pub role: &'static str,
+    /// Studio's own words, from the role's prompt file, built into the app:
+    /// nothing read from the material, and no file an agent could write,
+    /// goes here.
     pub task: &'static str,
     /// Built-in tools, from [`FILE_TOOLS`].
     pub files: &'static [&'static str],
@@ -82,6 +88,13 @@ pub struct Step {
 }
 
 impl Step {
+    /// The prompt's version: the first 12 hex digits of its SHA-256, so any
+    /// change to the prompt file changes it.
+    pub fn version(&self) -> String {
+        let hash = Sha256::digest(self.task.as_bytes());
+        hash[..6].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     fn allows(&self, tool: &str) -> bool {
         self.files.contains(&tool)
             || tool
@@ -378,6 +391,8 @@ impl Seen {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return Ok(());
         };
+        let version = task.version();
+        let by = Some((task.role, version.as_str()));
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => {
                 let none = vec![];
@@ -408,7 +423,7 @@ impl Seen {
                     )));
                 }
                 self.init = true;
-                video.progress(step, &format!("started with {} tools", tools.len()))
+                video.progress(step, &format!("started with {} tools", tools.len()), by)
             }
             Some("assistant" | "user" | "result") if !self.init => Err(unchecked()),
             Some("assistant") => {
@@ -417,7 +432,7 @@ impl Seen {
                         Some("text") => {
                             let text = item["text"].as_str().unwrap_or("").trim();
                             if !text.is_empty() {
-                                video.progress(step, &cut(text))?;
+                                video.progress(step, &cut(text), by)?;
                             }
                         }
                         Some("tool_use") => {
@@ -492,7 +507,7 @@ impl Seen {
                                     "The agent called {name}, which the {step} step doesn't give it, so the run was stopped. Run the step again."
                                 )));
                             }
-                            video.progress(step, &format!("uses {name}"))?;
+                            video.progress(step, &format!("uses {name}"), by)?;
                         }
                         _ => {}
                     }
@@ -504,6 +519,7 @@ impl Seen {
                 let tokens = |k: &str| u[k].as_u64().unwrap_or(0);
                 video.usage(
                     step,
+                    by,
                     v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0,
                     tokens("input_tokens")
                         + tokens("cache_creation_input_tokens")
@@ -910,6 +926,7 @@ pub(crate) mod tests {
 
     const TASK: &str = "Write story.json from the transcript.";
     const STEP: Step = Step {
+        role: "story",
         task: TASK,
         files: &FILE_TOOLS,
         mockingbird: &["frames", "render", "transcribe"],
@@ -1196,6 +1213,8 @@ pub(crate) mod tests {
         let progress = |what: &str| Event::Progress {
             step: State::Story,
             what: what.into(),
+            role: Some("story".into()),
+            prompt: Some(STEP.version()),
         };
         assert_eq!(
             logged,
@@ -1205,6 +1224,8 @@ pub(crate) mod tests {
                 progress("uses mcp__mockingbird__transcribe"),
                 Event::Usage {
                     step: State::Story,
+                    role: Some("story".into()),
+                    prompt: Some(STEP.version()),
                     seconds: 1.5,
                     input_tokens: 105,
                     output_tokens: 20

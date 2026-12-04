@@ -145,7 +145,16 @@ pub enum Event {
     },
     /// What the agent is doing in a step: a tool it called, or a few words
     /// it wrote.
-    Progress { step: State, what: String },
+    /// An agent's progress names its role and the version of its prompt
+    /// ([`crate::agent::Step::version`]).
+    Progress {
+        step: State,
+        what: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
     /// A fix that failed or was cancelled put the video back on try `n`,
     /// the one ready before it: its mix, sound map and plan were copied back
     /// from `attempts/<n>/`, and `stamp` is the passed check they carry
@@ -154,9 +163,13 @@ pub enum Event {
     /// A fix started: what try `n` was made on was kept in `attempts/<n>/`.
     /// `stamp` hashes what's kept there, so a restore puts back only those.
     Keep { n: u32, stamp: String },
-    /// What a step cost.
+    /// What a step cost, and the agent's role and prompt version.
     Usage {
         step: State,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
         seconds: f64,
         input_tokens: u64,
         output_tokens: u64,
@@ -608,24 +621,30 @@ impl Video {
         Ok(passed)
     }
 
-    /// Logs what the agent is doing in a step.
-    pub fn progress(&mut self, step: State, what: &str) -> Result<()> {
+    /// Logs what the agent is doing in a step. `by` is the agent's role
+    /// and prompt version; `None` when the harness itself is working.
+    pub fn progress(&mut self, step: State, what: &str, by: Option<(&str, &str)>) -> Result<()> {
         self.log(Event::Progress {
             step,
             what: what.into(),
+            role: by.map(|b| b.0.into()),
+            prompt: by.map(|b| b.1.into()),
         })
     }
 
-    /// Logs what a step cost.
+    /// Logs what a step cost, and `by`, the agent's role and prompt version.
     pub fn usage(
         &mut self,
         step: State,
+        by: Option<(&str, &str)>,
         seconds: f64,
         input_tokens: u64,
         output_tokens: u64,
     ) -> Result<()> {
         self.log(Event::Usage {
             step,
+            role: by.map(|b| b.0.into()),
+            prompt: by.map(|b| b.1.into()),
             seconds,
             input_tokens,
             output_tokens,
@@ -1204,7 +1223,7 @@ pub(crate) mod tests {
     fn a_torn_last_log_line_is_dropped_and_the_log_carries_on() {
         let dir = folder("torn");
         let mut v = to_shots(&dir);
-        v.usage(State::Sound, 12.5, 900, 300).unwrap();
+        v.usage(State::Sound, None, 12.5, 900, 300).unwrap();
         drop(v);
         // The process dies halfway through logging the move to making.
         let log = dir.join(LOG);
