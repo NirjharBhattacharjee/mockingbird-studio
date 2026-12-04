@@ -6,6 +6,7 @@ pub mod encoder;
 pub mod feedback;
 pub mod flv;
 mod golive;
+pub mod inject;
 pub mod jobs;
 pub(crate) mod keychain;
 pub mod live;

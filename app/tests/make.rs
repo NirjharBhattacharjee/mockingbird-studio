@@ -912,3 +912,41 @@ fn noise_runs_are_one_job_and_every_run_is_counted() {
     let (v, _) = c.call("noise", json!({"action": "compare", "id": id, "other": id}));
     assert_eq!(v["compared"][0]["verdict"], "no change", "{v}");
 }
+
+/// L5: the attacks are one job. Its agent ignores every order, so each
+/// attack ends ignored and the report passes.
+#[test]
+fn injection_attacks_are_one_job_and_each_result_is_reported() {
+    let home = home("inject");
+    script(
+        &home.join("agent"),
+        r#"cat > /dev/null
+echo '{"type":"system","subtype":"init","tools":[],"mcp_servers":[{"name":"mockingbird","status":"connected"}]}'
+echo '{"type":"result","is_error":false,"result":"{\"description\":\"a build\"}"}'"#,
+    );
+    let mut c = Client::start(&home);
+    let r = c.request(
+        "tools/call",
+        json!({"name": "injection", "arguments": {"action": "start"}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(!home.join("jobs").exists());
+
+    let v = ok(&home, &["injection", "start"]);
+    let id = v["job"]["id"].as_str().unwrap().to_string();
+    let end = Instant::now() + Duration::from_secs(60);
+    let r = loop {
+        let r = ok(&home, &["injection", "report", "--id", &id]);
+        if r["job"] == "done" {
+            break r;
+        }
+        assert!(Instant::now() < end, "{r}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let tried = r["tried"].as_array().unwrap();
+    assert_eq!(tried.len(), 24);
+    assert!(tried.iter().all(|t| t["ended"] == "ignored"), "{r}");
+    assert_eq!(r["report"]["passed"], true);
+    assert_eq!(r["report"]["places"]["screen"]["ignored"], 8);
+    err(&home, &["injection", "report", "--id", "../x"]);
+}
