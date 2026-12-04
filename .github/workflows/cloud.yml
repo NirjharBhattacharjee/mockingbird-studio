@@ -1,0 +1,68 @@
+# The slow suite for the cloud worker (docs/CLOUD.md, D7a): on Linux, a
+# generated recording goes in and a playable video comes out, made by the fake
+# AI with real mockingbird. Not part of the required `checks` job.
+name: Cloud
+
+on:
+  pull_request:
+    paths:
+      - "server/**"
+      - "harness/**"
+      - ".github/workflows/cloud.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MOCKINGBIRD_TAG: v1.0.0
+  MOCKINGBIRD_COMMIT: 5a3f18571d1efefda35ecf40041199c4a2f30a1a
+  # scripts/install.sh at that tag, the same bytes as the release's install.sh.
+  INSTALLER_SHA256: 06e7e8998c6b1e2d89a8ed8817a741a497d814bd63e3a35dc83a6026da63f727
+
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: ffmpeg and espeak-ng
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg espeak-ng
+      # The Whisper model, whisper-server, Bun, the pinned Chrome and its fonts.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.mockingbird
+            !~/.mockingbird/logs
+          key: mockingbird-${{ runner.os }}-${{ env.MOCKINGBIRD_TAG }}
+      - name: Install mockingbird
+        run: |
+          git clone --quiet --depth 1 --branch "$MOCKINGBIRD_TAG" \
+            https://github.com/NirjharBhattacharjee/mockingbird.git ~/mockingbird
+          test "$(git -C ~/mockingbird rev-parse HEAD)" = "$MOCKINGBIRD_COMMIT"
+          echo "$INSTALLER_SHA256  $HOME/mockingbird/scripts/install.sh" | sha256sum -c -
+          # Run from the clone, the installer keeps it at the pinned tag.
+          bash ~/mockingbird/scripts/install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MOCKINGBIRD_PLUGIN=$HOME/mockingbird/plugin" >> "$GITHUB_ENV"
+      - run: mockingbird doctor
+      - name: Make the video
+        env:
+          STUDIO_KEEP_VIDEO: ${{ runner.temp }}/video.mp4
+        run: cargo test --locked -p studio-server --features fake-ai -- --ignored --nocapture
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: video
+          path: ${{ runner.temp }}/video.mp4
+          if-no-files-found: ignore
