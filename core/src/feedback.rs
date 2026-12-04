@@ -18,6 +18,10 @@ use crate::store;
 
 /// The longest an entry's text may be, in characters.
 const TEXT: usize = 500;
+/// The most rejections per role a brief carries: the newest.
+const REJECTED: usize = 50;
+/// The roles whose proposals are checked against a rejection.
+const CHECKED: [&str; 3] = ["story", "sound", "picture"];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -41,26 +45,26 @@ pub struct Entry {
     /// The video it was given on, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
+    /// The person's words, as given with an add over MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 pub fn file() -> PathBuf {
     store::home().join("feedback.jsonl")
 }
 
-/// Every entry, oldest first; none while the file is missing.
+/// Every entry, oldest first; none while the file is missing. A line that
+/// doesn't parse, such as one cut short, is skipped, so it can't block a
+/// make; the next remove drops it.
 fn read() -> Result<Vec<Entry>> {
-    let path = file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = std::fs::read_to_string(file()) else {
         return Ok(vec![]);
     };
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(n, l)| {
-            serde_json::from_str(l)
-                .map_err(|e| format!("{} line {} is not valid: {e}", path.display(), n + 1))
-        })
-        .collect()
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect())
 }
 
 /// Saves a new entry with the time, under the file's lock.
@@ -70,6 +74,7 @@ pub(crate) fn add(
     text: &str,
     via: Via,
     video: Option<&str>,
+    note: Option<&str>,
 ) -> Result<Entry> {
     let text = text.trim();
     if text.is_empty() {
@@ -81,6 +86,9 @@ pub(crate) fn add(
     if prompts::step(role).is_none() {
         let roles: Vec<&str> = prompts::STEPS.iter().map(|s| s.role).collect();
         return Err(format!("role: one of {}", roles.join(", ")));
+    }
+    if kind == Kind::Reject && !CHECKED.contains(&role) {
+        return Err(format!("a reject's role: one of {}", CHECKED.join(", ")));
     }
     let path = file();
     std::fs::create_dir_all(store::home())
@@ -94,6 +102,7 @@ pub(crate) fn add(
             at: Timestamp::now(),
             via,
             video: video.map(str::to_string),
+            note: note.map(str::to_string),
         };
         let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
         std::fs::OpenOptions::new()
@@ -106,11 +115,23 @@ pub(crate) fn add(
     })
 }
 
-/// The saved rejections, as a brief carries them.
+/// The saved rejections, as a brief carries them: the newest
+/// [`REJECTED`] per role, oldest first.
 pub(crate) fn rejected() -> Result<Vec<Rejected>> {
-    Ok(read()?
+    let mut all: Vec<Entry> = read()?
         .into_iter()
         .filter(|e| e.kind == Kind::Reject)
+        .collect();
+    let mut kept = std::collections::HashMap::<String, usize>::new();
+    all.reverse();
+    all.retain(|e| {
+        let n = kept.entry(e.role.clone()).or_default();
+        *n += 1;
+        *n <= REJECTED
+    });
+    all.reverse();
+    Ok(all
+        .into_iter()
         .map(|e| Rejected {
             role: e.role,
             text: e.text,
@@ -126,14 +147,15 @@ pub(crate) fn feedback(a: &Args, via: Via) -> Result<Value> {
         "add" => {
             let kind = serde_json::from_value(json!(a.text("kind")))
                 .map_err(|_| "kind: note, accept, reject or redo")?;
-            let video = a.opt("video");
-            add(
-                kind,
-                &a.text("role"),
-                &a.text("text"),
-                via,
-                video.as_deref(),
-            )?;
+            let note = a.opt("note").filter(|n| !n.trim().is_empty());
+            if via == Via::Mcp && note.is_none() {
+                return Err(
+                    "add only what the person said in this chat, and put their words in note"
+                        .into(),
+                );
+            }
+            let (video, role, text) = (a.opt("video"), a.text("role"), a.text("text"));
+            add(kind, &role, &text, via, video.as_deref(), note.as_deref())?;
         }
         "remove" => {
             let gone = a

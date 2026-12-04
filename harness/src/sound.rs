@@ -623,6 +623,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_sound_map_that_repeats_a_rejected_choice_is_refused() {
+        let (mut v, recording) = at_sound("rejected", &map().to_string());
+        let mut brief: Value =
+            serde_json::from_slice(&fs::read(v.dir().join(crate::video::BRIEF)).unwrap()).unwrap();
+        brief["rejected"] = json!([{"role": "sound", "text": "LoFi"}]);
+        v.write(crate::video::BRIEF, brief.to_string().as_bytes())
+            .unwrap();
+        let err = direct(&agent(), &mut v, &Cancel::default(), "").unwrap_err();
+        assert!(
+            err.0.contains("\"LoFi\", which the person rejected before"),
+            "{err}"
+        );
+        assert!(!v.dir().join(SOUND).exists());
+        done(v, recording);
+    }
+
+    #[test]
     fn a_sound_map_that_breaks_its_rules_is_refused_and_not_written() {
         let with = |path: &[&str], value: Value| {
             let mut m = map();

@@ -209,6 +209,10 @@ pub fn plan(
     video.mix_ok()?;
     let shots = from_reply::<Plan>(&reply)
         .and_then(|p| p.check(&map).map(|()| p))
+        // ponytail: a kept shot is checked too, so a rejection added after
+        // it was made fails every replan of this video until the shot is
+        // made again or the rejection removed. Skip kept shots here if that
+        // comes up.
         .and_then(|p| repeats(&brief, STEP.role, &p).map(|()| p))
         .and_then(|p| match keep.iter().find(|k| !p.shots.contains(k)) {
             Some(k) => Err(format!(

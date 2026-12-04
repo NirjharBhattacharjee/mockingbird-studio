@@ -27,7 +27,7 @@ use studio_harness::prompts;
 use studio_harness::redo::{self, About, Makers};
 use studio_harness::run;
 use studio_harness::story::{Brand, Brief, Length};
-use studio_harness::video::{ATTEMPTS, Entry, Event, LOG, MIX, State, Video, read_log};
+use studio_harness::video::{ATTEMPTS, BRIEF, Entry, Event, LOG, MIX, State, Video, read_log};
 
 use crate::jobs::{self, Job, JobState};
 use crate::live;
@@ -554,6 +554,8 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
         let handed =
             |n: &Notes, id: u64| n.fixes.iter().any(|f| f.holds() && f.notes.contains(&id));
         if fix {
+            // Read before the hand-off is written, so a failure leaves none.
+            let rejected = crate::feedback::rejected()?;
             let open: Vec<u64> = n
                 .notes
                 .iter()
@@ -580,6 +582,11 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                 .and_then(|a| serde_json::from_str::<Value>(a).ok())
                 .map(|a| a["brief"].clone())
                 .unwrap_or_default();
+            // The rejections saved since the video was made apply too.
+            let mut brief = brief;
+            if let Some(b) = brief.as_object_mut() {
+                b.insert("rejected".into(), json!(rejected));
+            }
             let fix = &n.fixes[n.fixes.len() - 1];
             let args = json!({
                 "brief": brief,
@@ -611,7 +618,9 @@ pub(crate) fn notes(a: &Args, via: Via) -> Result<Value> {
                     let fix = &n.fixes[n.fixes.len() - 1];
                     for x in n.notes.iter().filter(|x| fix.notes.contains(&x.id)) {
                         let kind = crate::feedback::Kind::Note;
-                        if let Err(e) = crate::feedback::add(kind, &x.step, &x.text, via, Some(&id))
+                        let words = fix.note.as_deref();
+                        if let Err(e) =
+                            crate::feedback::add(kind, &x.step, &x.text, via, Some(&id), words)
                         {
                             v["feedback_error"] = json!(e);
                         }
@@ -811,6 +820,19 @@ fn run_job() -> Result<PathBuf> {
         Some(of) => {
             let notes = handed(&of, &args["fix"]["n"])?;
             let mut video = Video::open(&video_dir(&of)).map_err(|e| e.0)?;
+            // The fix plans with the rejections saved when it was asked.
+            let path = video.dir().join(BRIEF);
+            if let Some(mut b) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(Value::is_object)
+                && let Some(r) = args["brief"].get("rejected")
+            {
+                b["rejected"] = r.clone();
+                video
+                    .write(BRIEF, b.to_string().as_bytes())
+                    .map_err(|e| e.0)?;
+            }
             video
                 .decision("asked to fix the notes", &asked)
                 .map_err(|e| e.0)?;

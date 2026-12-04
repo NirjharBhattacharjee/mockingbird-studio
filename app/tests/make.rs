@@ -252,6 +252,10 @@ fn feedback_is_kept_removed_and_rejections_reach_the_next_brief() {
             &["--kind", "reject", "--role", "story", "--text", " "],
             "text:",
         ),
+        (
+            &["--kind", "reject", "--role", "making", "--text", "x"],
+            "a reject's role",
+        ),
     ] {
         let e = err(&home, &[&["feedback", "add"][..], args].concat());
         assert!(e.contains(why), "{e}");
@@ -267,9 +271,15 @@ fn feedback_is_kept_removed_and_rejections_reach_the_next_brief() {
     add("reject", "sound", "lofi");
     add("accept", "story", "The build that broke");
     let mut c = Client::start(&home);
+    let r = c.request(
+        "tools/call",
+        json!({"name": "feedback", "arguments": {"action": "add", "kind": "reject", "role": "story", "text": "x"}}),
+    );
+    assert!(r.to_string().contains("put their words in note"), "{r}");
     let (v, _) = c.call(
         "feedback",
-        json!({"action": "add", "kind": "reject", "role": "story", "text": "A slow intro", "video": "v1"}),
+        json!({"action": "add", "kind": "reject", "role": "story", "text": "A slow intro",
+               "video": "v1", "note": "no slow intros"}),
     );
     let all = v["feedback"].as_array().unwrap();
     assert_eq!(all.len(), 3);
@@ -284,6 +294,14 @@ fn feedback_is_kept_removed_and_rejections_reach_the_next_brief() {
             .parse::<jiff::Timestamp>()
             .is_ok()
     );
+    assert_eq!(all[2]["note"], "no slow intros");
+    // A torn line is skipped, not an error, and the next remove drops it.
+    let path = home.join("feedback.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("{\"id\":9,\"kind\":\"rej");
+    fs::write(&path, text).unwrap();
+    let listed = ok(&home, &["feedback", "list"]);
+    assert_eq!(listed["feedback"].as_array().unwrap().len(), 3);
     let v = ok(&home, &["feedback", "remove", "--id", "1"]);
     let ids: Vec<&Value> = v["feedback"]
         .as_array()
@@ -293,6 +311,7 @@ fn feedback_is_kept_removed_and_rejections_reach_the_next_brief() {
         .collect();
     assert_eq!(ids, [&json!(2), &json!(3)]);
     assert!(err(&home, &["feedback", "remove", "--id", "1"]).contains("no feedback 1"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("\"id\":9"));
 
     // The next video's brief carries the rejections left, not the accept.
     ok(&home, &["look-setting", "--on", "yes"]);
@@ -489,6 +508,7 @@ fn notes_are_pinned_to_a_made_video_and_handed_over_with_the_time() {
     // The handed note is kept as feedback too.
     let f = ok(&home, &["feedback", "list"]);
     let f = &f["feedback"][0];
+    assert_eq!(f["note"], "fix the music note");
     assert_eq!(
         (&f["kind"], &f["role"], &f["text"], &f["via"], &f["video"]),
         (
