@@ -3,7 +3,8 @@
 //!
 //! Needs mockingbird, ffmpeg and ffprobe on the PATH, MOCKINGBIRD_PLUGIN set
 //! to mockingbird's plugin folder, and `say` (macOS) or `espeak-ng`. Run
-//! with `cargo test -p studio-server --features fake-ai -- --ignored`.
+//! with `cargo test -p studio-server --features fake-ai -- --ignored`. With
+//! STUDIO_KEEP_VIDEO set, the video is copied there.
 
 #![cfg(feature = "fake-ai")]
 
@@ -101,6 +102,10 @@ fn the_fake_ai_makes_a_generated_recordings_video() {
         .strip_prefix("Made ")
         .unwrap()
         .trim_end_matches('.');
+    // CI uploads it (cloud.yml); the temporary folder goes with the test.
+    if let Ok(keep) = std::env::var("STUDIO_KEEP_VIDEO") {
+        fs::copy(made, keep).unwrap();
+    }
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-of", "json", "-show_entries"])
         .args(["stream=codec_type,width,height:format=duration", made])
