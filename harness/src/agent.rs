@@ -177,7 +177,7 @@ impl Cancel {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    fn asked(&self) -> bool {
+    pub(crate) fn asked(&self) -> bool {
         self.0.load(Ordering::SeqCst) || self.1.as_ref().is_some_and(|c| c.asked())
     }
 

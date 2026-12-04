@@ -5,6 +5,7 @@ pub mod agent;
 pub mod checks;
 pub mod making;
 pub mod mix;
+pub mod noise;
 pub mod picture;
 pub mod prompts;
 pub mod redo;
