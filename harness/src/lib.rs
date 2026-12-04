@@ -9,6 +9,7 @@ pub mod picture;
 pub mod prompts;
 pub mod redo;
 pub mod review;
+pub mod run;
 pub mod sound;
 pub mod story;
 pub mod video;

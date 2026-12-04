@@ -932,6 +932,15 @@ pub const OPS: &[Op] = &[
         run: crate::make::brand,
     },
     Op {
+        name: "run_report",
+        help: "A video's run from its log.jsonl, step by step, or two videos' side by side (runs, in the order asked). Per step, in the order they ran: its wall time in seconds, its agent runs, and the input tokens (cached ones included), output tokens and cost in US dollars those runs reported. A value an agent didn't report is null, never guessed, and so is any sum it's part of. first_mix, first_frame and finished are seconds from queued to the mix's first render, the picture's first render and the first time it was ready, null until then. total adds the steps up. A step still going counts up to the log's last line.",
+        args: &[
+            req("id", Text, "The video's id (its make job's)."),
+            opt("other", Text, "Another video's id, to compare with."),
+        ],
+        run: crate::make::run_report,
+    },
+    Op {
         name: "prompt_compare",
         help: "Two versions of a harness role's prompt side by side, from the runs logged in every video's log.jsonl. Each log line of an agent run names its role and prompt version. Per version: runs (the sample behind the numbers), videos, checks and checks_passed (checks of what a run made), verdicts, verdicts_passed and verdict_pass_rate (reviews after a run in which every shot passed), and tries (makes again after a run). current is the version built into this app.",
         args: &[
@@ -1841,6 +1850,7 @@ mod tests {
                 "make_notes",
                 "look_setting",
                 "brand",
+                "run_report",
                 "prompt_compare",
                 "pairs",
                 "preview",

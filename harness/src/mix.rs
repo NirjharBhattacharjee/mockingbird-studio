@@ -34,6 +34,8 @@ use crate::video::{Error, MIX, Result, State, Video};
 pub const TIMES: &str = "times.json";
 /// mockingbird's scratch for the mix: the project, the beds, the render.
 pub const WORK: &str = "mix-work";
+/// The progress logged once mockingbird has rendered the mix.
+pub const MIX_RENDERED: &str = "mix rendered";
 
 /// What the maker runs. The real one is mockingbird over MCP and ffmpeg;
 /// tests use a fake.
@@ -206,7 +208,7 @@ pub fn make(
         .map_err(failed)?;
     let rendered = rendered(&answer, &work)
         .ok_or_else(|| failed(format!("mockingbird's render answered {answer:?}")))?;
-    video.progress(State::Sound, "mix rendered", None)?;
+    video.progress(State::Sound, MIX_RENDERED, None)?;
     let wav = work.join("mix.wav");
     tools
         .ffmpeg(&[

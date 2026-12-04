@@ -291,6 +291,12 @@ colours and a note on tone if wanted. `brand` saves it in Studio's own
 page shows it with Edit. While something typed there isn't saved, Make
 waits.
 
+Once a make ends, ready, failed or cancelled, a closed Run section under
+its buttons shows the run from `run_report`: each step's time, agent runs,
+tokens in and out and cost, then the total, and the time to the first mix,
+the first frame and the finished video. A value the agent didn't report
+says "not reported". The page scrolls to fit it.
+
 ### Watch
 
 Once a make is ready, the page plays it in the shared player, with its

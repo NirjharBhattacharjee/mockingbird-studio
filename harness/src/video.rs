@@ -66,7 +66,7 @@ impl State {
         }
     }
 
-    fn done(self) -> bool {
+    pub(crate) fn done(self) -> bool {
         matches!(self, State::Ready | State::Failed | State::Cancelled)
     }
 
@@ -163,7 +163,10 @@ pub enum Event {
     /// A fix started: what try `n` was made on was kept in `attempts/<n>/`.
     /// `stamp` hashes what's kept there, so a restore puts back only those.
     Keep { n: u32, stamp: String },
-    /// What a step cost, and the agent's role and prompt version.
+    /// What one agent run in a step cost, and the agent's role and prompt
+    /// version. `seconds` is the run's wall time, as the harness timed it.
+    /// The rest is what the agent reported: a value it didn't report is
+    /// left out, never guessed.
     Usage {
         step: State,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,9 +174,23 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         seconds: f64,
-        input_tokens: u64,
-        output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        /// What the agent CLI said the run cost, in US dollars.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
     },
+}
+
+/// What an agent run reported it used. `None` is a value it didn't report.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spent {
+    /// Every input token, cached ones included.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
 }
 
 /// A failure, as a plain sentence that says what to do.
@@ -632,22 +649,23 @@ impl Video {
         })
     }
 
-    /// Logs what a step cost, and `by`, the agent's role and prompt version.
+    /// Logs what an agent run in a step cost, and `by`, the agent's role and
+    /// prompt version. `None` is a value the agent didn't report.
     pub fn usage(
         &mut self,
         step: State,
         by: Option<(&str, &str)>,
         seconds: f64,
-        input_tokens: u64,
-        output_tokens: u64,
+        spent: Spent,
     ) -> Result<()> {
         self.log(Event::Usage {
             step,
             role: by.map(|b| b.0.into()),
             prompt: by.map(|b| b.1.into()),
             seconds,
-            input_tokens,
-            output_tokens,
+            input_tokens: spent.input_tokens,
+            output_tokens: spent.output_tokens,
+            cost_usd: spent.cost_usd,
         })
     }
 
@@ -1223,7 +1241,7 @@ pub(crate) mod tests {
     fn a_torn_last_log_line_is_dropped_and_the_log_carries_on() {
         let dir = folder("torn");
         let mut v = to_shots(&dir);
-        v.usage(State::Sound, None, 12.5, 900, 300).unwrap();
+        v.usage(State::Sound, None, 12.5, Spent::default()).unwrap();
         drop(v);
         // The process dies halfway through logging the move to making.
         let log = dir.join(LOG);
