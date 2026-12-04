@@ -41,6 +41,12 @@ use crate::store;
 const FPS: f64 = 30.0;
 /// How long one step's agent run may take unless `[make] minutes` says.
 const MINUTES: u64 = 30;
+/// How many agent runs make a video's picture at once unless `[make]
+/// at_once` says.
+// ponytail: 1, one run for the whole picture. Each part's agent picks its
+// own look, so splitting waits for a shared look step; set `[make] at_once`
+// to try it.
+const AT_ONCE: usize = 1;
 const LENGTH: &str = "30-60";
 const LAYOUT: &str = "16:9";
 const KIND: &str = "make";
@@ -173,6 +179,7 @@ pub fn notes_file(id: &str) -> PathBuf {
 struct Conf {
     agent: Vec<String>,
     minutes: u64,
+    at_once: usize,
     plugin: PathBuf,
     ffmpeg: PathBuf,
 }
@@ -205,6 +212,12 @@ fn conf() -> Result<Conf> {
             .ok_or("[make] minutes should be a whole number of minutes, 1 or more")?
             as u64,
     };
+    let at_once = match get("at_once") {
+        None => AT_ONCE,
+        Some(v) => v.as_integer().filter(|n| (1..=16).contains(n)).ok_or(
+            "[make] at_once should be how many agent runs may make a picture at once, 1 to 16",
+        )? as usize,
+    };
     let plugin = get("plugin")
         .and_then(|p| p.as_str())
         .map(PathBuf::from)
@@ -219,6 +232,7 @@ fn conf() -> Result<Conf> {
     Ok(Conf {
         agent,
         minutes,
+        at_once,
         plugin,
         ffmpeg,
     })
@@ -948,6 +962,7 @@ fn makers(
         command: c.agent,
         mockingbird: vec![program, "mcp".into()],
         limit: Duration::from_secs(c.minutes * 60),
+        at_once: c.at_once,
     };
     let mut k = Makers {
         agent: &agent,

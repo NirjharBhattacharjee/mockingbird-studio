@@ -11,17 +11,24 @@
 //! its time outside the video's folder, where the agent can't write. Nothing
 //! in the video's folder counts, whatever it says. With the setting off,
 //! nothing is made.
+//!
+//! Made fresh, the shots are split into parts, up to the agent's `at_once`,
+//! each made by its own run at the same time in `attempts/<n>/parts/<k>/`,
+//! then joined into the try's one project. A redo is one run on the last
+//! try's project.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::agent::{Agent, Cancel, Outcome, Step, outside, run, strings};
+use crate::agent::{Agent, Cancel, Outcome, Step, outside, run, run_shared, strings};
 use crate::mix::{Tools, rendered};
-use crate::picture::Plan;
+use crate::picture::{Plan, Shot};
 use crate::review::Judged;
 use crate::sound::SoundMap;
 use crate::story::{Brief, brand_data};
@@ -34,6 +41,8 @@ pub const PICTURE_RENDERED: &str = "picture rendered";
 pub const VIDEO: &str = "video.mp4";
 /// The agent's mockingbird project, in its try's folder.
 pub const PROJECT: &str = "project.json";
+/// The parts a try was made in, each in its own folder: `parts/<k>/`.
+pub const PARTS: &str = "parts";
 
 /// The user's "Studio picks the look" setting and when they set it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,8 +194,6 @@ pub fn make(
             ))
         })?;
     }
-    let path = |p: &Path| p.to_string_lossy().into_owned();
-    let shots = serde_json::to_string(&plan.shots).expect("shots always serialise");
     let recording = path(&brief.recording);
     let built = path(&project);
     let again = serde_json::to_string(redo).expect("shots always serialise");
@@ -194,50 +201,39 @@ pub fn make(
         ("line", brief.line.as_str()),
         ("recording", recording.as_str()),
         ("layout", brief.layout.as_str()),
-        ("shots", shots.as_str()),
-        ("project", built.as_str()),
     ];
-    if !redo.is_empty() {
-        data.push(("redo", again.as_str()));
-    }
     let brand = brief.brand.as_ref().map(brand_data);
     if let Some(brand) = &brand {
         data.push(("brand", brand.as_str()));
     }
     let inputs = [brief.recording.as_path()];
-    if run(agent, video, &STEP, &data, &inputs, cancel)? == Outcome::Cancelled {
+    let known: Vec<PathBuf> = brief.recording.canonicalize().into_iter().collect();
+    // ponytail: split by count, in shots one after another, not by what a
+    // shot depends on; a redo isn't split. Split by length, or redo in the
+    // parts the shots are in, if the timings call for it.
+    let size = plan.shots.len().div_ceil(agent.at_once.max(1));
+    let parts: Vec<&[Shot]> = match redo.is_empty() {
+        true => plan.shots.chunks(size).collect(),
+        false => vec![],
+    };
+    let outcome = if parts.len() > 1 {
+        in_parts(agent, video, &dir, &parts, &data, &known, cancel)?
+    } else {
+        let shots = serde_json::to_string(&plan.shots).expect("shots always serialise");
+        data.push(("shots", shots.as_str()));
+        data.push(("project", built.as_str()));
+        if !redo.is_empty() {
+            data.push(("redo", again.as_str()));
+        }
+        run(agent, video, &STEP, &data, &inputs, cancel)?
+    };
+    if outcome == Outcome::Cancelled {
         return Ok(None);
     }
     // The agent has file tools on the folder: the mix may have changed
     // during the run.
     video.mix_ok()?;
-    let failed = |why: String| {
-        Error(format!(
-            "The video couldn't be made: {why}. Make the video again."
-        ))
-    };
-    // Not a link: Studio's own edit below would follow it out of the folder.
-    if !fs::symlink_metadata(&project).is_ok_and(|m| m.is_file()) {
-        return Err(failed(format!("the agent built no project at {built}")));
-    }
-    // Every path in the project, JSON escapes undone, must be in the folder
-    // or the recording: mockingbird renders whatever the project names.
-    let names: serde_json::Value = fs::read(&project)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| failed(format!("the agent's project at {built} isn't JSON")))?;
-    let unopened = |e: std::io::Error| failed(format!("can't open {}: {e}", dir.display()));
-    let base = std::path::absolute(&dir).map_err(unopened)?;
-    let folder = video.dir().canonicalize().map_err(unopened)?;
-    let known: Vec<PathBuf> = brief.recording.canonicalize().into_iter().collect();
-    if let Some(name) = strings(&names)
-        .into_iter()
-        .find(|s| outside(&base, &folder, &known, s))
-    {
-        return Err(failed(format!(
-            "the agent's project names {name}, outside the video's folder"
-        )));
-    }
+    built_in(&project, &dir, video, &known)?;
     // It may have been switched off during the run.
     let look = LookSetting::on(setting, video)?;
     video.decision(
@@ -287,6 +283,231 @@ pub fn make(
         .map_err(failed)?;
     video.mix_ok()?;
     Ok(Some(out))
+}
+
+fn path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn failed(why: String) -> Error {
+    Error(format!(
+        "The video couldn't be made: {why}. Make the video again."
+    ))
+}
+
+/// The project the agent built at `project`, refused unless it's a plain
+/// file of JSON naming nothing outside the video's folder but the `known`
+/// inputs. Relative paths are taken from `dir`, the project's folder.
+fn built_in(project: &Path, dir: &Path, video: &Video, known: &[PathBuf]) -> Result<Value> {
+    let built = path(project);
+    // Not a link: Studio's own edit would follow it out of the folder.
+    if !fs::symlink_metadata(project).is_ok_and(|m| m.is_file()) {
+        return Err(failed(format!("the agent built no project at {built}")));
+    }
+    // Every path in the project, JSON escapes undone, must be in the folder
+    // or the recording: mockingbird renders whatever the project names.
+    let names: Value = fs::read(project)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .ok_or_else(|| failed(format!("the agent's project at {built} isn't JSON")))?;
+    let unopened = |e: std::io::Error| failed(format!("can't open {}: {e}", dir.display()));
+    let base = std::path::absolute(dir).map_err(unopened)?;
+    let folder = video.dir().canonicalize().map_err(unopened)?;
+    if let Some(name) = strings(&names)
+        .into_iter()
+        .find(|s| outside(&base, &folder, known, s))
+    {
+        return Err(failed(format!(
+            "the agent's project at {built} names {name}, outside the video's folder"
+        )));
+    }
+    Ok(names)
+}
+
+/// Makes each part's shots with its own run, all at the same time, each in
+/// its own folder with its own project, then joins the projects into the
+/// try's own. A part's shots are timed from its start. Any run that fails
+/// or is cancelled stops the others.
+fn in_parts(
+    agent: &Agent,
+    video: &mut Video,
+    dir: &Path,
+    parts: &[&[Shot]],
+    data: &[(&str, &str)],
+    known: &[PathBuf],
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    let n = parts.len();
+    let mut jobs = vec![];
+    for (k, shots) in parts.iter().enumerate() {
+        let folder = dir.join(PARTS).join((k + 1).to_string());
+        fs::create_dir_all(&folder).map_err(|e| {
+            Error(format!(
+                "Couldn't make {}: {e}. Check the disk has room, then make the video again.",
+                folder.display()
+            ))
+        })?;
+        let start = shots[0].from;
+        let end = shots[shots.len() - 1].to;
+        let from_start: Vec<Shot> = shots
+            .iter()
+            .map(|s| Shot {
+                from: s.from - start,
+                to: s.to - start,
+                lands_on: s.lands_on - start,
+                ..s.clone()
+            })
+            .collect();
+        let shots = serde_json::to_string(&from_start).expect("shots always serialise");
+        let part = format!(
+            "{} of {n}, from {start} s to {end} s of the finished video",
+            k + 1
+        );
+        jobs.push((folder, shots, part));
+    }
+    let inputs: Vec<&Path> = known.iter().map(PathBuf::as_path).collect();
+    let stop = cancel.child();
+    // The lock lives only in this block: the video is used again after it.
+    let ended: Vec<_> = {
+        let shared = Mutex::new(&mut *video);
+        thread::scope(|s| {
+            let runs: Vec<_> = jobs
+                .iter()
+                .map(|(folder, shots, part)| {
+                    let project = path(&folder.join(PROJECT));
+                    let (shared, stop, inputs) = (&shared, &stop, &inputs);
+                    s.spawn(move || {
+                        let mut data = data.to_vec();
+                        data.extend([
+                            ("shots", shots.as_str()),
+                            ("project", project.as_str()),
+                            ("part", part.as_str()),
+                        ]);
+                        let out = run_shared(agent, shared, folder, &STEP, &data, inputs, stop);
+                        if !matches!(out, Ok(Outcome::Done(_))) {
+                            stop.cancel();
+                        }
+                        out
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join()).collect()
+        })
+    };
+    let mut cancelled = false;
+    for out in ended {
+        match out.unwrap_or_else(|p| std::panic::resume_unwind(p))? {
+            Outcome::Cancelled => cancelled = true,
+            Outcome::Done(_) => {}
+        }
+    }
+    if cancelled {
+        return Ok(Outcome::Cancelled);
+    }
+    let mut projects = vec![];
+    for (folder, ..) in &jobs {
+        let mut p = built_in(&folder.join(PROJECT), folder, video, known)?;
+        let base = std::path::absolute(folder)
+            .map_err(|e| failed(format!("can't open {}: {e}", folder.display())))?;
+        rebase(&mut p, &base);
+        projects.push(p);
+    }
+    let joined = serde_json::to_vec_pretty(&join(projects)).expect("JSON always serialises");
+    let project = dir.join(PROJECT);
+    write_atomic(&project, &joined).map_err(|e| {
+        Error(format!(
+            "Couldn't write {}: {e}. Check the disk has room, then make the video again.",
+            project.display()
+        ))
+    })?;
+    Ok(Outcome::Done(format!("made in {n} parts")))
+}
+
+/// Makes every relative file in a project, a `path` or `file` such as a
+/// clip's or an effect's, a full path from `base`, its folder.
+fn rebase(v: &mut Value, base: &Path) {
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m.iter_mut() {
+                match v.as_str() {
+                    Some(s) if (k == "path" || k == "file") && !Path::new(s).is_absolute() => {
+                        *v = json!(path(&base.join(s)));
+                    }
+                    _ => rebase(v, base),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| rebase(v, base)),
+        _ => {}
+    }
+}
+
+/// The lists laid over the clips in a project.
+const OVER: [&str; 4] = ["texts", "inserts", "audio", "adjust"];
+
+/// The parts' projects, in order, as one: the first part's settings, every
+/// part's clips one after another, and what's laid over them with its part.
+/// Ids get their part's number, so none clash; what isn't tied to a clip
+/// moves to where its part's clips start. The first clip has nothing to
+/// come in over, so its transition is dropped.
+fn join(parts: Vec<Value>) -> Value {
+    let mut out = parts[0].clone();
+    let mut clips = vec![];
+    let mut over: [Vec<Value>; 4] = Default::default();
+    let mut start = 0.0;
+    for (k, mut p) in parts.into_iter().enumerate() {
+        let tag = |v: &mut Value, key: &str| {
+            if let Some(s) = v[key].as_str() {
+                v[key] = json!(format!("{}-{s}", k + 1));
+            }
+        };
+        let list = |v: &mut Value| match v.take() {
+            Value::Array(a) => a,
+            _ => vec![],
+        };
+        // A part's first clip starts its transition's length before the
+        // clips before it end; the whole join's first clip starts at 0.
+        let first = p["clips"].get_mut(0).filter(|c| c.is_object());
+        let lead = match (k, first) {
+            (0, Some(c)) => {
+                c.as_object_mut().map(|c| c.remove("transition"));
+                0.0
+            }
+            (_, Some(c)) => c["transition"]["duration"].as_f64().unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let shift = start - lead;
+        for (i, name) in OVER.iter().enumerate() {
+            for mut o in list(&mut p[name]) {
+                tag(&mut o, "id");
+                if o.get("clip").is_some() {
+                    tag(&mut o, "clip");
+                } else {
+                    for t in ["from", "to", "at"] {
+                        if let Some(x) = o[t].as_f64() {
+                            o[t] = json!(x + shift);
+                        }
+                    }
+                }
+                over[i].push(o);
+            }
+        }
+        for mut c in list(&mut p["clips"]) {
+            tag(&mut c, "id");
+            // As long as it plays, less the transition it comes in over the
+            // clip before with.
+            let n = |k: &str| c[k].as_f64().unwrap_or(0.0);
+            start += (n("to") - n("from")) / c["speed"].as_f64().unwrap_or(1.0)
+                - c["transition"]["duration"].as_f64().unwrap_or(0.0);
+            clips.push(c);
+        }
+    }
+    out["clips"] = json!(clips);
+    for (name, list) in OVER.iter().zip(over) {
+        out[*name] = json!(list);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -476,6 +697,170 @@ mod tests {
         .unwrap_err();
         assert!(err.0.contains("outside the video's folder"), "{err}");
         assert!(err.0.contains("secret.txt"), "{err}");
+        assert!(tools.calls.is_empty());
+        fs::remove_file(setting).unwrap();
+        done(v, recording);
+    }
+
+    /// The fake agent in `mode` for each part, two at once.
+    fn in_two(mode: &str) -> Agent {
+        Agent {
+            at_once: 2,
+            ..fake(&format!("parts-{mode}"), Duration::from_secs(600))
+        }
+    }
+
+    fn part(v: &Video, k: u32) -> PathBuf {
+        v.dir()
+            .join("attempts")
+            .join("1")
+            .join(PARTS)
+            .join(k.to_string())
+    }
+
+    #[test]
+    fn the_shots_are_made_in_parts_at_once_and_joined() {
+        let (mut v, recording, setting) = planned("parts", "page2.mp4");
+        LookSetting::save(&setting, true).unwrap();
+        let mut tools = Fake::default();
+        let out = make(
+            &in_two("ok"),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"mp4 with the mix");
+        assert_eq!((v.state(), v.tries()), (State::Making, 1));
+        let names: Vec<&str> = tools.calls.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names, ["edit", "render", "ffmpeg"]);
+        let project = v.dir().join("attempts").join("1").join(PROJECT);
+        assert_eq!(tools.calls[1].1, json!({"project": project}));
+
+        // Each part saw only its own shots, timed from its start.
+        let seen = |k| -> String {
+            let seen: Value =
+                serde_json::from_slice(&fs::read(part(&v, k).join("seen.json")).unwrap()).unwrap();
+            seen["prompt"].as_str().unwrap().to_string()
+        };
+        let (one, two) = (seen(1), seen(2));
+        assert!(one.contains("the red build badge") && !one.contains("the cache diagram"));
+        assert!(two.contains("the cache diagram") && !two.contains("the red build badge"));
+        assert!(two.contains("2 of 2, from 5.1 s to 23 s"), "{two}");
+
+        // One project: the clips in order, what's over them with its part.
+        let j: Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+        assert_eq!(j["size"], "1920x1080");
+        let ids = |list: &str| -> Vec<String> {
+            j[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids("clips"), ["1-c0", "2-c0"]);
+        assert_eq!(ids("texts"), ["1-t", "2-t"]);
+        assert_eq!(ids("inserts"), ["1-i", "1-x", "2-i", "2-x"]);
+        assert_eq!(j["clips"][1]["to"].as_f64().unwrap(), 23.0 - 5.1);
+        // A text not tied to a clip moves to where its part starts. Part
+        // 2's first clip fades in over part 1's last 0.5 s: 5.1 - 0.5 + 0.5.
+        let from = j["texts"][1]["from"].as_f64().unwrap();
+        assert!((from - 5.1).abs() < 1e-9, "{from}");
+        // The whole join's first clip has nothing to come in over.
+        assert!(j["clips"][0].get("transition").is_none(), "{j}");
+        assert_eq!(j["clips"][1]["transition"]["duration"], 0.5);
+        // One tied to a clip keeps to it; a file is the part's own.
+        let page = &j["inserts"][2];
+        assert_eq!(page["clip"], "2-c0");
+        assert_eq!(page["from"], 0.0);
+        let own = std::path::absolute(part(&v, 2).join("page.mp4")).unwrap();
+        assert_eq!(page["path"].as_str().unwrap(), own.to_string_lossy());
+
+        // Two runs in the making step, both logged.
+        let (entries, _) = read_log(&v.dir().join(LOG)).unwrap();
+        let runs = entries
+            .iter()
+            .filter(|e| {
+                matches!(&e.event,
+                Event::Usage { step: State::Making, role: Some(r), .. } if r == "making")
+            })
+            .count();
+        assert_eq!(runs, 2);
+        fs::remove_file(setting).unwrap();
+        done(v, recording);
+    }
+
+    #[test]
+    fn cancel_stops_every_part() {
+        let (v, recording, setting) = planned("parts-cancel", "");
+        LookSetting::save(&setting, true).unwrap();
+        let (one, two) = (part(&v, 1), part(&v, 2));
+        let cancel = Cancel::default();
+        let c = cancel.clone();
+        let s = setting.clone();
+        let runner = std::thread::spawn(move || {
+            let (mut v, mut tools) = (v, Fake::default());
+            let made = make(&in_two("hang"), &mut tools, &s, &mut v, &c, &[]);
+            (made, v, tools)
+        });
+        let mut back = None;
+        crate::agent::tests::grandchild_dies(&[&one, &two], || {
+            cancel.cancel();
+            back = Some(runner.join().unwrap());
+        });
+        let (made, v, tools) = back.unwrap();
+        assert!(matches!(made, Ok(None)), "{made:?}");
+        assert!(tools.calls.is_empty());
+        assert!(!v.dir().join("attempts").join("1").join(PROJECT).exists());
+        fs::remove_file(setting).unwrap();
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_failed_part_stops_the_others() {
+        let (mut v, recording, setting) = planned("parts-fail", "");
+        LookSetting::save(&setting, true).unwrap();
+        let mut tools = Fake::default();
+        let start = std::time::Instant::now();
+        let err = make(
+            &in_two("fail"),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap_err();
+        // Part 1 hangs until it's stopped: well inside its ten minutes.
+        assert!(start.elapsed() < Duration::from_secs(60));
+        assert!(err.0.contains("The recording isn't there"), "{err}");
+        assert!(tools.calls.is_empty());
+        fs::remove_file(setting).unwrap();
+        done(v, recording);
+    }
+
+    #[test]
+    fn a_part_naming_a_file_outside_the_folder_isnt_joined() {
+        let secret = "../../../../../secret.txt";
+        let (mut v, recording, setting) = planned("parts-outside", secret);
+        LookSetting::save(&setting, true).unwrap();
+        let mut tools = Fake::default();
+        let err = make(
+            &in_two("ok"),
+            &mut tools,
+            &setting,
+            &mut v,
+            &Cancel::default(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("outside the video's folder"), "{err}");
+        assert!(err.0.contains(PARTS) && err.0.contains(secret), "{err}");
+        assert!(!v.dir().join("attempts").join("1").join(PROJECT).exists());
         assert!(tools.calls.is_empty());
         fs::remove_file(setting).unwrap();
         done(v, recording);

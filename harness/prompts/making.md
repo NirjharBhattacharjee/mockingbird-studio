@@ -14,6 +14,10 @@ project's folder. Pick a look for the graphics yourself that fits the brief;
 never set the look's `approved` or `skipped`. Don't render: Studio does. When
 the data has `redo`, the video was made before and only those shots are made
 again, for the reasons each gives: `project` already holds the last try's
-project, so change those shots and leave the rest as they are. Ask no one
+project, so change those shots and leave the rest as they are. When the data
+has `part`, you make one part of the video while other agents make the rest:
+`shots` are only that part's, timed from its own start, and `project` is that
+part's own project, in a folder of its own. Build only those shots; Studio
+joins the parts in order. Ask no one
 anything: when unsure, choose. Reply with one short sentence saying what you
 made.
