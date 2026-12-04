@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use eframe::egui::{Button, Frame, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
 
-use super::backend::{Page, page};
+use super::backend::{self, Page, page};
 use super::make::sentence;
 use super::theme;
 use super::timeline::Playhead;
@@ -35,6 +35,8 @@ pub struct Compare {
     refused: Option<String>,
     /// `pairs choose`'s answer: the choice, and which was which.
     saved: Option<Value>,
+    /// The pass the page was last drawn on.
+    seen: Option<u64>,
 }
 
 pub fn show(ui: &mut Ui) {
@@ -43,6 +45,16 @@ pub fn show(ui: &mut Ui) {
     let Page { backend, state } = &mut *page;
     for r in backend.replies() {
         state.take(r.to, r.result);
+    }
+    // Opened again: ask again, as videos may have been made or the pair
+    // chosen elsewhere since. A choice on screen stays until Next pair.
+    if backend::opened(&mut state.seen, ui.ctx())
+        && !state.loading
+        && !state.sending
+        && state.saved.is_none()
+    {
+        state.pair = None;
+        state.failed = None;
     }
     let mut send = |op: &str, args: Value, to: &'static str| backend.send(op, args, to);
     state.ui(ui, &mut send);
@@ -59,17 +71,23 @@ impl Compare {
                 self.loading = false;
                 self.failed = Some(e);
             }
-            (_, Ok(v)) => {
+            ("choose", Ok(v)) if v["saved"].is_object() => {
+                super::timeline::stop();
                 self.sending = false;
                 self.saved = Some(v["saved"].clone());
                 self.pick = None;
                 self.reason.clear();
                 self.refused = None;
             }
-            (_, Err(e)) => {
+            ("choose", Ok(_)) => {
+                self.sending = false;
+                self.refused = Some("the choice came back without what was saved".into());
+            }
+            ("choose", Err(e)) => {
                 self.sending = false;
                 self.refused = Some(e);
             }
+            _ => {}
         }
     }
 
@@ -99,12 +117,18 @@ impl Compare {
             return self.done(ui, &saved);
         }
         let Some(id) = pair["pair"].as_str() else {
-            return theme::empty(
+            theme::empty(
                 ui,
                 "Compare",
                 "Two made videos are needed to compare",
                 "Make another on New video, then come back.",
             );
+            ui.vertical_centered(|ui| {
+                if ui.button("New pair").clicked() {
+                    self.reset();
+                }
+            });
+            return;
         };
         ui.heading("Compare");
         ui.label(
@@ -189,9 +213,22 @@ impl Compare {
                 "choose",
             );
         }
-        if let Some(why) = &self.refused {
-            ui.label(RichText::new(sentence(why)).color(theme::LIVE));
+        if let Some(why) = self.refused.clone() {
+            ui.label(RichText::new(sentence(&why)).color(theme::LIVE));
+            if ui.button("New pair").clicked() {
+                self.reset();
+            }
         }
+    }
+
+    /// A new pair, keeping the name and when the page was last drawn.
+    fn reset(&mut self) {
+        super::timeline::stop();
+        *self = Self {
+            by: std::mem::take(&mut self.by),
+            seen: self.seen,
+            ..Self::default()
+        };
     }
 
     /// Which was which, now that the choice is saved, and the next pair.
@@ -213,11 +250,7 @@ impl Compare {
             .add(Button::new("Next pair").min_size(theme::GO))
             .clicked()
         {
-            super::timeline::stop();
-            *self = Self {
-                by: std::mem::take(&mut self.by),
-                ..Self::default()
-            };
+            self.reset();
         }
     }
 }

@@ -148,10 +148,14 @@ fn next(via: Via) -> Result<Value> {
     let serve = |from: &Path, name: &str| -> Result<PathBuf> {
         let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
         let to = folder.join(format!("{name}.{ext}"));
-        // A link costs no space; a copy where links can't be made.
-        fs::hard_link(from, &to)
-            .or_else(|_| fs::copy(from, &to).map(drop))
-            .map_err(|e| format!("can't serve {}: {e}", from.display()))?;
+        // A link: nothing is copied, so nothing heavy runs, live or not.
+        fs::hard_link(from, &to).map_err(|e| {
+            format!(
+                "can't link {} into {} ({e}): Studio's home and its videos need to be on the same disk",
+                from.display(),
+                folder.display()
+            )
+        })?;
         Ok(to)
     };
     let o = Open {
@@ -192,6 +196,10 @@ fn choose(a: &Args) -> Result<Value> {
             o.pair
         ));
     }
+    // Claimed by a rename, so two choices on one pair can't both be saved.
+    let claimed = dir().join(format!("{}.chosen", o.pair));
+    fs::rename(open_file(), &claimed)
+        .map_err(|_| "this pair was just chosen: ask for the next one".to_string())?;
     let c = Choice {
         at: Timestamp::now(),
         pair: o.pair,
@@ -240,11 +248,15 @@ fn report() -> Result<Value> {
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
+    Ok(tally(&choices))
+}
+
+fn tally(choices: &[Choice]) -> Value {
     let mut videos: BTreeMap<&str, Tally> = BTreeMap::new();
     let mut versions: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
     let mut people = BTreeSet::new();
     let mut total = Tally::default();
-    for c in &choices {
+    for c in choices {
         people.insert(c.by.as_str());
         let a_won = match c.pick.as_str() {
             "A" => Some(true),
@@ -259,14 +271,15 @@ fn report() -> Result<Value> {
         let other = |s: &Side| if std::ptr::eq(s, &c.a) { &c.b } else { &c.a };
         for (side, won) in sides {
             for (role, version) in &side.prompts {
-                if other(side).prompts.get(role) != Some(version) {
+                // Only where both ran the role, with different versions.
+                if matches!(other(side).prompts.get(role), Some(v) if v != version) {
                     versions.entry((role, version)).or_default().add(won);
                 }
             }
         }
     }
     let row = |t: &Tally| json!({"wins": t.wins, "losses": t.losses, "ties": t.ties});
-    Ok(json!({
+    json!({
         "pairs": choices.len(),
         "people": people.len(),
         "a_wins": total.wins,
@@ -283,5 +296,46 @@ fn report() -> Result<Value> {
             r["version"] = json!(version);
             r
         }).collect::<Vec<_>>(),
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn side(video: &str, prompts: &[(&str, &str)]) -> Side {
+        Side {
+            video: video.into(),
+            prompts: prompts
+                .iter()
+                .map(|(r, v)| (r.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_version_counts_only_against_another_version_of_its_role() {
+        let c = Choice {
+            at: Timestamp::UNIX_EPOCH,
+            pair: "p".into(),
+            pick: "A".into(),
+            reason: "r".into(),
+            by: "Sam".into(),
+            // Only A logged sound; both logged story, with different versions.
+            a: side("x", &[("story", "s1"), ("sound", "m1")]),
+            b: side("y", &[("story", "s2")]),
+        };
+        let r = tally(&[c]);
+        assert_eq!(
+            r["prompts"],
+            json!([
+                {"role": "story", "version": "s1", "wins": 1, "losses": 0, "ties": 0},
+                {"role": "story", "version": "s2", "wins": 0, "losses": 1, "ties": 0},
+            ])
+        );
+        assert_eq!(
+            (r["pairs"].clone(), r["a_wins"].clone()),
+            (json!(1), json!(1))
+        );
+    }
 }
