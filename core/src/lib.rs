@@ -33,6 +33,7 @@ pub mod sheet;
 pub mod sources;
 pub mod store;
 pub mod thumbnail;
+pub mod trial;
 pub mod upload;
 pub mod workflow;
 pub mod youtube;

@@ -989,6 +989,36 @@ pub const OPS: &[Op] = &[
         run: crate::pairs::pairs,
     },
     Op {
+        name: "reviewer_trial",
+        help: "Tries the reviewer on made videos (L3). start queues a trial job that copies each video given, plants one fault in each of seven copies with ffmpeg (template text, a hook over a caption, a misspelt name, the wrong size, a false claim, music drowning a word, an effect off its hit) and leaves one copy untouched, then runs the reviewer on every copy. The originals aren't changed. The copies are in numbered folders in a shuffled order, and what was planted where is kept outside them, so nothing the reviewer is given says it. job_cancel stops the job. Refused while a stream is live or a preview runs. Over MCP, start only when the person asked for it in this chat, with their words in note. report gives the job's state, every run (its fault, where, the verdict or the error) and counts per fault and for untouched copies: copies, found, missed, false alarms and errors. Given labels, a file of the owner's pass or fail per shot, such as {\"<video id>\": [\"pass\", \"fail\"]}, it reports how the untouched verdicts agree. It lists every failure (a miss, a false alarm, an error or a disagreement) with its id and its kind: tool, agent, judgement or input, and counts each kind. sort sets one failure's kind.",
+        args: &[
+            pos("action", "start, report or sort."),
+            opt(
+                "videos",
+                Text,
+                "start: the made videos' ids, separated by commas.",
+            ),
+            opt("id", Text, "report and sort: the trial job's id."),
+            opt(
+                "labels",
+                Text,
+                "report: the owner's labels file, a full path outside the repo.",
+            ),
+            opt(
+                "failure",
+                Text,
+                "sort: the failure's id, as report gives it.",
+            ),
+            opt("kind", Text, "sort: tool, agent, judgement or input."),
+            opt(
+                "note",
+                Text,
+                "start: the person's words asking for the trial. Needed over MCP.",
+            ),
+        ],
+        run: crate::trial::reviewer_trial,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1880,6 +1910,7 @@ mod tests {
                 "run_report",
                 "prompt_compare",
                 "pairs",
+                "reviewer_trial",
                 "preview",
             ]
         );

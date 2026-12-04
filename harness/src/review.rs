@@ -155,6 +155,12 @@ pub fn review(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Optio
             "The video is reviewed once it's made: it is in the {state} step."
         )));
     }
+    judge(agent, video, cancel)
+}
+
+/// [`review`] in whatever step the video is in, for a trial's copy of a
+/// made video: the copy keeps its original's log, which says it's ready.
+pub(crate) fn judge(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Option<Verdict>> {
     let plan = Plan::read(video)?;
     let story = Story::read(video)?;
     let tried = video.dir().join(ATTEMPTS).join(video.tries().to_string());
@@ -215,7 +221,7 @@ pub fn review(agent: &Agent, video: &mut Video, cancel: &Cancel) -> Result<Optio
 }
 
 /// The faults planted in a video to try the reviewer on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
     TemplateText,
@@ -281,7 +287,7 @@ pub fn score(planted: &[Planted], verdict: &Verdict) -> Trial {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::tests::fake;
     use crate::sound::tests::{at_sound, done, map};
@@ -298,7 +304,7 @@ mod tests {
         ], "decisions": [{"what": "diagram on the whoosh", "why": "MAKER'S REASONING"}]})
     }
 
-    fn verdict() -> Value {
+    pub(crate) fn verdict() -> Value {
         json!({"shots": [
             {"from": 0.0, "to": 5.1, "passed": false, "reason": "the caption reads \"Lorem ipsum\"", "at": 2.0},
             {"from": 5.1, "to": 13.4, "passed": true, "reason": "the stale entry is circled in red at 7 s", "at": 7.0},
@@ -307,7 +313,7 @@ mod tests {
     }
 
     /// A made video in the checking step, with maker's notes beside it.
-    fn made(test: &str) -> (Video, std::path::PathBuf) {
+    pub(crate) fn made(test: &str) -> (Video, std::path::PathBuf) {
         let (mut v, recording) = at_sound(&format!("review-{test}"), "");
         v.write(SOUND, map().to_string().as_bytes()).unwrap();
         v.write(MIX, b"RIFF").unwrap();
