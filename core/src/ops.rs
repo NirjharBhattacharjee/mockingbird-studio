@@ -942,6 +942,18 @@ pub const OPS: &[Op] = &[
         run: crate::make::prompt_compare,
     },
     Op {
+        name: "pairs",
+        help: "Blind pairs: two made videos to compare, with which is which hidden. next gives the open pair, else a new one in a shuffled order (pair is null, with made, while fewer than two videos are made): its pair id and the two files to play, A and B, named so neither says which video it is. Don't look up or say which video each is before the choice. choose saves the person's pick, A, B or tie, with their reason, their name and the time, and only then says which was which. report gives the pairs, the people, A's wins, B's wins and ties, and wins, losses and ties per video and per role's prompt version (counted only where the two sides ran that role with different versions).",
+        args: &[
+            pos("action", "next, choose or report."),
+            opt("pair", Text, "choose: the pair's id, as next gave it."),
+            opt("pick", Text, "choose: A, B or tie, as the person said."),
+            opt("reason", Text, "choose: why, in the person's words."),
+            opt("by", Text, "choose: the name of who chose."),
+        ],
+        run: crate::pairs::pairs,
+    },
+    Op {
         name: "preview",
         help: "Studio's encoder in its preview state: capturing and drawing each layout, writing a picture of each to encoder/preview-<layout>.jpg five times a second, sending and recording nothing. Refused while a stream is live, or while a youtube job, a render job on the command backend or a make job is running. While the encoder runs, jobs wait. A preview stops by itself ten minutes after the last on=yes. Replies with the encoder's status.",
         args: &[opt(
@@ -1830,6 +1842,7 @@ mod tests {
                 "look_setting",
                 "brand",
                 "prompt_compare",
+                "pairs",
                 "preview",
             ]
         );

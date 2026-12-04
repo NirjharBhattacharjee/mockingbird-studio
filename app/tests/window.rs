@@ -109,6 +109,7 @@ fn every_page_shows_its_empty_state_on_an_empty_home() {
             "Add a niche and its feeds in Settings to get ideas here.",
         ),
         ("Activity", "Nothing running"),
+        ("Compare", "Two made videos are needed to compare"),
         ("Settings", "Open the setup checklist"),
     ];
     assert_eq!(empty.len(), PAGES.len());

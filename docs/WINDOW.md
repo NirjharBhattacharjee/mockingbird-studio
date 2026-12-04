@@ -104,8 +104,8 @@ their names. Only the labels change.
 ```
 
 - **Sidebar.** Stream (home), Clips (streams with clips waiting for you,
-  with a count), then Videos, Ideas, Activity (running jobs, with a count)
-  and Settings. Live streams get the top half.
+  with a count), then Videos, Ideas, Activity (running jobs, with a count),
+  Compare and Settings. Live streams get the top half.
 - **Footer.** OBS: ready / recording / live / not reachable. Agent: the
   last time an MCP call reached this app ("active 2 min ago" or "idle").
   That comes from the latest `via = "mcp"` record in `status`. If that's not
@@ -343,6 +343,15 @@ The original pipeline, with the same features as the old Projects view.
   Cancel asks first.
 - While a stream is live, a banner says "Heavy jobs wait until the stream
   ends." and lists queued jobs as waiting.
+
+### Compare
+
+- Two made videos side by side as Video A and Video B, from `pairs next`.
+  One plays at a time; the other waits behind its Watch button.
+- Nothing shows which video each is until the choice: Better (A, B or
+  Tie), Why and Your name, then Choose (`pairs choose`). Then it says
+  which was which, and Next pair.
+- Empty state: "Two made videos are needed to compare".
 
 ### Settings
 

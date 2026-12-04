@@ -8,6 +8,7 @@ pub mod theme;
 mod activity;
 mod brand;
 pub mod card;
+mod compare;
 mod home;
 mod ideas;
 mod make;
@@ -46,18 +47,20 @@ pub enum Page {
     Videos,
     Ideas,
     Activity,
+    Compare,
     Settings,
 }
 
 /// The sidebar's entries: the page, its icon and its name. The button's
 /// label is `"{icon}  {name}"`, followed by the count when there is one.
-/// The first five are the videos' pages, the two after them Streaming's.
-pub const PAGES: [(Page, &str, &str); 8] = [
+/// The first six are the videos' pages, the two after them Streaming's.
+pub const PAGES: [(Page, &str, &str); 9] = [
     (Page::Home, "🏠", "Home"),
     (Page::NewVideo, "+", "New video"),
     (Page::Videos, "▶", "Videos"),
     (Page::Ideas, "💡", "Ideas"),
     (Page::Activity, "≡", "Activity"),
+    (Page::Compare, "⚖", "Compare"),
     (Page::Stream, "⏺", "Stream"),
     (Page::Clips, "▣", "Clips"),
     (Page::Settings, "⚙", "Settings"),
@@ -155,6 +158,10 @@ impl App {
                     }
                     Page::Activity => {
                         activity::show(ui);
+                        None
+                    }
+                    Page::Compare => {
+                        compare::show(ui);
                         None
                     }
                     Page::Settings => settings::show(ui),
@@ -270,12 +277,12 @@ impl App {
                     }
                     ui.add_space(8.0);
                 }
-                for &(page, _, _) in &PAGES[..5] {
+                for &(page, _, _) in &PAGES[..6] {
                     self.entry(ui, page);
                 }
                 ui.add_space(12.0);
                 ui.label(RichText::new("Streaming").color(theme::DIM).small());
-                for &(page, _, _) in &PAGES[5..7] {
+                for &(page, _, _) in &PAGES[6..8] {
                     self.entry(ui, page);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
