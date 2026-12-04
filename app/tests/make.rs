@@ -645,7 +645,8 @@ fn blind_pairs_hide_which_is_which_until_the_choice_and_report_it() {
     let pair = p["pair"].as_str().unwrap().to_string();
     let (a, b) = (p["a"].as_str().unwrap(), p["b"].as_str().unwrap());
     // Neither the reply nor the files' names say which video is which.
-    let said = p.to_string();
+    // The pair's random hex id could spell a video's id by chance.
+    let said = p.to_string().replace(&pair, "");
     assert!(!said.contains("a1") && !said.contains("b2"), "{said}");
     assert_eq!(
         a,

@@ -117,7 +117,8 @@ fn every_page_shows_its_empty_state_on_an_empty_home() {
     for (page, text) in empty {
         h.get_by_label(&label(page)).click();
         h.run_steps(2);
-        h.get_by_label(text);
+        // A page may wait for a reply from another thread.
+        until(&mut h, text, |h| h.query_by_label(text).is_some());
     }
     assert!(h.state().toasts.is_empty(), "{:?}", h.state().toasts);
 }
