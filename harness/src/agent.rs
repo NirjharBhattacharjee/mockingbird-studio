@@ -25,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,8 @@ pub struct Agent {
     pub mockingbird: Vec<String>,
     /// How long one step may run.
     pub limit: Duration,
+    /// How many runs one step may have going at once, 1 or more.
+    pub at_once: usize,
 }
 
 /// One step's task, and the tools it gives the agent.
@@ -168,7 +170,7 @@ pub fn prompt(task: &'static str, data: &[(&str, &str)]) -> String {
 
 /// Asks a run to stop. Clones share the one flag.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<AtomicBool>, Option<Box<Cancel>>);
 
 impl Cancel {
     pub fn cancel(&self) {
@@ -176,7 +178,13 @@ impl Cancel {
     }
 
     fn asked(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) || self.1.as_ref().is_some_and(|c| c.asked())
+    }
+
+    /// A cancel that's also asked once this one is. Cancelling it leaves
+    /// this one alone.
+    pub(crate) fn child(&self) -> Cancel {
+        Cancel(Arc::default(), Some(Box::new(self.clone())))
     }
 }
 
@@ -219,7 +227,37 @@ pub fn run_in(
     inputs: &[&Path],
     cancel: &Cancel,
 ) -> Result<Outcome> {
-    let step = video.state();
+    run_shared(
+        agent,
+        &Mutex::new(video),
+        folder,
+        task,
+        data,
+        inputs,
+        cancel,
+    )
+}
+
+/// The video behind its lock, which runs going at once share.
+fn log<'a, 'b>(video: &'a Mutex<&'b mut Video>) -> MutexGuard<'a, &'b mut Video> {
+    video.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`run_in`] on a video that other runs, going at the same time, log to
+/// as well.
+pub(crate) fn run_shared(
+    agent: &Agent,
+    video: &Mutex<&mut Video>,
+    folder: &Path,
+    task: &Step,
+    data: &[(&str, &str)],
+    inputs: &[&Path],
+    cancel: &Cancel,
+) -> Result<Outcome> {
+    let (step, video_dir) = {
+        let v = log(video);
+        (v.state(), v.dir().to_path_buf())
+    };
     let unopened = |e: io::Error| {
         Error(format!(
             "Couldn't open the video's folder {}: {e}. Check it's there, then run the step again.",
@@ -232,7 +270,7 @@ pub fn run_in(
     let dir = base.canonicalize().map_err(unopened)?;
     // The whole video's folder is scanned, also when the agent gets only
     // part of it: a file planted beside its folder could still steer it.
-    let root = std::path::absolute(video.dir())
+    let root = std::path::absolute(&video_dir)
         .and_then(|p| p.canonicalize())
         .map_err(unopened)?;
     if !dir.starts_with(&root) {
@@ -349,7 +387,7 @@ pub fn run_in(
     // Every run's wall time is logged, however it ended. The run's own
     // error comes first.
     let version = task.version();
-    let logged = video.usage(
+    let logged = log(video).usage(
         step,
         Some((task.role, &version)),
         started.elapsed().as_secs_f64(),
@@ -399,7 +437,7 @@ impl Seen {
         step: State,
         task: &Step,
         agent: &Agent,
-        video: &mut Video,
+        video: &Mutex<&mut Video>,
     ) -> Result<()> {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return Ok(());
@@ -436,7 +474,7 @@ impl Seen {
                     )));
                 }
                 self.init = true;
-                video.progress(step, &format!("started with {} tools", tools.len()), by)
+                log(video).progress(step, &format!("started with {} tools", tools.len()), by)
             }
             Some("assistant" | "user" | "result") if !self.init => Err(unchecked()),
             Some("assistant") => {
@@ -445,7 +483,7 @@ impl Seen {
                         Some("text") => {
                             let text = item["text"].as_str().unwrap_or("").trim();
                             if !text.is_empty() {
-                                video.progress(step, &cut(text), by)?;
+                                log(video).progress(step, &cut(text), by)?;
                             }
                         }
                         Some("tool_use") => {
@@ -520,7 +558,7 @@ impl Seen {
                                     "The agent called {name}, which the {step} step doesn't give it, so the run was stopped. Run the step again."
                                 )));
                             }
-                            video.progress(step, &format!("uses {name}"), by)?;
+                            log(video).progress(step, &format!("uses {name}"), by)?;
                         }
                         _ => {}
                     }
@@ -963,6 +1001,7 @@ pub(crate) mod tests {
             command,
             mockingbird: vec!["mockingbird".into(), "mcp".into()],
             limit,
+            at_once: 1,
         }
     }
 
@@ -1010,6 +1049,53 @@ pub(crate) mod tests {
             init(&files.split(',').collect::<Vec<_>>());
             say(json!({"type": "result", "is_error": false, "result": reply,
                 "duration_ms": 10, "usage": {"input_tokens": 1, "output_tokens": 1}}));
+            std::process::exit(0);
+        }
+        if let Some(how) = mode.strip_prefix("parts-") {
+            // The making step's agent for one part: `ok` builds the part's
+            // project, a clip a shot, with a text, a page and a path from
+            // `touch.txt` in the folder above the try; `fail` fails part 2
+            // and hangs in the others; `hang` hangs in every part.
+            let data = input.split("<data>\n").nth(1).unwrap();
+            let data: Value =
+                serde_json::from_str(data.split("\n</data>").next().unwrap()).unwrap();
+            let part = data["part"].as_str().unwrap();
+            init(&good);
+            if how == "hang" || (how == "fail" && !part.starts_with("2 ")) {
+                #[allow(clippy::zombie_processes)]
+                Command::new(&args[0])
+                    .args(&this_test_binary("heartbeat")[1..])
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                forever();
+            }
+            if how == "fail" {
+                say(
+                    json!({"type": "result", "is_error": true, "result": "The recording isn't there."}),
+                );
+                std::process::exit(0);
+            }
+            let shots: Vec<Value> = serde_json::from_str(data["shots"].as_str().unwrap()).unwrap();
+            let clips: Vec<Value> = shots
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    json!({"id": format!("c{i}"), "path": data["recording"],
+                    "from": s["from"], "to": s["to"]})
+                })
+                .collect();
+            let extra = fs::read_to_string("../../../../touch.txt").unwrap_or_default();
+            let project = json!({"version": 1, "size": "1920x1080", "clips": clips,
+                "texts": [{"id": "t", "text": part, "from": 0.5, "to": 1.0}],
+                "inserts": [{"id": "i", "path": "page.mp4", "clip": "c0", "from": 0.0, "to": 1.0},
+                    {"id": "x", "path": extra.trim(), "from": 0.0, "to": 1.0}],
+                "audio": []});
+            fs::write(data["project"].as_str().unwrap(), project.to_string()).unwrap();
+            say(
+                json!({"type": "result", "is_error": false, "result": "made the part",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}),
+            );
             std::process::exit(0);
         }
         if let Some(call) = mode.strip_prefix("call=") {
@@ -1705,17 +1791,18 @@ pub(crate) mod tests {
 
     /// Waits for the grandchild's heartbeat, then for the run to end, and
     /// checks the heartbeat stopped with it.
-    fn grandchild_dies(dir: &Path, end: impl FnOnce()) {
+    pub(crate) fn grandchild_dies(dirs: &[&Path], end: impl FnOnce()) {
         let start = Instant::now();
-        while beats(dir).is_none() {
+        while dirs.iter().any(|d| beats(d).is_none()) {
             assert!(start.elapsed() < Duration::from_secs(20), "no heartbeat");
             thread::sleep(TICK);
         }
         end();
-        let before = beats(dir);
+        let before: Vec<_> = dirs.iter().map(|d| beats(d)).collect();
         thread::sleep(Duration::from_millis(500));
-        assert!(before.is_some());
-        assert_eq!(beats(dir), before, "the grandchild outlived the run");
+        assert!(before.iter().all(Option::is_some));
+        let after: Vec<_> = dirs.iter().map(|d| beats(d)).collect();
+        assert_eq!(after, before, "a grandchild outlived its run");
     }
 
     #[test]
@@ -1726,7 +1813,7 @@ pub(crate) mod tests {
         let c = cancel.clone();
         let agent = fake("hang", Duration::from_secs(600));
         let runner = thread::spawn(move || run(&agent, &mut v, &STEP, &[], &[], &c));
-        grandchild_dies(&dir, || {
+        grandchild_dies(&[&dir], || {
             cancel.cancel();
             assert_eq!(runner.join().unwrap(), Ok(Outcome::Cancelled));
         });
@@ -1740,7 +1827,7 @@ pub(crate) mod tests {
         let agent = fake("hang", Duration::from_secs(5));
         let runner =
             thread::spawn(move || run(&agent, &mut v, &STEP, &[], &[], &Cancel::default()));
-        grandchild_dies(&dir, || {
+        grandchild_dies(&[&dir], || {
             let err = runner.join().unwrap().unwrap_err();
             assert_eq!(
                 err.0,
