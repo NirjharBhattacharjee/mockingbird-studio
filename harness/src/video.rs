@@ -264,6 +264,16 @@ impl Video {
     /// Opens a video after a restart: replays its log, dropping a last line a
     /// crash cut short, and carries on from the step it was in.
     pub fn open(dir: &Path) -> Result<Video> {
+        Video::load(dir, true)
+    }
+
+    /// Reads a video another process may be writing, changing nothing: a
+    /// last line still being written is left alone.
+    pub fn peek(dir: &Path) -> Result<Video> {
+        Video::load(dir, false)
+    }
+
+    fn load(dir: &Path, repair: bool) -> Result<Video> {
         let path = dir.join(LOG);
         if !path.exists() {
             return Err(Error(format!(
@@ -273,7 +283,7 @@ impl Video {
         }
         let (entries, good) = read_log(&path)?;
         let len = fs::metadata(&path).map_err(|e| io_error(&path, e))?.len();
-        if good < len {
+        if repair && good < len {
             OpenOptions::new()
                 .write(true)
                 .open(&path)
