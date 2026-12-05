@@ -91,6 +91,12 @@ JSON over HTTP, under `/v1`. Every request carries
 | `POST /videos/{id}/cancel` | Stops its job |
 | `DELETE /videos/{id}` | Stops its job and removes every file |
 
+`POST /videos` takes `brief` (the harness's brief without `recording`,
+which the server names), `asked_via`, `asked_note` when it came over MCP,
+`asked_at_ms`, `look` (the saved "Studio picks the look" setting) and
+`recording` (`size`, `sha256`, `ext`). They're saved in `own/` as
+`brief.json`, `look.json` and `asked.json`.
+
 An error is `{"error": "<a sentence saying what to do>"}`. Another
 person's id gets the same `404` as an id that never existed.
 

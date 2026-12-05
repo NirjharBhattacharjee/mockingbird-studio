@@ -1,6 +1,6 @@
 //! `server.toml`. `[make]` has the keys the app's `[make]` has, plus
 //! `mockingbird`, the program, which the app keeps at the top of its
-//! config.toml.
+//! config.toml. `[limits]` holds what `serve` takes.
 
 use std::path::{Path, PathBuf};
 
@@ -8,11 +8,31 @@ use serde::Deserialize;
 
 /// How long one step's agent run may take unless `[make] minutes` says.
 const MINUTES: u64 = 30;
+/// The largest recording taken unless `[limits] recording_mb` says: 4 GB.
+const RECORDING_MB: u64 = 4096;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
-    make: Make,
+pub struct Server {
+    pub make: Make,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// The largest recording `POST /videos` takes, in MB.
+    #[serde(default = "recording_mb")]
+    pub recording_mb: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            recording_mb: RECORDING_MB,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +58,9 @@ fn minutes() -> u64 {
 fn one() -> usize {
     1
 }
+fn recording_mb() -> u64 {
+    RECORDING_MB
+}
 fn ffmpeg() -> PathBuf {
     "ffmpeg".into()
 }
@@ -45,13 +68,19 @@ fn mockingbird() -> PathBuf {
     "mockingbird".into()
 }
 
-/// `[make]` in the `server.toml` at `path`, checked.
-pub fn read(path: &Path) -> Result<Make, String> {
+/// The `server.toml` at `path`, checked.
+pub fn read(path: &Path) -> Result<Server, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Couldn't read {} ({e}).", path.display()))?;
-    let m = toml::from_str::<File>(&text)
-        .map_err(|e| format!("{} isn't right: {e}", path.display()))?
-        .make;
+    let s = toml::from_str::<Server>(&text)
+        .map_err(|e| format!("{} isn't right: {e}", path.display()))?;
+    if s.limits.recording_mb == 0 {
+        return Err(format!(
+            "In {}, [limits] recording_mb should be the largest recording taken in MB, 1 or more.",
+            path.display()
+        ));
+    }
+    let m = &s.make;
     let bad = |what: &str| Err(format!("In {}, [make] {what}.", path.display()));
     if m.agent.first().is_none_or(|w| w.is_empty()) {
         return bad("agent should be the agent CLI's words, such as [\"claude\"]");
@@ -65,14 +94,14 @@ pub fn read(path: &Path) -> Result<Make, String> {
     if !m.plugin.is_absolute() {
         return bad("plugin should be mockingbird's plugin folder, a full path");
     }
-    Ok(m)
+    Ok(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn conf(text: &str) -> Result<Make, String> {
+    fn conf(text: &str) -> Result<Server, String> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
         std::fs::write(&path, text).unwrap();
@@ -81,7 +110,9 @@ mod tests {
 
     #[test]
     fn make_has_the_apps_keys_and_defaults() {
-        let m = conf("[make]\nagent = [\"claude\"]\nplugin = \"/opt/mb\"\n").unwrap();
+        let s = conf("[make]\nagent = [\"claude\"]\nplugin = \"/opt/mb\"\n").unwrap();
+        assert_eq!(s.limits.recording_mb, 4096);
+        let m = s.make;
         assert_eq!((m.minutes, m.at_once), (30, 1));
         assert_eq!(m.ffmpeg, Path::new("ffmpeg"));
         assert_eq!(m.mockingbird, Path::new("mockingbird"));
@@ -101,6 +132,10 @@ mod tests {
                 "unknown field",
             ),
             ("", "missing field `make`"),
+            (
+                "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\n[limits]\nrecording_mb = 0",
+                "recording_mb",
+            ),
         ] {
             let e = conf(bad).unwrap_err();
             assert!(e.contains(says), "{bad}: {e}");
