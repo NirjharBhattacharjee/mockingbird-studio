@@ -12,12 +12,17 @@
 //! It exits with a plain sentence. SIGTERM cancels it and stops everything
 //! it started.
 //!
+//! `serve` is the API (`api.rs`) over the store (`store.rs`); `user add`
+//! and `user remove` make and remove the people it serves.
+//!
 //! `fake-agent` is the fake AI, built only with the `fake-ai` feature, for
 //! tests: see `fake.rs`.
 
+mod api;
 mod conf;
 #[cfg(feature = "fake-ai")]
 mod fake;
+mod store;
 
 #[cfg(all(feature = "fake-ai", not(debug_assertions)))]
 compile_error!("the fake-ai feature is for tests: build it without --release");
@@ -33,7 +38,11 @@ use studio_harness::redo;
 use studio_harness::story::Brief;
 use studio_harness::video::{ATTEMPTS, Video};
 
-const USAGE: &str = "usage: mockingbird-studio-server run-job <folder> [--config <server.toml>]";
+const USAGE: &str = "usage: mockingbird-studio-server <command>
+  serve [--home <dir>] [--config <server.toml>] [--listen 127.0.0.1:<port>]
+  user add <name> [--home <dir>]
+  user remove <name> [--home <dir>]
+  run-job <folder> [--config <server.toml>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,17 +51,47 @@ fn main() -> ExitCode {
     if let ["fake-agent", flags @ ..] = &args[..] {
         return fake::main(flags);
     }
-    let (folder, config) = match args[..] {
-        ["run-job", folder] => (folder, "server.toml"),
-        ["run-job", folder, "--config", config] => (folder, config),
+    let Some((words, flags)) = split(&args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let flag = |name: &str, or: &'static str| {
+        flags
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(or, |(_, v)| *v)
+    };
+    let known = |names: &[&str]| flags.iter().all(|(n, _)| names.contains(n));
+    let home = Path::new(flag("--home", "."));
+    let done: Result<String, String> = match words[..] {
+        ["serve"] if known(&["--home", "--config", "--listen"]) => api::serve(
+            home,
+            Path::new(flag("--config", "server.toml")),
+            flag("--listen", "127.0.0.1:8080"),
+        )
+        .map(|()| "Stopped.".into()),
+        ["user", "add", name] if known(&["--home"]) => fs::create_dir_all(home)
+            .map_err(|e| format!("Couldn't make {} ({e}).", home.display()))
+            .and_then(|()| store::Store::open(home))
+            .and_then(|s| s.add_user(name))
+            .map(|token| format!("Made {name}. Their token, shown only this once:\n{token}")),
+        ["user", "remove", name] if known(&["--home"]) => store::Store::open(home)
+            .and_then(|mut s| s.remove_user(name))
+            .map(|n| format!("Removed {name} and their {n} video(s).")),
+        ["run-job", folder] if known(&["--config"]) => run_job(
+            Path::new(folder),
+            Path::new(flag("--config", "server.toml")),
+            &make::on_term(),
+        )
+        .map(|made| format!("Made {}.", made.display())),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run_job(Path::new(folder), Path::new(config), &make::on_term()) {
-        Ok(made) => {
-            println!("Made {}.", made.display());
+    match done {
+        Ok(said) => {
+            println!("{said}");
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -60,6 +99,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The words, and the `--name value` pairs. `None` when a flag has no
+/// value.
+#[allow(clippy::type_complexity)]
+fn split<'a>(args: &[&'a str]) -> Option<(Vec<&'a str>, Vec<(&'a str, &'a str)>)> {
+    let (mut words, mut flags) = (vec![], vec![]);
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        if a.starts_with("--") {
+            flags.push((a, *it.next()?));
+        } else {
+            words.push(a);
+        }
+    }
+    Some((words, flags))
 }
 
 fn run_job(folder: &Path, config: &Path, cancel: &Cancel) -> Result<PathBuf, String> {
@@ -94,7 +149,7 @@ fn run_job(folder: &Path, config: &Path, cancel: &Cancel) -> Result<PathBuf, Str
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("Couldn't read the notes to fix ({e}).")),
     };
-    let c = conf::read(config)?;
+    let c = conf::read(config)?.make;
     let dir = folder.join("video");
     let setting = own.join("look.json");
     let mut video = match &notes {

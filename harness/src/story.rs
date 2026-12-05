@@ -78,17 +78,8 @@ impl Brief {
         };
         let bytes = fs::read(&path).map_err(|e| fix(e.to_string()))?;
         let brief: Brief = serde_json::from_slice(&bytes).map_err(|e| fix(e.to_string()))?;
-        let Length { min_s, max_s } = brief.length;
-        if brief.line.trim().is_empty() {
-            return Err(fix("its line is empty".into()));
-        }
-        if brief.layout.trim().is_empty() {
-            return Err(fix("its layout is empty".into()));
-        }
-        if !(min_s.is_finite() && max_s.is_finite() && 0.0 < min_s && min_s <= max_s) {
-            return Err(fix(format!(
-                "its length, {min_s} to {max_s} seconds, isn't a range of seconds"
-            )));
+        if let Some(why) = brief.problem() {
+            return Err(fix(why));
         }
         if !brief.recording.is_absolute() || !brief.recording.is_file() {
             return Err(fix(format!(
@@ -97,6 +88,24 @@ impl Brief {
             )));
         }
         Ok(brief)
+    }
+
+    /// What's wrong with its line, layout or length, if anything. The
+    /// recording is checked where it's read.
+    pub fn problem(&self) -> Option<String> {
+        let Length { min_s, max_s } = self.length;
+        if self.line.trim().is_empty() {
+            return Some("its line is empty".into());
+        }
+        if self.layout.trim().is_empty() {
+            return Some("its layout is empty".into());
+        }
+        if !(min_s.is_finite() && max_s.is_finite() && 0.0 < min_s && min_s <= max_s) {
+            return Some(format!(
+                "its length, {min_s} to {max_s} seconds, isn't a range of seconds"
+            ));
+        }
+        None
     }
 }
 
