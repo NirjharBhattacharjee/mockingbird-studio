@@ -6,7 +6,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -32,6 +32,14 @@ struct Shared {
 }
 
 type App = Arc<Shared>;
+
+impl Shared {
+    /// The store. A handler that panicked holding it left nothing half
+    /// written that SQLite didn't roll back, so the lock is taken anyway.
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// The person a request came from, as the gate found them.
 #[derive(Clone, Copy)]
@@ -117,7 +125,7 @@ async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response 
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(|token| app.store.lock().unwrap().user_of(token.trim()));
+        .and_then(|token| app.store().user_of(token.trim()));
     let res = match me {
         Some(id) => {
             req.extensions_mut().insert(Me(id));
@@ -134,7 +142,7 @@ async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response 
 }
 
 async fn list(State(app): State<App>, Extension(Me(me)): Extension<Me>) -> Response {
-    match app.store.lock().unwrap().videos(me) {
+    match app.store().videos(me) {
         Ok(videos) => axum::Json(json!({ "videos": videos })).into_response(),
         Err(e) => failed(e),
     }
@@ -145,7 +153,7 @@ async fn status(
     Extension(Me(me)): Extension<Me>,
     Id(id): Id<String>,
 ) -> Response {
-    match app.store.lock().unwrap().video(me, &id) {
+    match app.store().video(me, &id) {
         Ok(Some(video)) => axum::Json(video).into_response(),
         Ok(None) => not_found(),
         Err(e) => failed(e),
@@ -196,7 +204,7 @@ async fn create(State(app): State<App>, Extension(Me(me)): Extension<Me>, body: 
     if r.size == 0 {
         return bad("The recording is empty. Send its size in bytes.".into());
     }
-    if r.size > app.recording_mb * 1024 * 1024 {
+    if r.size > app.recording_mb.saturating_mul(1024 * 1024) {
         return bad(format!(
             "The recording is {} MB, over this server's limit of {} MB. Send a shorter one.",
             r.size.div_ceil(1024 * 1024),
@@ -232,7 +240,7 @@ async fn create(State(app): State<App>, Extension(Me(me)): Extension<Me>, body: 
         ));
     }
     let asked = json!({"via": ask.asked_via, "note": ask.asked_note, "at_ms": ask.asked_at_ms});
-    let store = app.store.lock().unwrap();
+    let store = app.store();
     let made = store.add_video(me, r.size, &r.sha256.to_ascii_lowercase(), |folder| {
         brief.recording = folder.join("in").join(format!("recording.{ext}"));
         let own = folder.join("own");

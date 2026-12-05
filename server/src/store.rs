@@ -17,7 +17,7 @@ const VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     token_hash BLOB NOT NULL,
     made_ms INTEGER NOT NULL
@@ -58,6 +58,8 @@ impl Store {
             .map_err(|e| format!("Couldn't open the server's home {} ({e}).", home.display()))?;
         let db = Connection::open(home.join("server.db")).map_err(db_err)?;
         db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db_err)?;
+        db.pragma_update(None, "foreign_keys", true)
             .map_err(db_err)?;
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -126,19 +128,25 @@ impl Store {
             .prepare("SELECT id FROM videos WHERE owner = ?1")
             .and_then(|mut s| s.query_map([user], |r| r.get(0))?.collect())
             .map_err(db_err)?;
-        for id in &ids {
-            match fs::remove_dir_all(self.home.join("videos").join(id)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("Couldn't remove video {id}'s files ({e})."));
-                }
-                _ => {}
-            }
-        }
         tx.execute("DELETE FROM videos WHERE owner = ?1", [user])
             .map_err(db_err)?;
         tx.execute("DELETE FROM users WHERE id = ?1", [user])
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
+        // After the commit: the rows are gone, so a failure here leaves
+        // only files no route reaches.
+        for id in &ids {
+            match fs::remove_dir_all(self.home.join("videos").join(id)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "{} is removed, but video {id}'s files couldn't be ({e}). Remove {} by hand.",
+                        name.trim(),
+                        self.home.join("videos").join(id).display()
+                    ));
+                }
+                _ => {}
+            }
+        }
         Ok(ids.len())
     }
 
@@ -265,6 +273,12 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    impl Store {
+        fn folders(&self) -> usize {
+            fs::read_dir(self.home.join("videos")).map_or(0, |d| d.count())
+        }
+    }
+
     #[test]
     fn same_compares_bytes() {
         assert!(same(b"abc", b"abc"));
@@ -287,5 +301,10 @@ mod tests {
         assert_eq!(s.remove_user("ann").unwrap(), 0);
         assert_eq!(s.user_of(&ann), None);
         assert!(s.remove_user("ann").unwrap_err().contains("no person"));
+        // A removed person owns nothing new, and their id isn't reused.
+        assert!(s.add_video(a, 1, "ab", |_| Ok(())).is_err());
+        assert_eq!(s.folders(), 0);
+        let cy = s.add_user("cy").unwrap();
+        assert!(s.user_of(&cy).unwrap() > b);
     }
 }
