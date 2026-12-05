@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The schema's version, in SQLite's `user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE users (
@@ -30,13 +30,27 @@ CREATE TABLE videos (
     sha256 TEXT NOT NULL,
     made_ms INTEGER NOT NULL,
     finished_ms INTEGER,
-    deleted_ms INTEGER
+    deleted_ms INTEGER,
+    failure TEXT
 );
 CREATE INDEX videos_owner ON videos(owner);
 ";
 
 /// A video waiting for its recording.
 pub const UPLOADING: &str = "uploading";
+/// A video whose recording has all arrived and matched its SHA-256.
+pub const UPLOADED: &str = "uploaded";
+/// A video that failed; `failure` says what to do.
+pub const FAILED: &str = "failed";
+
+/// What the upload route needs of a video.
+pub struct Upload {
+    pub id: String,
+    pub state: String,
+    pub size: u64,
+    pub sha256: String,
+    pub failure: Option<String>,
+}
 
 pub struct Store {
     db: Connection,
@@ -68,6 +82,11 @@ impl Store {
             0 => db
                 .execute_batch(&format!(
                     "BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"
+                ))
+                .map_err(db_err)?,
+            1 => db
+                .execute_batch(&format!(
+                    "BEGIN; ALTER TABLE videos ADD COLUMN failure TEXT; PRAGMA user_version = {VERSION}; COMMIT;"
                 ))
                 .map_err(db_err)?,
             VERSION => {}
@@ -226,9 +245,40 @@ impl Store {
             .optional()
             .map_err(db_err)
     }
+
+    /// One of the owner's videos, for the upload route.
+    pub fn upload(&self, owner: i64, id: &str) -> Result<Option<Upload>> {
+        self.db
+            .query_row(
+                "SELECT id, state, size, sha256, failure FROM videos WHERE owner = ?1 AND id = ?2 AND deleted_ms IS NULL",
+                params![owner, id],
+                |r| {
+                    Ok(Upload {
+                        id: r.get(0)?,
+                        state: r.get(1)?,
+                        size: r.get::<_, i64>(2)? as u64,
+                        sha256: r.get(3)?,
+                        failure: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Moves video `id` to `state`, with the sentence when it failed.
+    pub fn set_state(&self, id: &str, state: &str, failure: Option<&str>) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE videos SET state = ?2, failure = ?3 WHERE id = ?1",
+                params![id, state, failure],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
 }
 
-const SELECT: &str = "SELECT id, state, size, made_ms, finished_ms FROM videos";
+const SELECT: &str = "SELECT id, state, size, made_ms, finished_ms, failure FROM videos";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -237,6 +287,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "size": r.get::<_, i64>(2)?,
         "made_ms": r.get::<_, i64>(3)?,
         "finished_ms": r.get::<_, Option<i64>>(4)?,
+        "failure": r.get::<_, Option<String>>(5)?,
     }))
 }
 
@@ -306,5 +357,19 @@ mod tests {
         assert_eq!(s.folders(), 0);
         let cy = s.add_user("cy").unwrap();
         assert!(s.user_of(&cy).unwrap() > b);
+    }
+
+    #[test]
+    fn a_first_schema_store_gains_the_failure_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.db.execute_batch("ALTER TABLE videos DROP COLUMN failure; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        let ann = s.user_of(&s.add_user("ann").unwrap()).unwrap();
+        let id = s.add_video(ann, 1, "ab", |_| Ok(())).unwrap();
+        s.set_state(&id, FAILED, Some("why")).unwrap();
+        assert_eq!(s.video(ann, &id).unwrap().unwrap()["failure"], "why");
     }
 }

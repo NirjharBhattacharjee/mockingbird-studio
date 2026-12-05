@@ -10,6 +10,9 @@ use serde::Deserialize;
 const MINUTES: u64 = 30;
 /// The largest recording taken unless `[limits] recording_mb` says: 4 GB.
 const RECORDING_MB: u64 = 4096;
+/// The most one upload or download request carries unless `[limits]
+/// part_mb` says.
+const PART_MB: u64 = 64;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,12 +28,16 @@ pub struct Limits {
     /// The largest recording `POST /videos` takes, in MB.
     #[serde(default = "recording_mb")]
     pub recording_mb: u64,
+    /// The most one request to a file route carries, in MB.
+    #[serde(default = "part_mb")]
+    pub part_mb: u64,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
             recording_mb: RECORDING_MB,
+            part_mb: PART_MB,
         }
     }
 }
@@ -52,6 +59,9 @@ pub struct Make {
     pub mockingbird: PathBuf,
 }
 
+fn part_mb() -> u64 {
+    PART_MB
+}
 fn minutes() -> u64 {
     MINUTES
 }
@@ -77,6 +87,12 @@ pub fn read(path: &Path) -> Result<Server, String> {
     if s.limits.recording_mb == 0 {
         return Err(format!(
             "In {}, [limits] recording_mb should be the largest recording taken in MB, 1 or more.",
+            path.display()
+        ));
+    }
+    if !(1..=1024).contains(&s.limits.part_mb) {
+        return Err(format!(
+            "In {}, [limits] part_mb should be the most one request carries in MB, 1 to 1024.",
             path.display()
         ));
     }
@@ -111,7 +127,7 @@ mod tests {
     #[test]
     fn make_has_the_apps_keys_and_defaults() {
         let s = conf("[make]\nagent = [\"claude\"]\nplugin = \"/opt/mb\"\n").unwrap();
-        assert_eq!(s.limits.recording_mb, 4096);
+        assert_eq!((s.limits.recording_mb, s.limits.part_mb), (4096, 64));
         let m = s.make;
         assert_eq!((m.minutes, m.at_once), (30, 1));
         assert_eq!(m.ffmpeg, Path::new("ffmpeg"));
@@ -135,6 +151,10 @@ mod tests {
             (
                 "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\n[limits]\nrecording_mb = 0",
                 "recording_mb",
+            ),
+            (
+                "[make]\nagent = [\"c\"]\nplugin = \"/mb\"\n[limits]\npart_mb = 0",
+                "part_mb",
             ),
         ] {
             let e = conf(bad).unwrap_err();

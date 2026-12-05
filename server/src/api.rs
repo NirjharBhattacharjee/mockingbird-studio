@@ -4,24 +4,29 @@
 //! file's content.
 
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, MatchedPath, Path as Id, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use studio_harness::making::LookSetting;
+use sha2::{Digest, Sha256};
+use studio_harness::making::{LookSetting, VIDEO};
 use studio_harness::story::Brief;
+use studio_harness::video::{ATTEMPTS, LOG, MIX, Video};
 
 use crate::conf;
-use crate::store::Store;
+use crate::store::{FAILED, Store, UPLOADED, UPLOADING, Upload};
+
+const MB: u64 = 1024 * 1024;
 
 /// The recording's extensions taken; it's saved as `in/recording.<ext>`.
 const EXTENSIONS: &[&str] = &["mov", "mp4", "m4v", "mkv", "webm"];
@@ -29,6 +34,8 @@ const EXTENSIONS: &[&str] = &["mov", "mp4", "m4v", "mkv", "webm"];
 struct Shared {
     store: Mutex<Store>,
     recording_mb: u64,
+    /// The most one request to a file route carries, in bytes.
+    part: u64,
 }
 
 type App = Arc<Shared>;
@@ -72,10 +79,13 @@ pub fn serve(home: &Path, config: &Path, listen: &str) -> Result<(), String> {
     let app: App = Arc::new(Shared {
         store: Mutex::new(store),
         recording_mb: c.limits.recording_mb,
+        part: c.limits.part_mb * MB,
     });
     let routes = Router::new()
         .route("/v1/videos", get(list).post(create))
         .route("/v1/videos/{id}", get(status))
+        .route("/v1/videos/{id}/recording", put(recording))
+        .route("/v1/videos/{id}/files/{*name}", get(file))
         .route_layer(middleware::from_fn_with_state(app.clone(), gate))
         .with_state(app);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -197,6 +207,18 @@ async fn create(State(app): State<App>, Extension(Me(me)): Extension<Me>, body: 
             ));
         }
     };
+    match (ask.asked_via.as_str(), ask.asked_note.as_deref()) {
+        ("window" | "cli", _) => {}
+        ("mcp", Some(note)) if !note.trim().is_empty() => {}
+        ("mcp", _) => {
+            return bad("A video asked for over MCP needs asked_note: the person's words.".into());
+        }
+        (via, _) => {
+            return bad(format!(
+                "asked_via is {via:?}; send \"window\", \"cli\" or \"mcp\"."
+            ));
+        }
+    }
     if !ask.look.studio_picks {
         return bad("\"Studio picks the look\" is off, and only you approve a video's look, so nothing was made. Switch it on in Studio's settings, then ask again.".into());
     }
@@ -259,4 +281,272 @@ async fn create(State(app): State<App>, Extension(Me(me)): Extension<Me>, body: 
         Ok(id) => (StatusCode::CREATED, axum::Json(json!({ "id": id }))).into_response(),
         Err(e) => failed(e),
     }
+}
+
+/// `308` with how much of the recording arrived, as YouTube's resumable
+/// upload answers: `Range: bytes=0-<last>`, or no `Range` before any byte.
+fn arrived(have: u64) -> Response {
+    let mut res = StatusCode::PERMANENT_REDIRECT.into_response();
+    if have > 0 {
+        let range = format!("bytes=0-{}", have - 1);
+        res.headers_mut()
+            .insert(header::RANGE, range.parse().expect("ASCII"));
+    }
+    res
+}
+
+/// The recording's path, as the server wrote it into the brief.
+fn recording_path(folder: &Path) -> Result<PathBuf, String> {
+    let brief = fs::read(folder.join("own").join("brief.json"))
+        .map_err(|e| format!("Couldn't read the video's brief ({e})."))?;
+    let brief: Brief = serde_json::from_slice(&brief)
+        .map_err(|e| format!("The video's brief can't be used ({e})."))?;
+    Ok(brief.recording)
+}
+
+/// `PUT /v1/videos/{id}/recording`: one part, where the file ends. The
+/// file's length on disk is how much arrived. Once it's all there it must
+/// match the declared SHA-256, or the video fails.
+async fn recording(
+    State(app): State<App>,
+    Extension(Me(me)): Extension<Me>,
+    Id(id): Id<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let bad = |sentence: String| refuse(StatusCode::BAD_REQUEST, sentence);
+    let found = app.store().upload(me, &id);
+    let up = match found {
+        Ok(Some(up)) => up,
+        Ok(None) => return not_found(),
+        Err(e) => return failed(e),
+    };
+    let folder = app.store().folder(&up.id);
+    let path = match recording_path(&folder) {
+        Ok(path) => path,
+        Err(e) => return failed(e),
+    };
+    let Some((span, total)) = headers
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes "))
+        .and_then(|v| v.split_once('/'))
+    else {
+        return bad("Send one part with \"Content-Range: bytes <first>-<last>/<size>\", or \"bytes */<size>\" to ask how much arrived.".into());
+    };
+    if total.parse::<u64>().ok() != Some(up.size) {
+        return bad(format!(
+            "This recording was declared as {} bytes, not {total}. Send the size given when the video was asked for.",
+            up.size
+        ));
+    }
+    if up.state != UPLOADING {
+        return finished(&app.store(), me, &up);
+    }
+    let have = fs::metadata(&path).map_or(0, |m| m.len());
+    if span == "*" {
+        return arrived(have);
+    }
+    let Some((first, last)) = span
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+    else {
+        return bad(format!(
+            "Content-Range \"bytes {span}/{total}\" can't be used. Send \"bytes <first>-<last>/{total}\"."
+        ));
+    };
+    if first > last || last >= up.size {
+        return bad(format!(
+            "Bytes {first} to {last} aren't inside the {} declared, so none were kept.",
+            up.size
+        ));
+    }
+    let len = last - first + 1;
+    if len > app.part {
+        return bad(format!(
+            "A part is at most {} MB here. Send this one in smaller parts.",
+            app.part / MB
+        ));
+    }
+    // A part must start where the file ends: anything else writes nothing
+    // and is told where to go on.
+    if first != have {
+        return arrived(have);
+    }
+    let bytes = match axum::body::to_bytes(body, len as usize).await {
+        Ok(b) if b.len() as u64 == len => b,
+        _ => {
+            return bad(format!(
+                "The part didn't arrive as {len} bytes, so none of it was kept. Ask how much arrived with \"bytes */{}\".",
+                up.size
+            ));
+        }
+    };
+    // No await from here on, so no other request touches the file
+    // meanwhile; the store's lock is held to the end anyway.
+    let store = app.store();
+    match store.upload(me, &id) {
+        Ok(Some(now)) if now.state == UPLOADING => {}
+        Ok(Some(now)) => return finished(&store, me, &now),
+        Ok(None) => return not_found(),
+        Err(e) => return failed(e),
+    }
+    let have = fs::metadata(&path).map_or(0, |m| m.len());
+    if first != have {
+        return arrived(have);
+    }
+    let wrote = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| {
+            f.write_all(&bytes).inspect_err(|_| {
+                // A part is kept whole or not at all.
+                let _ = f.set_len(have);
+            })
+        });
+    if let Err(e) = wrote {
+        return failed(format!("Couldn't save the part ({e}). Send it again."));
+    }
+    if last + 1 < up.size {
+        return arrived(last + 1);
+    }
+    // ponytail: hashed in the request, which holds up other requests for a
+    // few seconds per GB; hash as parts arrive if recordings get big.
+    let sum = fs::File::open(&path).and_then(|mut f| {
+        let mut h = Sha256::new();
+        io::copy(&mut f, &mut h)?;
+        Ok(crate::store::hex(&h.finalize()))
+    });
+    let (state, failure) = match sum {
+        Ok(sum) if sum == up.sha256 => (UPLOADED, None),
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            (
+                FAILED,
+                Some(
+                    "The recording that arrived doesn't match the SHA-256 sent with it, so it was thrown away and nothing will be made. Ask for the video again.",
+                ),
+            )
+        }
+        Err(e) => return failed(format!("Couldn't read the recording back ({e}).")),
+    };
+    if let Err(e) = store.set_state(&up.id, state, failure) {
+        return failed(e);
+    }
+    match failure {
+        Some(why) => refuse(StatusCode::BAD_REQUEST, why),
+        None => match store.video(me, &up.id) {
+            Ok(Some(video)) => axum::Json(video).into_response(),
+            Ok(None) => not_found(),
+            Err(e) => failed(e),
+        },
+    }
+}
+
+/// The answer to a part for a video whose recording isn't being taken: its
+/// status once it all arrived, or why it failed.
+fn finished(store: &Store, me: i64, up: &Upload) -> Response {
+    if let Some(why) = &up.failure {
+        return refuse(StatusCode::CONFLICT, why.clone());
+    }
+    match store.video(me, &up.id) {
+        Ok(Some(video)) => axum::Json(video).into_response(),
+        Ok(None) => not_found(),
+        Err(e) => failed(e),
+    }
+}
+
+/// `GET /v1/videos/{id}/files/{name}`: `video`, `mix` or `log`, with
+/// `Range: bytes=<first>-[<last>]`. One answer carries at most `[limits]
+/// part_mb`; `Content-Range` says which bytes it holds.
+async fn file(
+    State(app): State<App>,
+    Extension(Me(me)): Extension<Me>,
+    Id((id, name)): Id<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let found = app.store().video(me, &id);
+    match found {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(),
+        Err(e) => return failed(e),
+    }
+    let dir = app.store().folder(&id).join("video");
+    // Only these names: nothing of the request goes into the path.
+    let none_yet = || {
+        refuse(
+            StatusCode::NOT_FOUND,
+            format!("The video has no {name} yet. Ask again once its status says it's made."),
+        )
+    };
+    let path = match name.as_str() {
+        "log" => dir.join(LOG),
+        "mix" => dir.join(MIX),
+        "video" => match Video::peek(&dir) {
+            Ok(v) => dir.join(ATTEMPTS).join(v.on().to_string()).join(VIDEO),
+            Err(_) => return none_yet(),
+        },
+        _ => return not_found(),
+    };
+    let Ok(mut f) = fs::File::open(&path) else {
+        return none_yet();
+    };
+    let size = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => return failed(format!("Couldn't read the {name} ({e}).")),
+    };
+    let asked = headers.get(header::RANGE).map(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|v| v.strip_prefix("bytes="))
+            .and_then(|v| v.split_once('-'))
+            .and_then(|(a, b)| {
+                let first = a.parse::<u64>().ok()?;
+                let last = match b {
+                    "" => u64::MAX,
+                    b => b.parse::<u64>().ok()?,
+                };
+                (first <= last && first < size).then_some((first, last))
+            })
+    });
+    let (first, last) = match asked {
+        None => (0, u64::MAX),
+        Some(Some(range)) => range,
+        Some(None) => {
+            let mut res = refuse(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                format!(
+                    "The {name} is {size} bytes. Ask for \"Range: bytes=<first>-[<last>]\" inside them."
+                ),
+            );
+            let all = format!("bytes */{size}");
+            res.headers_mut()
+                .insert(header::CONTENT_RANGE, all.parse().expect("ASCII"));
+            return res;
+        }
+    };
+    let len = (last.min(size.saturating_sub(1)) + 1)
+        .saturating_sub(first)
+        .min(app.part);
+    let mut bytes = Vec::with_capacity(len as usize);
+    if let Err(e) = f
+        .seek(SeekFrom::Start(first))
+        .and_then(|_| f.take(len).read_to_end(&mut bytes))
+    {
+        return failed(format!("Couldn't read the {name} ({e})."));
+    }
+    if asked.is_none() && len == size {
+        return ([(header::ACCEPT_RANGES, "bytes")], bytes).into_response();
+    }
+    let range = format!("bytes {first}-{}/{size}", first + len - 1);
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CONTENT_RANGE, range),
+        ],
+        bytes,
+    )
+        .into_response()
 }
